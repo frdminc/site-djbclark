@@ -274,6 +274,23 @@
     };
   };
 
+  # User-scoped provisioning shared with the Mac role. The condition allows
+  # bootstrapping NixOS before the ADE checkout contains the installer.
+  systemd.services.ade-paseo-host-parity = {
+    description = "Provision the ADE environment for Paseo agents";
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = "/home/djbclark/src/djbclark-ade/bin/ade_parity_install.py";
+    environment = {
+      HOME = "/home/djbclark";
+      PATH = "/home/djbclark/.local/bin:${lib.makeBinPath [ pkgs.coreutils pkgs.git pkgs.gnused pkgs.python3 pkgs.ripgrep ]}:/run/current-system/sw/bin";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      User = "djbclark";
+      ExecStart = "${pkgs.python3}/bin/python3 /home/djbclark/src/djbclark-ade/bin/ade-user-install host-parity --claude-account pro --apply --json";
+    };
+  };
+
   # Paseo (github.com/getpaseo/paseo), the agent workspace and the only interface to the agents
   # (djbclark, 2026-10-25). It runs as djbclark, so its agents use the logins in /home/djbclark
   # (docs/paseo.md); state in /home/djbclark/.paseo. Tailnet

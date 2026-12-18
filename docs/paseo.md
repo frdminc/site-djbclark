@@ -112,6 +112,18 @@ Paseo's six agent skills are vendored in djbclark-ade (`skills/paseo*`, `skills/
 into every TUI; `paseo-advisor`, `paseo-committee` and `paseo-handoff` fire only on explicit Paseo requests, so
 the plain "handoff" and "second opinion" stay with the `handoff` skill and `acp-run`.
 
+## Agent environment parity
+
+The macOS `paseo_desktop` role and the NixOS `ade-paseo-host-parity`
+oneshot on vps-hub invoke the same user-scoped ADE installer from the
+host's canonical checkout. The installer links home instructions and
+agent tools, merges the baseline Claude and Codex hook registrations, and
+adds local Pi extensions. It preserves credentials and existing provider
+choices. vps-hub selects the `pro` Claude profile. A Mac can set
+`paseo_desktop_ade_claude_accounts` for additional installed profiles.
+Install the ADE revision containing the command before applying these
+adapters. Verify the destination's ADE parity report before transfer.
+
 ## Upgrading
 
 1. Bump `pins.env` and relock `bundle/` in paseo-nix, push: the `build` workflow publishes a tarball and prints
