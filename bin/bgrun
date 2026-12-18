@@ -1443,6 +1443,8 @@ if [ "$wait_s" != 0 ]; then
         lw_remaining=$((60 - (SECONDS - lw_error_since)))
         [ "$lw_remaining" -gt 0 ] || lw_remaining=1
         lw_cmd=(gtimeout -k 1 "$lw_remaining" "$lw")
+      elif [ "$bg_cheap_local" = 1 ]; then
+        lw_cmd=(gtimeout -k 1 "$((lw_wait + 60))" "$lw")
       fi
       lw_out=$("${lw_cmd[@]}" "${lw_args[@]}" 2>"${lw_errf:-/dev/null}") || lw_rc=$?
       if [ "$lw_rc" = 2 ] && [ -n "$lw_errf" ] && grep -q 'unrecognized arguments:.*--refused-since' "$lw_errf" 2>/dev/null; then
@@ -1450,7 +1452,7 @@ if [ "$wait_s" != 0 ]; then
         echo "bg: this load-watch does not know --refused-since; waiting without it" >&2
         lw_rc=0
         lw_t=$SECONDS   # the rejected call took no wait: the "load-watch waited" test below must time the retry only
-        lw_out=$("$lw" admit --wait "$lw_wait" --max-per-core "$max_per_core" 2>/dev/null) || lw_rc=$?
+        lw_out=$("${lw_cmd[@]}" admit --wait "$lw_wait" --max-per-core "$max_per_core" 2>/dev/null) || lw_rc=$?
       fi
       [ -z "$lw_errf" ] || rm -f "$lw_errf"
       if [ "$lw_rc" = 75 ]; then

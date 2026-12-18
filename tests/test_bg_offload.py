@@ -2253,6 +2253,9 @@ def test_cheap_check_does_not_run_on_admission_error(s, fake_long_wait, attempts
     ("ruff", "server"),
     ("ruff", "--config", "ruff.toml", "server"),
     ("ruff", "check", "--watch"),
+    ("ruff", "check", "-w", "."),
+    ("ruff", "check", "-fw", "."),
+    ("ruff", "check", "--fix", "-w", "src"),
 ])
 def test_non_allowlisted_command_still_offloads(s, argv):
     result = s.bg(*argv)
@@ -2303,9 +2306,11 @@ def test_github_dedupe(s, status, conclusion, expected):
     ("schedule", 1, "completed", None, False),
     ("pull_request", 2, "completed", None, False),
     ("pull_request", None, "completed", None, False),
+    ("pull_request", "lookup_error", "completed", None, False),
     ("pull_request", 1, "completed", None, True),
     ("push", 1, "queued", "2020-01-01T00:00:00Z", False),
     ("push", 1, "queued", "invalid", False),
+    ("push", 1, "completed", "empty_branch", False),
 ])
 def test_github_dedupe_requires_covering_event_and_fresh_queue(
     s, event, head_repo_id, status, created, reused
@@ -2314,11 +2319,13 @@ def test_github_dedupe_requires_covering_event_and_fresh_queue(
     git(s.work, "config", "remote.origin.bgoffloadfullsuiteworkflow", "tests.yml")
     (s.state / "existing.json").write_text(json.dumps([
         dict(run(42, status, "success" if status == "completed" else "", sha=sha),
-             event=event, headBranch="feature", createdAt=created),
+             event=event, headBranch="" if created == "empty_branch" else "feature",
+             createdAt=created),
     ]))
-    (s.state / "pr-runs.json").write_text(json.dumps({"workflow_runs": [
-        {"id": 42, "repository": {"id": 1}, "head_repository": {"id": head_repo_id}}
-    ]}))
+    if head_repo_id != "lookup_error":
+        (s.state / "pr-runs.json").write_text(json.dumps({"workflow_runs": [
+            {"id": 42, "repository": {"id": 1}, "head_repository": {"id": head_repo_id}}
+        ]}))
 
     result = s.bg("pytest")
 

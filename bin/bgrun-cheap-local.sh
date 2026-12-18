@@ -34,6 +34,9 @@ bg_is_cheap_local() {
   case "${program##*/}" in
     ade-lint|instruction-lint|changelog-fold|actionlint|zizmor) return 0 ;;
     ruff)
+      for arg in "${@:2}"; do
+        case "$arg" in -w*|-[!-]*w*) return 1 ;; esac
+      done
       shift
       # Ruff accepts global options before its subcommand.
       while [ "$#" -gt 0 ]; do

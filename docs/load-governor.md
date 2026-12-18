@@ -192,7 +192,8 @@ The allowlist matches the executable basename or the script basename after
 `python3` or `uv run` with recognized wrapper options. A repository-local
 script named `ruff` matches by basename. Shell snippets and arguments to
 unrelated programs do not qualify. `ruff server` and commands with a
-`--watch` flag follow normal routing.
+`--watch` flag follow normal routing, as do Ruff checks using its short
+`-w` flag by itself or in a flag cluster.
 
 Cheap checks use the normal admission wait budget even with
 `BG_LOAD_WAIT=0`. If load-watch is missing or the wait budget expires, bgrun
