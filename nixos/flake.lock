@@ -141,11 +141,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797261727,
-        "narHash": "sha256-ctoBN1WJm+IrcHFG/N67LA1VYNPtELZ+SER1cGLmBmw=",
+        "lastModified": 1797574931,
+        "narHash": "sha256-kQxxekm0OkByWeQHK/pl2kASXhowz5SklR10+7BkMZk=",
         "owner": "frdminc",
         "repo": "paseo-nix",
-        "rev": "bdadb396b406dc2e7b15f73d7ccc7f034c2cab84",
+        "rev": "65b2e6df559780db26b032df5b0a066236d77bb8",
         "type": "github"
       },
       "original": {
