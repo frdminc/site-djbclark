@@ -1004,6 +1004,34 @@ if [ "$kind" = forgejo ]; then
     wait $!
   done
 fi
+# download_artifacts: header, Artifacts. Never changes the verdict. Each run is downloaded into a temporary directory
+# beside its target and moved into place (adversary F10: a re-run keeps its id, and a partial download must not
+# linger); then runs older than 7 days, and all but the newest 20 per repo, are pruned.
+download_artifacts() {
+  local repo="$1" id d base part
+  shift
+  [ "${BG_OFFLOAD_ARTIFACTS:-1}" = 0 ] && return 0
+  base="$HOME/.local/state/bg-offload/artifacts/${repo%%/*}__${repo#*/}"
+  mkdir -p "$base" || { say "offload: warning: cannot create $base; artifacts not downloaded (the verdict stands)"; return 0; }
+  for id in "$@"; do
+    case "$id" in ""|*[!0-9]*) continue ;; esac
+    d="$base/$id"
+    part=$(gmktemp -d "$base/.part.XXXXXX") || { say "offload: warning: cannot create a download directory in $base (the verdict stands)"; continue; }
+    if gtimeout "$t_art" "$gh_bin" run download "$id" -R "$repo" -D "$part" > "$tmp/dl.out" 2> "$tmp/dl.err" \
+        && rm -rf -- "$d" && mv -- "$part" "$d"; then
+      touch -- "$d"
+      echo "bg: artifacts of run $id: $d"
+    else
+      rm -rf -- "$part"
+      say "offload: warning: could not download the artifacts of run $id to $d (the verdict stands): $(ghead -n 1 "$tmp/dl.err")"
+    fi
+  done
+  gfind "$base" -mindepth 1 -maxdepth 1 -type d -name '.part.*' -mmin +120 -exec rm -rf -- {} + 2>/dev/null
+  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -mtime +7 -exec rm -rf -- {} + 2>/dev/null
+  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@\t%p\n' 2>/dev/null \
+    | gsort -rn | gtail -n +21 | gawk -F'\t' '{ print $2 }' | while IFS= read -r d; do rm -rf -- "$d"; done
+}
+
 # Only an explicitly designated full-suite equivalent for this CI remote
 # can replace the offload workflow. The runner may otherwise overlay a new SHA.
 workflow=$(git config --get "remote.$remote.bgoffloadfullsuiteworkflow")
@@ -1040,7 +1068,10 @@ if [[ "$workflow" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.ya?ml$ ]]; then
         grep -Fxq -- "$existing_id" "$tmp/pr-run-ids" || continue
       fi
       say "offload: existing CI run ($existing_status) for $ref: https://github.com/$gh_repo/actions/runs/$existing_id"
-      [ "$existing_status" = success ] && exit 0
+      if [ "$existing_status" = success ]; then
+        download_artifacts "$gh_repo" "$existing_id"
+        exit 0
+      fi
       exit 76
     done <<< "$candidates"
   fi
@@ -1074,33 +1105,6 @@ fi
 repo="$gh_repo"
 say "offload: pushed $branch on $repo (commit ${commit:0:8}); waiting for CI, up to $t_wait s"
 say "offload: this runs the repo's whole CI workflow, not only: $cmd_text"
-
-# download_artifacts: header, Artifacts. Never changes the verdict. Each run is downloaded into a temporary directory
-# beside its target and moved into place (adversary F10: a re-run keeps its id, and a partial download must not
-# linger); then runs older than 7 days, and all but the newest 20 per repo, are pruned.
-download_artifacts() {
-  local id d base part
-  [ "${BG_OFFLOAD_ARTIFACTS:-1}" = 0 ] && return 0
-  base="$HOME/.local/state/bg-offload/artifacts/${repo%%/*}__${repo#*/}"
-  mkdir -p "$base" || { say "offload: warning: cannot create $base; artifacts not downloaded (the verdict stands)"; return 0; }
-  for id in "${ok_ids[@]}"; do
-    case "$id" in ""|*[!0-9]*) continue ;; esac
-    d="$base/$id"
-    part=$(gmktemp -d "$base/.part.XXXXXX") || { say "offload: warning: cannot create a download directory in $base (the verdict stands)"; continue; }
-    if gtimeout "$t_art" "$gh_bin" run download "$id" -R "$repo" -D "$part" > "$tmp/dl.out" 2> "$tmp/dl.err" \
-        && rm -rf -- "$d" && mv -- "$part" "$d"; then
-      touch -- "$d"
-      echo "bg: artifacts of run $id: $d"
-    else
-      rm -rf -- "$part"
-      say "offload: warning: could not download the artifacts of run $id to $d (the verdict stands): $(ghead -n 1 "$tmp/dl.err")"
-    fi
-  done
-  gfind "$base" -mindepth 1 -maxdepth 1 -type d -name '.part.*' -mmin +120 -exec rm -rf -- {} + 2>/dev/null
-  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -mtime +7 -exec rm -rf -- {} + 2>/dev/null
-  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@\t%p\n' 2>/dev/null \
-    | gsort -rn | gtail -n +21 | gawk -F'\t' '{ print $2 }' | while IFS= read -r d; do rm -rf -- "$d"; done
-}
 
 # 5. Wait for every run on that commit.
 t0=$(gdate +%s)
@@ -1165,7 +1169,7 @@ while :; do
         fi
         echo "bg: CI workflow PASSED on this tree (${el} s, $ok of $n run(s) succeeded): $first_url"
         echo "bg: ref: $what. The repo's whole CI workflow passed; the command you named was not selected on its own: $cmd_text"
-        download_artifacts
+        download_artifacts "$repo" "${ok_ids[@]}"
         exit 0
       fi
     fi

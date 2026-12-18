@@ -219,7 +219,10 @@ original HEAD SHA. It verifies the returned head SHA and accepts push runs
 and pull request runs whose head repository is the CI repository. GitHub's
 workflow-run API provides the head repository. A queued run must be at most
 six hours old. If an eligible run is queued or in progress, the helper prints
-its URL and status and returns 76. A successful eligible run returns 0. Both
-outcomes skip the `ci/run/*` push. An API error, unavailable lookup, unsuccessful run, or
-missing match leaves the usual offload path in place. The check is best effort
+its URL and status and returns 76. A successful eligible run downloads
+artifacts from that run, prints the download path, and returns 0.
+`BG_OFFLOAD_ARTIFACTS=0` skips the download. Download failures warn and
+preserve the successful verdict. Both outcomes skip the `ci/run/*` push.
+An API error, unavailable lookup, unsuccessful run, or missing match leaves
+the usual offload path in place. The check is best effort
 and simultaneous lookups can still race. Forgejo keeps its existing behavior.

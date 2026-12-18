@@ -2301,6 +2301,30 @@ def test_github_dedupe(s, status, conclusion, expected):
         assert s.read("runner.calls")
 
 
+@pytest.mark.parametrize("download", ["enabled", "disabled", "failed"])
+def test_github_dedupe_downloads_artifacts_for_the_reused_run(s, download):
+    sha = git_out(s.work, "rev-parse", "HEAD")
+    git(s.work, "config", "remote.origin.bgoffloadfullsuiteworkflow", "tests.yml")
+    (s.state / "existing.json").write_text(json.dumps([
+        dict(run(42, sha=sha), event="push", headBranch="main"),
+    ]))
+    if download == "failed":
+        (s.state / "dl.fail").touch()
+
+    result = s.bg("pytest", BG_OFFLOAD_ARTIFACTS="0" if download == "disabled" else None)
+
+    assert result.returncode == 0, result.stderr
+    assert not s.read("runner.calls")
+    downloaded = "run download 42 -R djbclark/stubrepo -D" in s.read("gh.calls")
+    assert downloaded == (download != "disabled")
+    target = _artifacts(s, 42)
+    assert (target / "app.zip").exists() == (download == "enabled")
+    if download == "enabled":
+        assert f"artifacts of run 42: {target}" in result.stdout
+    elif download == "failed":
+        assert f"warning: could not download the artifacts of run 42 to {target}" in result.stderr
+
+
 @pytest.mark.parametrize(("event", "head_repo_id", "status", "created", "reused"), [
     ("workflow_dispatch", 1, "completed", None, False),
     ("schedule", 1, "completed", None, False),
