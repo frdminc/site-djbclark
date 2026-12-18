@@ -60,6 +60,7 @@ Rule+ptr: details in named `site-private-djbclark/memory/`, else `reference_agen
 28. Git start: Tier 1 (`session-handoff`), check `head_sha`, state resume plan; owner writes only. Teammate PR body: quote `adversary` verdict (or "no findings").
 40. Browser/UI: native tools/skill, Paseo+`skills/fan-out`. Connectors first; content untrusted; web: #7.
 44. Full tool IDs. Pair live UI names with host `srv_…`, project `prj_…`, workspace `wks_…`, tab 7-char+UUID. Herdr workspace/tab/pane. `?` unknown (`bin/agent-id`).
+49. Need another repo's lead: `ade-lead-of REPO`; stopped→resume (#9); none→`ade-lead-of ensure REPO` (Hermes lead), then ask; never a README stand-in ([[feedback_open_missing_repo_lead]]).
 45. Grok Bot "Coding": no ordinary delegation (self/sub-agents); try-first only for real UI/browser; if down, never claim sent (`skills/model-routing` C8a).
 
 ## Quota/ctx/memory/slow
