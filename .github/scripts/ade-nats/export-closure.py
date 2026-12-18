@@ -51,7 +51,7 @@ def public_cache(path):
 
 def main():
     target_host = os.environ.get("TARGET_HOST", "vps-hub")
-    if target_host not in {"vps-hub", "vps-primary"}:
+    if target_host != "vps-hub":
         raise ValueError("unsupported deployment host")
     head = os.environ["PUBLISHED_MASTER"]
     if not re.fullmatch(r"[0-9a-f]{40}", head):

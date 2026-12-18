@@ -31,12 +31,14 @@ count. The first time an item is seen is a silent baseline. Pings never carry ti
 summaries, descriptions or comment text: third-party text stays out of Hermes (F-CRIT-1, the
 paused upstream watcher), and a private advisory's text never leaves GitHub.
 
-Advisories are fetched with REST `GET repos/OWNER/REPO/security-advisories/GHSA` (one call per
-advisory per run; a private one needs access to it, a 403/404 is a fetch failure like any
-other). The API exposes no advisory comment thread, only an undocumented integer `comments`
-count (tracked when present), so "updated" means: look at the advisory page. The advisory URL
-is built, never taken from the response, and the GHSA id is checked against the GitHub format
-before any URL is built.
+Advisories are fetched with REST `GET repos/OWNER/REPO/security-advisories/GHSA` using conditional
+`ETag`/`If-None-Match` (`304 Not Modified` costs no REST quota; a private advisory needs access to it,
+and a 403/404 is a fetch failure like any other). In `--scheduled` mode, fetch failures record
+exponential retry backoff (`5m` to `6h` for transient errors; `15m` to `6h` for HTTP 403/404/429) so
+broken items do not hammer GitHub every 5 minutes (extending the time to the 6th-failure alert).
+The API exposes no advisory comment thread, only an undocumented integer `comments` count (tracked
+when present), so "updated" means: look at the advisory page. The advisory URL is built, never taken
+from the response, and the GHSA id is checked against the GitHub format before any URL is built.
 
 Environment: FLEET_WATCH_GH (gh binary), FLEET_WATCH_GH_TIMEOUT, FLEET_WATCH_PRS_SELF
 (our login, else `gh api user`), HERMES_BIN / HERMES_PING_TARGET (as fleet-watch's notify()
@@ -53,6 +55,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SLUG = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
@@ -60,7 +63,11 @@ GHSA = re.compile(r'GHSA(-[23456789cfghjmpqrvwx]{4}){3}\Z')
 CVE = re.compile(r'CVE-[0-9]{4}-[0-9]{4,19}\Z')
 DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}\Z')
 UNSAFE = re.compile(r'[^A-Za-z0-9 ._:/#@+-]')
+ETAG_SAFE = re.compile(r'[\x21-\x7e ]{1,256}\Z')
 FAIL_FAILS_AFTER = 6
+RETRY_BASE_SECONDS = 300
+RETRY_HARD_BASE_SECONDS = 900
+RETRY_MAX_SECONDS = 21600
 SEEN_CAP = 300
 CI_CAP = 50
 WATCH_DROPIN_MAX_BYTES = 64 * 1024
@@ -125,14 +132,63 @@ def atomic_write(path, data):
     os.replace(temporary, str(path))
 
 
+def parse_http_response(raw):
+    """Parse optional `gh api -i` HTTP headers + body; plain JSON returns `(None, {}, raw)`."""
+    if not raw.startswith('HTTP/'):
+        return None, {}, raw
+    rest = raw
+    status = None
+    headers = {}
+    while rest.startswith('HTTP/'):
+        sep_idx = -1
+        sep_len = 0
+        rn = rest.find('\r\n\r\n')
+        nn = rest.find('\n\n')
+        if rn != -1 and (nn == -1 or rn < nn):
+            sep_idx, sep_len = rn, 4
+        elif nn != -1:
+            sep_idx, sep_len = nn, 2
+        if sep_idx == -1:
+            header_block, rest = rest, ''
+        else:
+            header_block, rest = rest[:sep_idx], rest[sep_idx + sep_len:]
+        lines = header_block.splitlines()
+        if not lines:
+            break
+        match = re.match(r'HTTP/\S+\s+(\d{3})\b', lines[0])
+        if not match:
+            return None, {}, raw
+        status = int(match.group(1))
+        headers = {}
+        for line in lines[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                headers[k.strip().lower()] = v.strip()
+        if status not in (100, 301, 302, 303, 307, 308):
+            break
+    return status, headers, rest
+
+
 class Watcher:
-    def __init__(self, state_dir, dry=False, quiet=False):
+    def __init__(self, state_dir, dry=False, quiet=False, scheduled=False, clock=None):
         self.dir = Path(state_dir)
         self.path = self.dir / 'prs.json'
         self.dry = dry
         self.quiet = quiet
+        self.scheduled = scheduled
+        self.clock = clock or self._default_clock
         self.gh_bin = os.environ.get('FLEET_WATCH_GH') or shutil.which('gh', path=os.environ.get('PATH', '') + ':/opt/homebrew/bin') or 'gh'
         self.timeout = int(os.environ.get('FLEET_WATCH_GH_TIMEOUT') or 30)
+
+    @staticmethod
+    def _default_clock():
+        raw = os.environ.get('FLEET_WATCH_PRS_NOW')
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+        return time.time()
 
     # ---- state -------------------------------------------------------
     def load(self):
@@ -322,20 +378,36 @@ class Watcher:
                 {n: repository.get('i%d' % n) for n in issue_numbers},
                 {n: repository.get('d%d' % n) for n in discussion_numbers})
 
-    def fetch_advisory(self, repo, ghsa):
-        """REST GET of one repository security advisory; returns the snapshot of the fields we track.
-        Error text never includes the response body (a private advisory's text stays out of logs)."""
-        r = self.gh(['api', 'repos/%s/security-advisories/%s' % (repo, ghsa)])
-        if r.returncode != 0:
+    def fetch_advisory(self, repo, ghsa, etag=None):
+        """REST GET of one repository security advisory with ETag/If-None-Match (304 is free).
+
+        Returns `(snapshot_or_None, new_etag)` where `snapshot is None` means HTTP 304 Not Modified.
+        Error text never includes the response body (a private advisory's text stays out of logs).
+        """
+        args = ['api', '-i']
+        if isinstance(etag, str) and ETAG_SAFE.fullmatch(etag):
+            args += ['-H', 'If-None-Match: ' + etag]
+        args.append('repos/%s/security-advisories/%s' % (repo, ghsa))
+        r = self.gh(args)
+        status, headers, body = parse_http_response(r.stdout)
+        is_304 = (status == 304) or (
+            status is None and r.returncode != 0 and bool(re.fullmatch(r'gh:\s+HTTP 304', (r.stderr or '').strip()))
+        )
+        if r.returncode != 0 and not is_304:
             code = re.search(r'HTTP ([0-9]{3})', r.stderr or '')
             raise ValueError('advisory fetch failed: %s' % ('HTTP ' + code.group(1) if code else 'gh rc=%d' % r.returncode))
+        new_etag = headers.get('etag')
+        if not (isinstance(new_etag, str) and ETAG_SAFE.fullmatch(new_etag)):
+            new_etag = etag if is_304 else None
+        if is_304:
+            return None, new_etag
         try:
-            advisory = json.loads(r.stdout)
+            advisory = json.loads(body)
         except ValueError:
             raise ValueError('advisory response is not JSON')
         if not isinstance(advisory, dict) or not isinstance(advisory.get('state'), str):
             raise ValueError('advisory response has no state')
-        return self.advisory_snapshot(advisory)
+        return self.advisory_snapshot(advisory), new_etag
 
     # ---- one PR ------------------------------------------------------
     @staticmethod
@@ -543,25 +615,44 @@ class Watcher:
                 return self.check()
         return self.check()
 
-    def account(self, state, key, failed, label, subject):
+    def account(self, state, key, failed, label, subject, *, backoff=True):
         """Count a fetch failure (or recovery) for `key`; ping after FAIL_FAILS_AFTER in a row, once.
+        Records exponential backoff (`next_retry_at`) used in `--scheduled` mode to prevent retry storms
+        unless `backoff=False` (e.g. a partial GraphQL response with healthy sibling items).
         Returns 1 for a failure."""
         fetch = state['fetch'].setdefault(key, {'fails': 0, 'alerted': False})
         if failed:
             fetch['fails'] += 1
+            if backoff:
+                if re.search(r'HTTP (403|404|429)\b', failed):
+                    delay = min(RETRY_HARD_BASE_SECONDS * (2 ** min(fetch['fails'] - 1, 5)), RETRY_MAX_SECONDS)
+                else:
+                    delay = min(RETRY_BASE_SECONDS * (2 ** min(fetch['fails'] - 1, 6)), RETRY_MAX_SECONDS)
+                if not self.dry:
+                    fetch['next_retry_at'] = self.clock() + delay
+            elif not self.dry:
+                fetch.pop('next_retry_at', None)
             log_line(self.dir, 'fetch failed for %s (%d in a row): %s' % (subject, fetch['fails'], failed))
             print('%s: fetch failed for %s (%d in a row): %s' % (label, subject, fetch['fails'], failed), file=sys.stderr)
             if fetch['fails'] >= FAIL_FAILS_AFTER and not fetch['alerted'] and self.ping('%s: fetch failing for %s' % (label, subject)):
                 fetch['alerted'] = True
             return 1
+        fetch.pop('next_retry_at', None)
         if fetch['fails']:
             if not fetch['alerted'] or self.ping('%s: fetch recovered for %s' % (label, subject)):
                 fetch['fails'], fetch['alerted'] = 0, False
         return 0
 
+    def _in_backoff(self, state, key, now):
+        if not self.scheduled:
+            return False
+        fetch = state['fetch'].get(key)
+        return bool(isinstance(fetch, dict) and now < fetch.get('next_retry_at', 0))
+
     def check(self):
         state = self.load()
         synced = self.sync_watch_dir(state)
+        now = self.clock()
         groups = {}
         for kind in ('prs', 'issues', 'discussions'):
             for key, entry in sorted(state[kind].items()):
@@ -573,9 +664,10 @@ class Watcher:
                 self.save(state)
             self.info('nothing active to check')
             return 0
-        me = self.whoami(state) if groups else ''
+        active_groups = {r: g for r, g in groups.items() if not self._in_backoff(state, r, now)}
+        me = self.whoami(state) if active_groups else ''
         errors = 0
-        for repo, group in sorted(groups.items()):
+        for repo, group in sorted(active_groups.items()):
             failed = None
             prs, issues, discussions = {}, {}, {}
             try:
@@ -594,7 +686,12 @@ class Watcher:
                 failed = '%s: %s' % (type(error).__name__, error)
                 prs, issues, discussions = {}, {}, {}
             repo_label = 'prs' if group['prs'] else ('issues' if group['issues'] else 'discussions')
-            errors += self.account(state, repo, failed, repo_label, repo)
+            has_good_sibling = (
+                any(isinstance(v, dict) for v in prs.values())
+                or any(isinstance(v, dict) for v in issues.values())
+                or any(isinstance(v, dict) for v in discussions.values())
+            )
+            errors += self.account(state, repo, failed, repo_label, repo, backoff=not has_good_sibling)
             # Good aliases are processed even when a sibling alias was missing.
             for number in group['prs']:
                 pr = prs.get(number)
@@ -610,38 +707,49 @@ class Watcher:
                     self.one_discussion(state, repo, number, disc, me)
             self.save(state)
         for key, entry in advisories:
+            fetch_key = 'advisory:' + key
+            if self._in_backoff(state, fetch_key, now):
+                continue
             repo, ghsa = entry['repo'], entry['ghsa']
-            failed, snap = None, None
+            failed, snap, new_etag = None, None, None
             try:
                 if not SLUG.match(repo) or not GHSA.match(ghsa):
                     raise ValueError('bad advisory entry in the state file')
-                snap = self.fetch_advisory(repo, ghsa)
+                snap, new_etag = self.fetch_advisory(repo, ghsa, etag=entry.get('etag'))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 failed = '%s: %s' % (type(error).__name__, error if isinstance(error, ValueError) else '')
-            errors += self.account(state, 'advisory:' + key, failed, 'advisory', '%s %s' % (repo, ghsa))
-            if snap is not None:
-                self.one_advisory(entry, repo, ghsa, snap)
+            errors += self.account(state, fetch_key, failed, 'advisory', '%s %s' % (repo, ghsa))
+            if failed is None:
+                if snap is not None:
+                    if self.one_advisory(entry, repo, ghsa, snap) and new_etag and not self.dry:
+                        entry['etag'] = new_etag
+                else:
+                    if new_etag and not self.dry:
+                        entry['etag'] = new_etag
+                    self.info('https://github.com/%s/security/advisories/%s no news (304)' % (repo, ghsa), 'advisories')
         self.save(state)
         return 1 if errors else 0
 
     def deliver(self, kind, url, entry, events, delta, apply, note=''):
-        """Baseline silently, or ping the events and advance the entry only after the ping succeeds."""
+        """Baseline silently, or ping the events and advance the entry only after the ping succeeds.
+        Returns True if state was applied (or no ping was needed), False if the ping failed."""
         if events is None:
             self.info('%s baseline recorded%s (silent)' % (url, note), kind)
             if not self.dry:
                 apply(entry, delta)
-            return
+            return True
         if not events:
             self.info('%s no news' % url, kind)
             if not self.dry:
                 apply(entry, delta)
-            return
+            return True
         message = ('%s: %s %s' % (LABEL[kind], url, '; '.join(events)))[:400]
         if self.ping(message):
             if not self.dry:
                 apply(entry, delta)
-        else:
-            print('%s: ping failed for %s; will retry next run' % (LABEL[kind], url), file=sys.stderr)
+            return True
+        print('%s: ping failed for %s; will retry next run' % (LABEL[kind], url), file=sys.stderr)
+        return False
 
     def one(self, state, repo, number, pr, me):
         entry = state['prs']['%s#%d' % (repo, number)]
@@ -668,7 +776,7 @@ class Watcher:
         url = 'https://github.com/%s/security/advisories/%s' % (repo, ghsa)
         events, delta = self.examine_advisory(entry, snap)
         note = ', already ' + snap['state'] if self.advisory_done(snap) else ''
-        self.deliver('advisories', url, entry, events, delta, self.apply_advisory, note)
+        return self.deliver('advisories', url, entry, events, delta, self.apply_advisory, note)
 
     # ---- add-time kind check ------------------------------------------
     def verify_kind(self, repo, numbers, want):
@@ -821,7 +929,7 @@ def main(argv=None):
     check.add_argument('--dry-run', action='store_true', help='read GitHub, print would-be pings, write and send nothing')
     args = parser.parse_args(argv)
     cmd = args.cmd or 'check'
-    watcher = Watcher(args.state_dir, dry=getattr(args, 'dry_run', False), quiet=args.scheduled)
+    watcher = Watcher(args.state_dir, dry=getattr(args, 'dry_run', False), quiet=args.scheduled, scheduled=args.scheduled)
     try:
         if cmd == 'add':
             return command_add(watcher, args.kind, args.repo, args.targets)

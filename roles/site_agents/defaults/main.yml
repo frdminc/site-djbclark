@@ -34,6 +34,8 @@ site_agents_system_state_plist: >-
 site_agents_hibernate_label: "com.{{ site_ns }}.hibernate-disk-check"
 site_agents_hibernate_script: "{{ site_agents_bin_dir }}/hibernate-disk-check"
 site_agents_hibernate_threshold_gb: 25
+site_agents_diskfree_auto_threshold_gb: 15
+site_agents_diskfree_auto_cooldown_secs: 21600
 site_agents_hibernate_plist: >-
   {{ site_agents_launchagents_dir }}/{{ site_agents_hibernate_label }}.plist
 site_agents_hibernate_log: "{{ site_agents_state_dir }}/hibernate-disk-check.log"
@@ -118,6 +120,8 @@ site_agents_landing_health_script: "{{ site_agents_bin_dir }}/landing-health"
 site_agents_chrome_cache_trim_script: "{{ site_agents_bin_dir }}/chrome-cache-trim"
 site_agents_apfs_compress_script: "{{ site_agents_bin_dir }}/apfs-compress"
 site_agents_sqlite_vacuum_script: "{{ site_agents_bin_dir }}/sqlite-vacuum"
+site_agents_tmpdir_media_clean_script: "{{ site_agents_bin_dir }}/tmpdir-media-clean"
+site_agents_tmpdir_media_clean_min_age_hours: 24
 # Databases (HOME-relative; globs allowed) whose free pages the weekly sqlite-vacuum
 # job gives back. It vacuums one only when >= 30% of its pages are free, >= 50 MB
 # would come back and no process has it open, so live app stores (opencode,
@@ -130,7 +134,6 @@ site_agents_sqlite_vacuum_dbs:
   - Library/Application Support/Zed/recovery-backups/*.sqlite
   - .local/share/opencode/opencode.db
   - .basic-memory/memory.db
-  - .superbrain-server/superbrain.db
 # uv processes the apfs-compress job ignores when deciding whether uv is idle
 # (long-lived servers that hold the uv cache lock for days). ERE for grep -E.
 # Cold agent transcripts (HOME-relative) that the apfs-compress job also compresses:

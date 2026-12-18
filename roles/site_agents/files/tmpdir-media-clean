@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Age- and open-file-guarded cleanup for orphaned tool/media temp files in $TMPDIR.
+
+Prevents leaked temp media downloads (e.g. tmp*/audio_*.mp3/.webm) from silently
+filling the Mac SSD. Safe to run from Jobber (daily) and from hibernate-disk-check
+Tier 1 low-disk auto-reclaim.
+
+Safety invariants (fail-closed):
+- Only operates on a dedicated per-user temp directory ($TMPDIR or
+  `getconf DARWIN_USER_TEMP_DIR`, overrideable via TMPDIR_CLEAN_ROOT); refuses
+  `/`, `$HOME`, `/tmp`, `/private/tmp`, `/var/tmp`, or symlinked roots.
+- Only inspects top-level subdirectories matching the tool-temp prefix allowlist
+  (`tmp*`, `yt-dlp*`, `ffmpeg*`), never touching unrelated macOS/app dirs.
+- Only removes regular files matching known media/download temp patterns whose
+  mtime is at least `--min-age-hours` old (default 24h).
+- Never follows symlinks.
+- Queries `lsof` before deleting; skips any open file and fails closed if `lsof`
+  is missing or errors unexpectedly.
+- Removes an inspected temp subdirectory only when it was already at least
+  `--min-age-hours` old (captured before child unlinks) and is empty afterward.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DIR_PREFIXES = ("tmp", "yt-dlp", "ffmpeg")
+MEDIA_EXTS = frozenset(
+    {
+        ".aac",
+        ".flac",
+        ".m4a",
+        ".mkv",
+        ".mp3",
+        ".mp4",
+        ".ogg",
+        ".opus",
+        ".part",
+        ".wav",
+        ".webm",
+        ".ytdl",
+    }
+)
+FORBIDDEN_ROOTS = frozenset(
+    {"/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"}
+)
+
+
+def _darwin_user_temp_dir() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["getconf", "DARWIN_USER_TEMP_DIR"],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _validate_root(raw: str, *, require_var_folders: bool) -> Path | None:
+    p = Path(raw)
+    if p.is_symlink() or not p.is_dir():
+        return None
+    resolved = p.resolve()
+    home = Path.home().resolve()
+    if str(resolved) in FORBIDDEN_ROOTS or resolved == home:
+        return None
+    # Without an explicit --root/TMPDIR_CLEAN_ROOT override, require macOS's
+    # per-user temp tree (/var/folders/... or /private/var/folders/...) so a
+    # stray TMPDIR pointing at ~/Downloads or /Users can never be scanned.
+    if require_var_folders:
+        rstr = str(resolved)
+        if not rstr.startswith(("/var/folders/", "/private/var/folders/")):
+            return None
+    return resolved
+
+
+def _resolve_root(explicit: str | None = None) -> Path | None:
+    override = explicit or os.environ.get("TMPDIR_CLEAN_ROOT")
+    if override:
+        return _validate_root(override, require_var_folders=False)
+    env_tmpdir = os.environ.get("TMPDIR")
+    if env_tmpdir:
+        candidate = _validate_root(env_tmpdir, require_var_folders=True)
+        if candidate is not None:
+            return candidate
+    darwin_tmp = _darwin_user_temp_dir()
+    if darwin_tmp:
+        return _validate_root(darwin_tmp, require_var_folders=True)
+    return None
+
+
+def _is_media_temp_file(name: str) -> bool:
+    low = name.lower()
+    if low.startswith("audio_") and "." in low:
+        return True
+    for ext in MEDIA_EXTS:
+        if low.endswith(ext):
+            return True
+    return False
+
+
+def _open_paths(candidates: list[Path], lsof_bin: str) -> set[str] | None:
+    """Return set of resolved open file paths, or None on lsof failure (fail-closed)."""
+    if not candidates:
+        return set()
+    if not shutil.which(lsof_bin) and not os.path.isfile(lsof_bin):
+        return None
+    opened: set[str] = set()
+    # Chunk argv to avoid ARG_MAX on large candidate lists.
+    chunk_size = 200
+    for i in range(0, len(candidates), chunk_size):
+        chunk = [str(p) for p in candidates[i : i + chunk_size]]
+        try:
+            proc = subprocess.run(
+                [lsof_bin, "-w", "-F", "n", "--", *chunk],
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        # Real lsof exits 0 when ALL listed paths are open, and 1 when ANY
+        # listed path is not open (while still printing open matches on stdout)
+        # OR on fatal CLI/permission errors (which write to stderr). With -w
+        # suppressing benign warnings, fail closed on any non-empty stderr or
+        # any exit code outside (0, 1).
+        if proc.returncode in (0, 1) and not proc.stderr.strip():
+            for line in proc.stdout.splitlines():
+                if line.startswith("n") and len(line) > 1:
+                    opened.add(os.path.realpath(line[1:]))
+        else:
+            return None
+    return opened
+
+
+def _within_root(path: Path, root: Path) -> bool:
+    try:
+        return os.path.commonpath([str(root), str(path)]) == str(root) and path != root
+    except ValueError:
+        return False
+
+
+def clean_tmpdir(
+    root: Path,
+    *,
+    min_age_hours: float = 24.0,
+    dry_run: bool = False,
+    now: float | None = None,
+    lsof_bin: str = "lsof",
+) -> tuple[int, int, int, int]:
+    """Return (files_removed, dirs_removed, bytes_reclaimed, exit_code)."""
+    if min_age_hours < 1.0:
+        raise ValueError("min_age_hours must be >= 1")
+    now_ts = time.time() if now is None else now
+    cutoff = now_ts - (min_age_hours * 3600.0)
+
+    root_resolved = root.resolve()
+    candidates: list[tuple[Path, int]] = []
+    dir_mtimes: dict[Path, float] = {}
+
+    try:
+        top_entries = list(os.scandir(root_resolved))
+    except OSError as exc:
+        print(
+            f"tmpdir-media-clean: cannot scan {root_resolved}: {exc}", file=sys.stderr
+        )
+        return (0, 0, 0, 1)
+
+    for entry in top_entries:
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            continue
+        if not entry.name.startswith(DIR_PREFIXES):
+            continue
+        dir_path = root_resolved / entry.name
+        try:
+            dir_stat = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        dir_mtimes[dir_path] = dir_stat.st_mtime
+
+        for cur_root, dirnames, filenames in os.walk(dir_path, followlinks=False):
+            cur_path = Path(cur_root)
+            # Prune symlinked subdirs so os.walk never traverses them.
+            dirnames[:] = [d for d in dirnames if not (cur_path / d).is_symlink()]
+            for fname in filenames:
+                if not _is_media_temp_file(fname):
+                    continue
+                fpath = cur_path / fname
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if not os.path.isfile(fpath) or fpath.is_symlink():
+                    continue
+                if st.st_mtime <= cutoff and _within_root(
+                    fpath.resolve(), root_resolved
+                ):
+                    candidates.append((fpath, st.st_size))
+
+    if not candidates:
+        return (0, 0, 0, 0)
+
+    opened = _open_paths([p for p, _ in candidates], lsof_bin=lsof_bin)
+    if opened is None:
+        print(
+            "tmpdir-media-clean: lsof check failed; refusing to delete (fail-closed)",
+            file=sys.stderr,
+        )
+        return (0, 0, 0, 1)
+
+    files_removed = 0
+    bytes_reclaimed = 0
+    touched_dirs: set[Path] = set()
+
+    for fpath, size in candidates:
+        real = os.path.realpath(fpath)
+        if real in opened:
+            continue
+        if dry_run:
+            files_removed += 1
+            bytes_reclaimed += size
+            continue
+        try:
+            fpath.unlink()
+            files_removed += 1
+            bytes_reclaimed += size
+            # Track ancestor dirs inside root up to the top-level tmp* dir.
+            parent = fpath.parent
+            while parent != root_resolved and _within_root(parent, root_resolved):
+                touched_dirs.add(parent)
+                parent = parent.parent
+        except OSError:
+            continue
+
+    dirs_removed = 0
+    if not dry_run:
+        # Remove deepest subdirectories first if empty and original top dir was old.
+        for dpath in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+            top = root_resolved / dpath.relative_to(root_resolved).parts[0]
+            if dir_mtimes.get(top, now_ts) > cutoff:
+                continue
+            try:
+                dpath.rmdir()
+                dirs_removed += 1
+            except OSError:
+                continue
+
+    return (files_removed, dirs_removed, bytes_reclaimed, 0)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Age/lsof-guarded cleanup for orphaned media temp files in $TMPDIR."
+    )
+    parser.add_argument(
+        "--root",
+        default=None,
+        help="Override temp root directory (default: TMPDIR_CLEAN_ROOT or TMPDIR).",
+    )
+    parser.add_argument(
+        "--min-age-hours",
+        type=float,
+        default=float(os.environ.get("TMPDIR_CLEAN_MIN_AGE_HOURS", "24")),
+        help="Minimum file/dir age in hours before removal (default: 24, minimum: 1).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report matching files and bytes without deleting anything.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.min_age_hours < 1.0:
+        print("tmpdir-media-clean: --min-age-hours must be >= 1", file=sys.stderr)
+        return 2
+
+    root = _resolve_root(args.root)
+    if root is None:
+        print(
+            "tmpdir-media-clean: no safe per-user temp directory resolved",
+            file=sys.stderr,
+        )
+        return 0
+
+    lsof_bin = os.environ.get("TMPDIR_CLEAN_LSOF_BIN", "lsof")
+    files_n, dirs_n, nbytes, rc = clean_tmpdir(
+        root,
+        min_age_hours=args.min_age_hours,
+        dry_run=args.dry_run,
+        lsof_bin=lsof_bin,
+    )
+    if rc != 0:
+        return rc
+    if files_n > 0 or dirs_n > 0:
+        verb = "would remove" if args.dry_run else "removed"
+        mib = nbytes / (1024 * 1024)
+        print(
+            f"tmpdir-media-clean: {verb} {files_n} file(s) and {dirs_n} dir(s), "
+            f"reclaimed {mib:.2f} MiB under {root}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -5,23 +5,37 @@ Commands:
   gradle-cache-repin resolve
       Latest GitHub release of fosterstack/cache -> its image's index digest on ghcr.io.
       Prints tag=, version=, digest= lines (GITHUB_OUTPUT format).
+  gradle-cache-repin verify TAG DIGEST
+      Verify TAG/DIGEST against the pinned FosterStack release root key
+      (.github/keys/fosterstack-release-key-root.pub) via Cosign:
+      1. Root-key signature and validity window of release-key-manifest.json
+         (both the release asset and upstream main's .github/policy copy for
+         published revocations; offline-root rollback requires out-of-band pin update).
+      2. Rekor-logged image signature on ghcr.io/fosterstack/cache@DIGEST.
+      3. Rekor-logged SLSA v1 provenance.bundle.json signature, subject digest,
+         and release.yml tag binding, cross-checked against digests.json.
   gradle-cache-repin current
       The pin in nixos/vps-hub/gradle-cache.nix: prints version=, digest=.
   gradle-cache-repin apply VERSION DIGEST
-      Rewrite the pin (gradle-cache.nix, registry/ports.yml, docs/gradle-remote-cache.md).
+      Rewrite the pin (gradle-cache.nix, registry/ports.yml,
+      docs/gradle-remote-cache.md).
       Prints changed=true|false and old_version=, old_digest=.
 
-Stdlib only (runs on a bare GitHub runner and on the Mac). GH_TOKEN, when set, authenticates
-the GitHub API call. Used by .github/workflows/gradle-cache-repin.yml; see
-docs/gradle-remote-cache.md, "Upgrade the image".
+Stdlib only (runs on a bare GitHub runner and Mac; `verify` uses `gh` and `cosign`).
+GH_TOKEN, when set, authenticates GitHub API calls. Used by
+.github/workflows/gradle-cache-repin.yml; see docs/gradle-remote-cache.md.
 """
 
+import base64
+from datetime import datetime, timezone
 import json
 import os
-import re
-import sys
-import urllib.request
 from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
 
 UPSTREAM = "fosterstack/cache"
 IMAGE = f"ghcr.io/{UPSTREAM}"
@@ -29,6 +43,12 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "nixos/vps-hub/gradle-cache.nix"
 PORTS = ROOT / "registry/ports.yml"
 DOC = ROOT / "docs/gradle-remote-cache.md"
+ROOT_KEY = ROOT / ".github/keys/fosterstack-release-key-root.pub"
+
+SLSA_PROVENANCE_V1 = "https://slsa.dev/provenance/v1"
+EXPECTED_WORKFLOW_PREFIX = (
+    f"https://github.com/{UPSTREAM}/.github/workflows/release.yml@"
+)
 
 INDEX_TYPES = (
     "application/vnd.oci.image.index.v1+json",
@@ -36,10 +56,11 @@ INDEX_TYPES = (
 )
 PIN_RE = re.compile(
     r"# ghcr\.io/fosterstack/cache:(?P<version>\S+)\n"
-    r"\s*image = \"ghcr\.io/fosterstack/cache@(?P<digest>sha256:[0-9a-f]{64})\";"
+    r'\s*image = "ghcr\.io/fosterstack/cache@(?P<digest>sha256:[0-9a-f]{64})";'
 )
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
 
 
 def die(msg):
@@ -79,6 +100,310 @@ def resolve():
     print(f"tag={tag}\nversion={version}\ndigest={digest}")
 
 
+def _parse_iso_utc(raw, field):
+    if not isinstance(raw, str) or not raw.strip():
+        die(f"release-key-manifest.json: invalid {field} {raw!r}")
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        die(f"release-key-manifest.json: unparseable {field} {raw!r}: {exc}")
+    if dt.tzinfo is None:
+        die(f"release-key-manifest.json: {field} {raw!r} has no timezone")
+    return dt.astimezone(timezone.utc)
+
+
+def validate_key_manifest(manifest, now=None):
+    if not isinstance(manifest, dict):
+        die("release-key-manifest.json: expected JSON object")
+    pub = manifest.get("public_key")
+    if not isinstance(pub, str) or "-----BEGIN PUBLIC KEY-----" not in pub:
+        die("release-key-manifest.json: missing PEM public_key")
+    now = now or datetime.now(timezone.utc)
+    valid_from = _parse_iso_utc(manifest.get("valid_from"), "valid_from")
+    if now < valid_from:
+        die(f"release key not yet valid (valid_from={valid_from.isoformat()})")
+    if manifest.get("valid_to") not in (None, ""):
+        valid_to = _parse_iso_utc(manifest["valid_to"], "valid_to")
+        if now >= valid_to:
+            die(f"release key expired (valid_to={valid_to.isoformat()})")
+    if manifest.get("revoked_at") not in (None, ""):
+        revoked_at = _parse_iso_utc(manifest["revoked_at"], "revoked_at")
+        if now >= revoked_at:
+            die(f"release key revoked (revoked_at={revoked_at.isoformat()})")
+    return pub
+
+
+def _reject_dup_keys(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _load_json_strict(path):
+    try:
+        return json.loads(path.read_text(), object_pairs_hook=_reject_dup_keys)
+    except (OSError, ValueError) as exc:
+        die(f"{path.name}: invalid JSON: {exc}")
+
+
+def validate_provenance_bundle(bundle, tag, digest, digests_map):
+    if not isinstance(digests_map, dict):
+        die("digests.json: expected JSON object")
+    if digests_map.get("image-production") != digest:
+        die(
+            f"digests.json image-production={digests_map.get('image-production')!r} "
+            f"does not match resolved digest {digest!r}"
+        )
+    if not isinstance(bundle, dict):
+        die("provenance.bundle.json: expected JSON object")
+    if "messageSignature" in bundle or "base64Signature" in bundle:
+        die(
+            "provenance.bundle.json: unexpected non-DSSE signature field "
+            "alongside dsseEnvelope"
+        )
+    dsse = bundle.get("dsseEnvelope")
+    if not isinstance(dsse, dict) or not isinstance(dsse.get("payload"), str):
+        die("provenance.bundle.json: missing dsseEnvelope.payload")
+    try:
+        payload = json.loads(
+            base64.b64decode(dsse["payload"], validate=True),
+            object_pairs_hook=_reject_dup_keys,
+        )
+    except Exception as exc:
+        die(f"provenance.bundle.json: invalid base64/JSON payload: {exc}")
+    if not isinstance(payload, dict):
+        die("provenance.bundle.json: expected JSON object payload")
+    if payload.get("predicateType") != SLSA_PROVENANCE_V1:
+        die(
+            f"provenance.bundle.json: unexpected predicateType "
+            f"{payload.get('predicateType')!r}"
+        )
+    want_hex = digest.removeprefix("sha256:")
+    subjects = payload.get("subject")
+    if not isinstance(subjects, list) or not any(
+        isinstance(s, dict)
+        and s.get("name") == "image-production"
+        and isinstance(s.get("digest"), dict)
+        and s["digest"].get("sha256") == want_hex
+        for s in subjects
+    ):
+        die(f"provenance.bundle.json: no image-production subject matching {digest}")
+    pred = payload.get("predicate")
+    bdef = pred.get("buildDefinition") if isinstance(pred, dict) else None
+    ext = bdef.get("externalParameters") if isinstance(bdef, dict) else None
+    if not isinstance(ext, dict):
+        die(
+            "provenance.bundle.json: missing "
+            "predicate.buildDefinition.externalParameters"
+        )
+    want_ref = f"refs/tags/{tag}"
+    want_wf = f"{EXPECTED_WORKFLOW_PREFIX}{want_ref}"
+    if ext.get("ref") != want_ref:
+        die(
+            f"provenance.bundle.json: externalParameters.ref={ext.get('ref')!r}, "
+            f"expected {want_ref!r}"
+        )
+    if ext.get("workflow") != want_wf:
+        die(
+            f"provenance.bundle.json: externalParameters.workflow="
+            f"{ext.get('workflow')!r}, expected {want_wf!r}"
+        )
+
+
+def _run_cmd(cmd, cwd=None, check=True):
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        die(f"{' '.join(cmd)} failed (rc={proc.returncode}): {detail}")
+    return proc
+
+
+def _fetch_main_key_manifest(out_dir):
+    """Fetch upstream main's root-signed key manifest + sig for revocations."""
+    manifest_path = out_dir / "main-release-key-manifest.json"
+    sig_path = out_dir / "main-release-key-manifest.sig"
+    for remote, dest in (
+        (".github/policy/release-key-manifest.json", manifest_path),
+        (".github/policy/release-key-manifest.sig", sig_path),
+    ):
+        cmd = [
+            "gh",
+            "api",
+            f"repos/{UPSTREAM}/contents/{remote}?ref=main",
+            "-H",
+            "Accept: application/vnd.github.raw",
+        ]
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0:
+            detail = (
+                (proc.stderr or proc.stdout or b"").decode(errors="replace").strip()
+            )
+            die(f"{' '.join(cmd)} failed (rc={proc.returncode}): {detail}")
+        dest.write_bytes(proc.stdout)
+    return manifest_path, sig_path
+
+
+def verify(tag, digest, root_key=None, now=None):
+    if not TAG_RE.fullmatch(tag):
+        die(f"bad TAG {tag!r} (expected vMAJOR.MINOR.PATCH)")
+    if not DIGEST_RE.fullmatch(digest):
+        die(f"bad DIGEST {digest!r}")
+    root_key = Path(root_key) if root_key is not None else ROOT_KEY
+    if not root_key.is_file():
+        die(f"pinned root key missing: {root_key}")
+
+    image_ref = f"{IMAGE}@{digest}"
+    with tempfile.TemporaryDirectory(prefix="fosterstack-verify-") as td:
+        tdp = Path(td)
+        _run_cmd(
+            [
+                "gh",
+                "release",
+                "download",
+                tag,
+                "--repo",
+                UPSTREAM,
+                "-p",
+                "release-key-manifest.json",
+                "-p",
+                "release-key-manifest.sig",
+                "-p",
+                "provenance.bundle.json",
+                "-p",
+                "digests.json",
+                "-D",
+                td,
+            ]
+        )
+
+        manifest_path = tdp / "release-key-manifest.json"
+        sig_path = tdp / "release-key-manifest.sig"
+        prov_path = tdp / "provenance.bundle.json"
+        digests_path = tdp / "digests.json"
+        for req in (manifest_path, sig_path, prov_path, digests_path):
+            if not req.is_file():
+                die(f"release {tag} missing required asset {req.name}")
+
+        # 1. Verify the release signing key against our pinned offline root key,
+        # and cross-check upstream main's root-signed manifest for published
+        # revocations of the same key_id (note: an attacker who compromises the
+        # upstream repo can still serve an older unrevoked manifest, so root-key
+        # rotation or out-of-band compromise requires updating our in-repo pin).
+        _run_cmd(
+            [
+                "cosign",
+                "verify-blob",
+                "--key",
+                str(root_key),
+                "--signature",
+                str(sig_path),
+                "--insecure-ignore-tlog",
+                str(manifest_path),
+            ]
+        )
+        manifest = _load_json_strict(manifest_path)
+        release_pub = validate_key_manifest(manifest, now=now)
+        rel_key_id = manifest.get("key_id")
+        if not isinstance(rel_key_id, str) or not rel_key_id.strip():
+            die("release-key-manifest.json: missing key_id")
+
+        main_manifest_path, main_sig_path = _fetch_main_key_manifest(tdp)
+        _run_cmd(
+            [
+                "cosign",
+                "verify-blob",
+                "--key",
+                str(root_key),
+                "--signature",
+                str(main_sig_path),
+                "--insecure-ignore-tlog",
+                str(main_manifest_path),
+            ]
+        )
+        main_manifest = _load_json_strict(main_manifest_path)
+        main_pub = validate_key_manifest(main_manifest, now=now)
+        main_key_id = main_manifest.get("key_id")
+        if not isinstance(main_key_id, str) or not main_key_id.strip():
+            die("main release-key-manifest.json: missing key_id")
+        if main_key_id != rel_key_id or main_pub != release_pub:
+            die(
+                f"release key_id {rel_key_id!r} does not match active upstream "
+                f"main key_id {main_key_id!r} (key rotated or retired)"
+            )
+
+        release_pub_path = tdp / "release-key.pub"
+        release_pub_path.write_text(release_pub)
+
+        # 2. Verify the Rekor-logged OCI image signature (legacy v2 format on
+        # v0.3.2; fall back to new bundle format if upstream migrates later).
+        legacy = _run_cmd(
+            [
+                "cosign",
+                "verify",
+                "--key",
+                str(release_pub_path),
+                "--new-bundle-format=false",
+                image_ref,
+            ],
+            check=False,
+        )
+        if legacy.returncode != 0:
+            modern = _run_cmd(
+                [
+                    "cosign",
+                    "verify",
+                    "--key",
+                    str(release_pub_path),
+                    "--new-bundle-format=true",
+                    image_ref,
+                ],
+                check=False,
+            )
+            if modern.returncode != 0:
+                detail = (
+                    (legacy.stderr or legacy.stdout or "").strip()
+                    + " | "
+                    + (modern.stderr or modern.stdout or "").strip()
+                )
+                die(f"cosign verify failed for {image_ref}: {detail}")
+
+        # 3. Verify the Rekor-logged SLSA v1 provenance attestation and claims.
+        # Pin --new-bundle-format=true so Cosign parses the protobuf Sigstore
+        # bundle strictly via protojson (no legacy LocalSignedPayload fallback).
+        _run_cmd(
+            [
+                "cosign",
+                "verify-blob-attestation",
+                "--key",
+                str(release_pub_path),
+                "--bundle",
+                str(prov_path),
+                "--new-bundle-format=true",
+                "--type",
+                SLSA_PROVENANCE_V1,
+                "--check-claims=false",
+                os.devnull,
+            ]
+        )
+        validate_provenance_bundle(
+            _load_json_strict(prov_path),
+            tag=tag,
+            digest=digest,
+            digests_map=_load_json_strict(digests_path),
+        )
+
+    print(
+        f"Provenance verified: {digest} signed by FosterStack release key "
+        f"(root-key verified) for {UPSTREAM} at {tag}."
+    )
+
+
 def current():
     m = PIN_RE.search(CONFIG.read_text())
     if not m:
@@ -89,7 +414,10 @@ def current():
 def replace_once(path, old, new):
     text = path.read_text()
     if text.count(old) != 1:
-        die(f"{path.relative_to(ROOT)}: expected exactly one {old!r}, found {text.count(old)}")
+        die(
+            f"{path.relative_to(ROOT)}: expected exactly one {old!r}, "
+            f"found {text.count(old)}"
+        )
     path.write_text(text.replace(old, new))
 
 
@@ -101,22 +429,33 @@ def apply(version, digest):
     if changed:
         replace_once(CONFIG, f"# {IMAGE}:{old_version}\n", f"# {IMAGE}:{version}\n")
         replace_once(CONFIG, f"{IMAGE}@{old_digest}", f"{IMAGE}@{digest}")
-        replace_once(PORTS, f"FosterStack cache v{old_version} ", f"FosterStack cache v{version} ")
+        replace_once(
+            PORTS,
+            f"FosterStack cache v{old_version} ",
+            f"FosterStack cache v{version} ",
+        )
         replace_once(DOC, f"`{IMAGE}:{old_version}`", f"`{IMAGE}:{version}`")
-    print(f"changed={str(changed).lower()}\nold_version={old_version}\nold_digest={old_digest}")
+    print(
+        f"changed={str(changed).lower()}\nold_version={old_version}\nold_digest={old_digest}"
+    )
 
 
 def main(argv):
     match argv:
         case ["resolve"]:
             resolve()
+        case ["verify", tag, digest]:
+            verify(tag, digest)
         case ["current"]:
             version, digest = current()
             print(f"version={version}\ndigest={digest}")
         case ["apply", version, digest]:
             apply(version, digest)
         case _:
-            die("usage: gradle-cache-repin resolve | current | apply VERSION DIGEST")
+            die(
+                "usage: gradle-cache-repin "
+                "resolve | verify TAG DIGEST | current | apply VERSION DIGEST"
+            )
 
 
 if __name__ == "__main__":

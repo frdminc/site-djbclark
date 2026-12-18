@@ -41,9 +41,10 @@
 #
 # GitHub repos: FLEET_WATCH_REPOS (default "pkb-rocks/plektra", added 2026-10-06: notify
 # when Plektra, Pastiera's successor, first publishes code so the private port can move).
-# Each repo is "<head sha>/<release count>", fetched with gh at most every
-# FLEET_WATCH_REPO_INTERVAL seconds (default 3600) and cached in between; a failed fetch
-# keeps the cached value, so a network blip is not reported as a change.
+# Each repo is "<head sha>/<release count>", fetched via GraphQL (0 REST quota, capped
+# at 100 releases for continuity) at most every FLEET_WATCH_REPO_INTERVAL seconds
+# (default 3600) and cached in between; a failed fetch keeps the cached value and backs
+# off for FLEET_WATCH_REPO_INTERVAL so a network or quota blip does not retry every 5 min.
 #
 # Wedged sshd (2026-10-10): a phone's Termux sshd can wedge - listening on 8022 but
 # never accepting, the accept queue fills (Recv-Q over the backlog in ss -ltn), and
@@ -87,7 +88,8 @@
 # never carry comment or review text (third-party text: the F-CRIT-1 lesson from the paused upstream watcher below),
 # only kind, login, review state, check names and short sha, each cut to [A-Za-z0-9 ._:/#@+-] and 60 characters. A
 # PR's state advances only after its ping succeeds, so a failed ping retries next run; 6 failed fetches in a row for a
-# repo send one ping, and one more on recovery. FLEET_WATCH_GH names the gh binary. `prs check --dry-run` reads GitHub
+# repo send one ping, and one more on recovery (in --scheduled mode, exponential backoff stretches retries from 5m/15m up
+# to 6h so broken items or 403/404 advisories do not burn quota every 5 min). FLEET_WATCH_GH names the gh binary. `prs check --dry-run` reads GitHub
 # and prints what it would ping, but sends and writes nothing. It does not feed the status line.
 # The same script also watches issues and a repository security advisory (2026-11-21, operator ruling "Issues and
 # advisory"), one `fleet_watch_prs.py --scheduled` call per run for all three kinds. `fleet-watch issues add OWNER/REPO N`
@@ -118,12 +120,13 @@
 # failed ping leaves the thread untouched, so the next run retries. (2) The event is queued as
 # pending (a merge or a close is only pinged: there is nothing to prepare), and each run tries to
 # dispatch ONE detached claude worker for the oldest pending event
-# (acp-dispatch --detach --no-wait, task upstream-pr, brief = prompts/upstream-pr-review.md plus
+# (paseo run --no-wait, task upstream-pr, brief = prompts/upstream-pr-review.md plus
 # the event; the worker prepares a reply and stops, the prompt says never to post). The dispatch
 # waits, event kept pending and one ping per cause, when: a session is already on it (the lock
-# file $STATE_DIR/upstream-pr.lock names a live pid, or a bigteam job record of task upstream-pr is
+# file $STATE_DIR/upstream-pr.lock names a live pid, a native fleet-watch worker with matching
+# ade.task is active (or its listing fails), or a legacy bigteam job record of task upstream-pr is
 # open: no `closed`, no `finished`, no done marker, and younger than its timeout + 15 min), or no
-# Claude pool has FLEET_WATCH_UPSTREAM_MIN_HEADROOM percent left (aiuse --available; acp-dispatch
+# Claude pool has FLEET_WATCH_UPSTREAM_MIN_HEADROOM percent left (aiuse --available; native dispatch
 # also refuses, exit 5). A dispatch that fails 3 times, or an event pending over 24 h, is dropped
 # with a ping. Relay (2026-10-23, djbclark: "start work on that immediately, using /bigteam"): when
 # a session has registered with `fleet-watch upstream --relay-to <session>` ($STATE_DIR/
@@ -247,15 +250,13 @@ GETBACKUP_INTERVAL="${FLEET_WATCH_GETBACKUP_INTERVAL:-1800}"
 GETBACKUP_DOWN_AFTER="${FLEET_WATCH_GETBACKUP_DOWN_AFTER:-3}"
 GETBACKUP_TIMEOUT="${FLEET_WATCH_GETBACKUP_TIMEOUT:-40}"
 # Upstream PR watcher (2026-10-16); see "Upstream PR watcher" in the header.
-# Default OFF (2026-11-14): the feature has been paused since 2026-11-07 and its dispatcher, djbclark-ade's
-# bin/acp-dispatch, was deleted in the Wave 6 shim deletion (PR 699), so a scheduled dispatch would fail with
-# rc 127. A manual `fleet-watch upstream` still reads GitHub and pings; its worker dispatch needs a native
-# paseo run port first. The live CFEngine watcher is github.com/djbclark/upstream-watch.
+# Scheduled upstream review remains opt-in because it exposes agents to third-party PR text.
 UPSTREAM="${FLEET_WATCH_UPSTREAM:-off}"
 UPSTREAM_PROFILES="${FLEET_WATCH_UPSTREAM_PROFILES:-cfengine paseo}"
 UPSTREAM_SELF="${FLEET_WATCH_UPSTREAM_SELF:-}"
 UPSTREAM_INTERVAL="${FLEET_WATCH_UPSTREAM_INTERVAL:-300}"
 UPSTREAM_MIN_HEADROOM="${FLEET_WATCH_UPSTREAM_MIN_HEADROOM:-10}"
+# Legacy dispatch timeout; for native workers it bounds only the "overdue" ping (+20 min), never stops one.
 UPSTREAM_TIMEOUT="${FLEET_WATCH_UPSTREAM_TIMEOUT:-3600}"
 UPSTREAM_MAX_AGE="${FLEET_WATCH_UPSTREAM_MAX_AGE:-86400}"
 UPSTREAM_FAIL_AFTER="${FLEET_WATCH_UPSTREAM_FAIL_AFTER:-6}"
@@ -270,7 +271,7 @@ UPSTREAM_FAIL_AFTER="${FLEET_WATCH_UPSTREAM_FAIL_AFTER:-6}"
 FLEET_PASEO_SEND="$REPO_ROOT/bin/fleet_watch_paseo.py"
 UPSTREAM_GH="${FLEET_WATCH_GH:-gh}"
 UPSTREAM_AIUSE="${FLEET_WATCH_AIUSE:-$HOME/.local/bin/aiuse}"
-UPSTREAM_DISPATCH="${FLEET_WATCH_DISPATCH:-$HOME/src/djbclark-ade/bin/acp-dispatch}"
+UPSTREAM_DISPATCH="${FLEET_WATCH_DISPATCH:-}"
 BIGTEAM_ROOT="${ACP_DISPATCH_STATE:-$HOME/.local/state/bigteam}"
 UPSTREAM_DRY=0
 # Socket probes run under system python3, never bash's /dev/tcp: macOS SIGKILLs
@@ -509,20 +510,42 @@ PYEOF
 
 repo() {
   # "<head sha>/<releases>" for a GitHub repo, from a cache refreshed at most every REPO_INTERVAL.
-  local r=$1 cache="$STATE_DIR/repo-${1//\//_}" now sha rels
+  # Uses a single GraphQL call (0 REST core quota) and backs off for REPO_INTERVAL on failure.
+  local r=$1 cache="$STATE_DIR/repo-${1//\//_}" err_cache now out sha rels owner name
+  err_cache="$cache.err"
   now=$(gdate +%s)
   if [[ -f "$cache" ]] && ((now - $(gstat -c %Y "$cache") < REPO_INTERVAL)); then
     cat "$cache"
     return
   fi
-  sha=$(runb "$GH_TIMEOUT" gh api "repos/$r/commits?per_page=1" --jq '.[0].sha[0:7]' 2>/dev/null)
-  rels=$(runb "$GH_TIMEOUT" gh api "repos/$r/releases?per_page=100" --jq 'length' 2>/dev/null)
-  if [[ -n "$sha" && -n "$rels" ]]; then
+  if [[ -f "$err_cache" ]] && ((now - $(gstat -c %Y "$err_cache") < REPO_INTERVAL)); then
+    if [[ -f "$cache" ]]; then
+      cat "$cache"
+    else
+      echo "unknown"
+    fi
+    return
+  fi
+  if [[ "$r" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    owner=${r%%/*}
+    name=${r#*/}
+    out=$(runb "$GH_TIMEOUT" "${FLEET_WATCH_GH:-gh}" api graphql \
+      -f owner="$owner" -f repo="$name" \
+      -f query='query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){defaultBranchRef{target{oid}} releases(first:100){nodes{isDraft}}}}' \
+      --jq '(.data.repository.defaultBranchRef.target.oid // "")[0:7] + "/" + (if .data.repository.releases.nodes == null then "" else ([.data.repository.releases.nodes[] | select(.isDraft | not)] | length | tostring) end)' 2>/dev/null)
+    sha=${out%%/*}
+    rels=${out#*/}
+  fi
+  if [[ "$out" == */* && "$sha" =~ ^[0-9a-f]{7}$ && "$rels" =~ ^[0-9]+$ ]]; then
+    rm -f "$err_cache"
     echo "$sha/$rels" | gtee "$cache"
-  elif [[ -f "$cache" ]]; then
-    cat "$cache"
   else
-    echo "unknown"
+    touch "$err_cache" 2>/dev/null || true
+    if [[ -f "$cache" ]]; then
+      cat "$cache"
+    else
+      echo "unknown"
+    fi
   fi
 }
 
@@ -1004,7 +1027,8 @@ upr_enrich() {
 
 upr_busy() {
   # Is a session already on an upstream PR? Prints why and returns 0 when so: the lock file
-  # names a live pid, or an open job record of bigteam task upstream-pr (no `closed`, no
+  # names a live pid, a matching native Paseo worker is active, or a legacy bigteam job
+  # record is open (no `closed`, no
   # `finished`, no done marker, younger than its timeout + wrap-up + 15 min, so a crashed
   # dispatch cannot block forever).
   local pid f rec donef started window name now
@@ -1012,6 +1036,16 @@ upr_busy() {
     pid=$(gsed -n '1{s/[^0-9].*//;p}' "$UPSTREAM_LOCK")
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       echo "lock held by pid $pid"
+      return 0
+    fi
+  fi
+  # Native workers create no bigteam record. Hold on lookup failures in native mode.
+  if [[ -z "$UPSTREAM_DISPATCH" ]]; then
+    local native rc
+    native=$(runb 30 "$PY3" "$FLEET_PASEO_SEND" upstream-busy --task "$UPR_BASE" --max-age "$((UPSTREAM_TIMEOUT + 1200))" 2>&1)
+    rc=$?
+    if ((rc != 10)); then  # only the helper's FREE code releases; a crash (rc 1) holds
+      echo "${native:-native Paseo worker lookup failed (rc=$rc)}"
       return 0
     fi
   fi
@@ -1060,7 +1094,7 @@ upr_event() {
   jq -r --arg draft "$2" --arg url "$(upr_url "$repo" "$n" "$type")" '
     "",
     "1. Item: `\(.repo)#\(.n)` (\(.type)), \($url)",
-    "2. Title: \(.title)",
+    "2. Title: \(.title | gsub("[^ -~]"; "") | .[0:200])",
     "3. Event: **\(.event)** by `\(.login)` at \(.at) (fleet-watch detected it \(.detected_iso))",
     (if .head != "" then "4. PR head branch on the fork `origin`: `\(.head)`; work on `\(.head)-prep`, never push to `\(.head)` itself"
      else "4. No PR branch: this is a \(.type); nothing is pushed anywhere" end),
@@ -1143,7 +1177,7 @@ upr_relay() {
 
 upr_dispatch() {
   # Try to dispatch ONE worker for the oldest pending event; updates STATE_JSON.
-  local ev repo n age name brief draft out rc line why n_att
+  local ev repo n age name brief draft out rc line why n_att flag
   ev=$(jq -c '.pending | sort_by(.at) | .[0] // empty' <<<"$STATE_JSON")
   [[ -n "$ev" ]] || return 0
   repo=$(jq -r .repo <<<"$ev")
@@ -1158,6 +1192,13 @@ upr_dispatch() {
       ulog "$line: dropped, no watcher took it within $((UPSTREAM_MAX_AGE / 3600)) h"
     fi
     STATE_JSON=$(jq --arg k "$(jq -r .key <<<"$ev")" '.pending |= map(select(.key != $k))' <<<"$STATE_JSON")
+    return 0
+  fi
+  if [[ -n "$(jq -r '.launch_unknown // empty' <<<"$ev")" ]]; then
+    # An earlier launch may have created a worker: only report it, never dispatch again.
+    if ((UPSTREAM_DRY)); then echo "$line: launch outcome unknown earlier, would only retry the ping"; return 0; fi
+    upr_ping "$line: worker launch outcome unknown, not retried (check: paseo ls -a -g --label ade.name=$(jq -r .launch_unknown <<<"$ev")); dropped" &&
+      STATE_JSON=$(jq --arg k "$(jq -r .key <<<"$ev")" '.pending |= map(select(.key != $k))' <<<"$STATE_JSON")
     return 0
   fi
   if upr_relay "$ev"; then
@@ -1185,32 +1226,62 @@ upr_dispatch() {
   [[ -s "$UPSTREAM_RELAY_FILE" ]] &&
     upr_flag relayfail "$ev" "$line: relay to $(ghead -n 1 "$UPSTREAM_RELAY_FILE") refused (see $LOG), falling back to a worker"
   if why=$(upr_busy); then
-    upr_flag busy "$ev" "$line: a session is already on it ($why), not dispatching yet"
+    flag=busy
+    [[ $why == *overdue* ]] && flag=overdue  # its own ping: a hung worker needs a human
+    [[ $why == *errored* ]] && flag=errored
+    upr_flag "$flag" "$ev" "$line: a session is already on it ($why), not dispatching yet"
     return 0
   fi
   if ! why=$(upr_quota); then
     upr_flag noquota "$ev" "$line: no quota, not dispatching ($why), kept pending"
     return 0
   fi
+  # A third party chooses the PR head branch name; only a plain ref name reaches a worker's shell.
+  local head_ref pattern='^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}$'
+  head_ref=$(jq -r '.head // ""' <<<"$ev")
+  if [[ -n "$head_ref" && ! "$head_ref" =~ $pattern ]]; then
+    if ((UPSTREAM_DRY)); then echo "$line: PR head branch name is not a plain ref name, would not dispatch"; return 0; fi
+    upr_ping "$line: PR head branch name is not a plain ref name (not dispatched; handle it by hand)"
+    STATE_JSON=$(jq --arg k "$(jq -r .key <<<"$ev")" '.pending |= map(select(.key != $k))' <<<"$STATE_JSON")
+    return 0
+  fi
   name="$UPR_BASE-${repo#*/}-$n-$(gdate -u +%Y%m%dt%H%M%S)"
   draft=$(upr_draft "$repo" "$n")
   brief="$STATE_DIR/$name-input.md"
   if ((UPSTREAM_DRY)); then
-    echo "would dispatch: acp-dispatch claude --model sonnet --kind judgment --name $name -f $brief -C $UPSTREAM_DIR --task $UPR_BASE --timeout $UPSTREAM_TIMEOUT --detach --no-wait (brief = $UPSTREAM_PROMPT + event; reply draft $draft)"
+    echo "would dispatch: paseo run --provider claude/sonnet --mode bypassPermissions --title $name --cwd $UPSTREAM_DIR --label ade.name=$name --label ade.kind=judgment --label ade.task=$UPR_BASE --label ade.lead=${PASEO_AGENT_ID:-main} --no-wait (brief = $UPSTREAM_PROMPT + event; reply draft $draft)"
     return 0
   fi
   upr_brief "$ev" "$draft" >"$brief"
-  out=$(PATH="$HOME/.local/bin:$PATH" runb 240 "$UPSTREAM_DISPATCH" claude --model sonnet --kind judgment \
-    --name "$name" -f "$brief" -C "$UPSTREAM_DIR" --task "$UPR_BASE" --timeout "$UPSTREAM_TIMEOUT" \
-    --min-headroom "$UPSTREAM_MIN_HEADROOM" --detach --no-wait 2>&1)
-  rc=$?
+  if [[ -n "$UPSTREAM_DISPATCH" ]]; then
+    out=$(PATH="$HOME/.local/bin:$PATH" runb 240 "$UPSTREAM_DISPATCH" claude --model sonnet --kind judgment \
+      --name "$name" -f "$brief" -C "$UPSTREAM_DIR" --task "$UPR_BASE" --timeout "$UPSTREAM_TIMEOUT" \
+      --min-headroom "$UPSTREAM_MIN_HEADROOM" --detach --no-wait 2>&1)
+    rc=$?
+  else
+    out=$(runb 240 "$PY3" "$FLEET_PASEO_SEND" dispatch \
+      --name "$name" --brief "$brief" --cwd "$UPSTREAM_DIR" \
+      --provider claude/sonnet --mode bypassPermissions --kind judgment --task "$UPR_BASE" \
+      --min-headroom "$UPSTREAM_MIN_HEADROOM" 2>&1)
+    rc=$?
+  fi
   ulog "dispatch $name rc=$rc: $(gtail -n 2 <<<"$out" | gtr '\n' ' ')"
   case $rc in
     0)
       # The one worker covers every pending event of the same item: it reads all comments.
       STATE_JSON=$(jq --arg r "$repo" --argjson n "$n" '.pending |= map(select(.repo != $r or .n != $n))' <<<"$STATE_JSON")
       ;;
-    5) upr_flag noquota "$ev" "$line: no quota, not dispatching (acp-dispatch: pool unavailable), kept pending" ;;
+    5) upr_flag noquota "$ev" "$line: no quota, not dispatching (pool unavailable), kept pending" ;;
+    6 | 124 | 137)
+      # Launch outcome unknown (timeout or failed exit, worker lookup found nothing or failed): a
+      # worker may exist. Never redispatch; drop the event and ask for a look.
+      if upr_ping "$line: worker launch outcome unknown (rc=$rc), not retried (check: paseo ls -a -g --label ade.name=$name); dropped. $(gtail -n 1 <<<"$out" | gcut -c1-120)"; then
+        STATE_JSON=$(jq --arg k "$(jq -r .key <<<"$ev")" '.pending |= map(select(.key != $k))' <<<"$STATE_JSON")
+      else
+        # Ping failed: keep the event, marked, so the next pass only retries the ping.
+        STATE_JSON=$(jq --arg k "$(jq -r .key <<<"$ev")" --arg name "$name" '.pending |= map(if .key == $k then .launch_unknown = $name else . end)' <<<"$STATE_JSON")
+      fi
+      ;;
     *)
       n_att=$(jq -r '.attempts + 1' <<<"$ev")
       if ((n_att >= 3)); then

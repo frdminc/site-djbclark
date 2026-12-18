@@ -23,7 +23,10 @@ Hetzner host, vps-primary, is retired from active service.
 4. `nixos-version --configuration-revision` on the host prints the deployed git commit.
 5. nixpkgs is **exactly `flake.lock`** (textbook: the lock names what is deployed). A weekly
    workflow, `.github/workflows/nixos-lock-update.yml` (Mondays 02:23 UTC, also runnable with
-   `gh workflow run nixos-lock-update.yml`), does: `nix flake update`, then **builds the whole
+   `gh workflow run nixos-lock-update.yml`), does: `nix flake update` of every input except `sudo-secretspec`
+   and `nixpkgs-broker`, the rev-pinned nixpkgs the broker builds with (the credential privilege boundary's
+   binary moves only by its own reviewed pin PR, operator ruling 2026-12-17; the job also refuses if the
+   broker's out path changes), then **builds the whole
    vps-hub system on the runner as the gate**, commits the lock to `master`, and
    fast-forwards `deploy-vps-hub` to it **only if nothing else under `nixos/` is waiting
    there** (a pending config change is never promoted for you). The host's 04:00 run then

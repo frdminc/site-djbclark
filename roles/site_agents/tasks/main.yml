@@ -217,6 +217,12 @@
     dest: "{{ site_agents_sqlite_vacuum_script }}"
     mode: "0755"
 
+- name: Install tmpdir-media-clean script
+  ansible.builtin.copy:
+    src: tmpdir-media-clean
+    dest: "{{ site_agents_tmpdir_media_clean_script }}"
+    mode: "0755"
+
 - name: Read current Chrome cache policy defaults
   ansible.builtin.command:
     argv: [defaults, read, com.google.Chrome, "{{ item.key }}"]

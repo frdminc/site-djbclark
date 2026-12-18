@@ -1,20 +1,22 @@
 # Build-time check for services.google-proxy.homeLeg (nixos/modules/google-proxy.nix). No VM: it evaluates the module in
 # three configurations and greps the generated files.
-#   1. Off: vps-primary as committed (the option's default) and vps-hub with homeLeg.enable forced off (extendModules, mkForce):
+#   1. Off: a minimal host importing modules/google-proxy.nix without setting homeLeg.enable (the option's default) and
+#      vps-hub with homeLeg.enable forced off (extendModules, mkForce):
 #      no relay unit, no relay port in the firewall rules.
 #   2. On: vps-hub as committed (enabled in vps-hub/configuration.nix): the unit, its config, its start script, its credentials
 #      and its firewall rules (26368 from 18.4.60.84 only) are the reviewed ones, and no secret or upstream line is in the
 #      (world-readable) store config.
-{ pkgs, hubOff, primaryOff, hubOn }:
+{ pkgs, hubOff, defaultOff, hubOn }:
 let
   lib = pkgs.lib;
   fw = c: pkgs.writeText "fw" c.config.networking.firewall.extraCommands;
   unitOn = hubOn.config.systemd.services.tinyproxy-home-relay;
   offOk =
     !(hubOff.config.systemd.services ? tinyproxy-home-relay)
-    && !(primaryOff.config.systemd.services ? tinyproxy-home-relay)
+    && !defaultOff.config.services.google-proxy.homeLeg.enable
+    && !(defaultOff.config.systemd.services ? tinyproxy-home-relay)
     && !(lib.hasInfix "26368" hubOff.config.networking.firewall.extraCommands)
-    && !(lib.hasInfix "26368" primaryOff.config.networking.firewall.extraCommands);
+    && !(lib.hasInfix "26368" defaultOff.config.networking.firewall.extraCommands);
   onOk =
     hubOn.config.services.google-proxy.homeLeg.enable
     && (hubOn.config.systemd.services ? tinyproxy-home-relay)

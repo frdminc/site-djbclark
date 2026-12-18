@@ -8,13 +8,13 @@
 #   run.sh effect    build both toplevels, nix store diff-closures
 #
 # Env: BASE_SHA (not for export-head, checks), HEAD_SHA, WORK (scratch dir); HOST (default
-# vps-primary).
+# vps-hub).
 # Both sides are evaluated as `path:` flakes from a clean export, so neither carries a git
 # revision and the closure diff shows content only. Design: docs/tendcf-consent.md.
 set -euo pipefail
 
 : "${HEAD_SHA:?}" "${WORK:?}"
-HOST="${HOST:-vps-primary}"
+HOST="${HOST:-vps-hub}"
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 flake() { printf 'path:%s/%s/nixos' "$WORK" "$1"; }

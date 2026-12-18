@@ -1,4 +1,4 @@
-# Slim package set for vps-primary (decision 1.1 of docs/plans/vps-primary-athena.md):
+# Slim package set for NixOS VPS hosts (originally vps-primary, now vps-hub; decision 1.1 of docs/plans/vps-primary-athena.md):
 # the CLI part of `get`'s `core` list (forgejo.mit.edu/djbclark/get,
 # modules/package-lists.nix) without JDKs, Go, the C toolchain, containers or
 # Android tools, plus the Claude Code TUI. About 2 GiB on top of the base system.

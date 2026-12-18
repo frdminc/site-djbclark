@@ -31,7 +31,9 @@ import hashlib
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -159,6 +161,7 @@ def ingest_file(
     *,
     batch: str,
     dry_run: bool = False,
+    resolve_scope: Callable[[str | None], str] = repo_scope,
 ) -> dict[str, Any]:
     uri = path.resolve().as_uri()
     checkpoint = store.checkpoint(PRODUCER, uri)
@@ -227,7 +230,7 @@ def ingest_file(
                 tool_call_id=tool_call_id,
                 producer_session_id=str(session_id) if session_id else None,
                 source_seq=seen,
-                scope=repo_scope(record.get("cwd")),
+                scope=resolve_scope(record.get("cwd") or None),
                 ingest_batch=batch,
                 content_encoding="utf-8",
                 media_type="application/x-ndjson",
@@ -287,12 +290,15 @@ def main(argv: list[str] | None = None) -> int:
         paths = paths[: args.limit]
 
     batch = f"claude-tail:{now_iso()}"
+    resolve_scope = cache(repo_scope)
     totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
     for path in paths:
         if not path.exists():
             continue
         try:
-            result = ingest_file(store, path, batch=batch, dry_run=args.dry_run)
+            result = ingest_file(
+                store, path, batch=batch, dry_run=args.dry_run, resolve_scope=resolve_scope,
+            )
         except OSError as exc:
             print(f"  {path.name}: unreadable ({exc})", file=sys.stderr)
             continue

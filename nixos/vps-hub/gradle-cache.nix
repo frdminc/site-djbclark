@@ -19,8 +19,8 @@ in
   virtualisation.oci-containers = {
     backend = "podman";
     containers.gradle-cache = {
-      # ghcr.io/fosterstack/cache:0.2.2
-      image = "ghcr.io/fosterstack/cache@sha256:f2b330cf27b3814405230cc001a771909ae5bbf3b1e223a90ee7a9ee5d0e53dd";
+      # ghcr.io/fosterstack/cache:0.3.2
+      image = "ghcr.io/fosterstack/cache@sha256:6cbea8c4feaac0bac49126533394625958378055fe6294f4b0c07cfad78dc2cf";
       user = "5071:5071";
       ports = [ "${tailnetIp}:5071:8080" ];
       volumes = [ "/var/lib/gradle-cache:/data" ];

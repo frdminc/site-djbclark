@@ -1096,14 +1096,21 @@ fi
 if [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
     && top=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
   dec=$("$lw" ci check "$top" 2>/dev/null); rc=$?
-  mode=${dec%%$'\t'*}; rest=${dec#*$'\t'}; text=${rest%%$'\t'*}
+  mode=${dec%%$'\t'*}; rest=${dec#*$'\t'}; text=${rest%%$'\t'*}; dec_key=${rest#*$'\t'}
+  # An implicit `ci` (key implicit:DIR, load-watch 2026-12-17): a Linux host without sudo-ask, where `local` can never be recorded. Its text is the
+  # reason, not a CI command, and the approve-local hints (Touch ID) do not apply there.
+  bg_implicit_ci=0; case "$dec_key" in implicit:*) bg_implicit_ci=1 ;; esac
   if [ "$rc" = 1 ] && [ "${BG_CI_UNDECIDED_OK:-0}" != 1 ]; then
     echo "bg: $top has no CI-first decision yet, so bg will not build or test in it." >&2
     echo "bg: First see whether this work can run on CI instead of this Mac (GitHub runners, forgejo-ci skill):" >&2
     echo "bg: Linux-capable builds and tests usually can; macOS-only work can use GitHub's macOS runners." >&2
     echo "bg: Ask djbclark before pushing CI branches to a repo he does not own. Then record the decision and rerun:" >&2
     echo "bg:   $lw ci decide $top ci \"<command that runs it on CI>\"" >&2
-    echo "bg:   $lw ci decide $top local \"<why it must run on this Mac>\"   (asks djbclark: Allow dialog + Touch ID)" >&2
+    if [ "$(uname -s)" = Darwin ] || command -v sudo-ask >/dev/null 2>&1 || [ -x "$HOME/.local/bin/sudo-ask" ]; then
+      echo "bg:   $lw ci decide $top local \"<why it must run on this Mac>\"   (asks djbclark: Allow dialog + Touch ID)" >&2
+    else
+      echo "bg: (no sudo-ask on this host, so a \`local\` decision cannot be recorded here: CI is the only route)" >&2
+    fi
     exit 3
   elif [ "$rc" = 0 ] && [ "$mode" = ci ] && bg_mac_route; then
     echo "bg: macOS CI fallback for $bg_ci_job (load gate $bg_mac_gate); running locally through bg." >&2
@@ -1146,13 +1153,20 @@ if [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}
         ;;
     esac
     echo "bg: $top runs full suites and builds on CI, never on this Mac (load-watch ci)." >&2
-    echo "bg: run instead: $text" >&2
+    if [ "$bg_implicit_ci" = 1 ]; then
+      echo "bg: no recorded decision here; CI is the default on this host ($text)." >&2
+      echo "bg: run instead: this repo's CI (push the branch; wait with gh-pr-wait / forgejo-ci skill), or record the exact CI command: $lw ci decide $top ci \"<CMD>\"" >&2
+    else
+      echo "bg: run instead: $text" >&2
+    fi
     echo "bg: a targeted run may stay here: test files, path::test ids or -k, gradle --tests, vitest/jest/bun test file paths or -t; so may a release." >&2
     bg_self=$0
     bg_cmd=$(printf '%q ' "$@"); bg_cmd=${bg_cmd% }
-    echo "bg: if this run really must run on this Mac, ask djbclark to approve this one run: run \`$bg_self approve-local -- $bg_cmd\` yourself;" >&2
-    echo "bg: it asks for his Touch ID/password, then the next identical run here goes through once." >&2
-    echo "bg: to let this and later local runs through for a while instead (he picks the duration in a dialog, one Touch ID): $bg_self approve-local --ask -- $bg_cmd" >&2
+    if [ "$bg_implicit_ci" != 1 ]; then
+      echo "bg: if this run really must run on this Mac, ask djbclark to approve this one run: run \`$bg_self approve-local -- $bg_cmd\` yourself;" >&2
+      echo "bg: it asks for his Touch ID/password, then the next identical run here goes through once." >&2
+      echo "bg: to let this and later local runs through for a while instead (he picks the duration in a dialog, one Touch ID): $bg_self approve-local --ask -- $bg_cmd" >&2
+    fi
     case "$no_route" in
       "private repo has no Forgejo route:"*|"FORGEJO UNREACHABLE:"*) ;;
       *) echo "bg: no CI route was found to run it there now: $no_route" >&2 ;;

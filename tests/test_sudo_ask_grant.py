@@ -232,7 +232,8 @@ class PolicyTests(GrantBase):
         self.assertAllowed(["rm", "-rf", str(victim)])
 
     def test_protected_paths(self) -> None:
-        for p in ("/etc/sudoers", "/etc/sudoers.d/x", "/private/etc/sudoers.d", "/etc/pam.d/sudo",
+        for p in ("/etc/sudoers", "/etc/sudoers.d/x", "/private/etc/sudoers.d", "/etc/pam.d/sudo", "/usr/local/lib/security/pam_u2f.so", "/etc/u2f_mappings",
+                  "/etc/SmartcardLogin.plist", "/Library/Preferences/com.apple.security.smartcard.plist",
                   "/ETC/Sudoers.D/x", "/etc/../etc/sudoers", "/var/db/sudo-ask/grant",
                   "/usr/local/libexec/sudo-ask-granted", "/usr/local/libexec/sudo-secretspec",
                   "/usr/local/libexec/anything", "/var/log/sudo-ask-grant.log",

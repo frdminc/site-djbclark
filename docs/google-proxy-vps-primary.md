@@ -132,8 +132,8 @@ Tailscale's rules: restart tailscaled right after it.
 
 ## 6. Home leg: Google CSE from the household address (option `services.google-proxy.homeLeg`)
 
-1. **What it is.** An optional second unit in `nixos/modules/google-proxy.nix`, off by default (`services.google-proxy.homeLeg.enable = false`),
-   so vps-primary is unchanged. vps-hub enables it in `nixos/vps-hub/configuration.nix` (2026-12-04).
+1. **What it is.** An optional second unit in `nixos/modules/google-proxy.nix`, off by default (`services.google-proxy.homeLeg.enable = false`).
+   vps-hub enables it in `nixos/vps-hub/configuration.nix` (2026-12-04); vps-primary was retired in PR #319.
    Enabled, it runs `tinyproxy-home-relay`: a Google-only relay on a
    public port (default `26368`) that forwards every CONNECT, with `Upstream http`, to a tinyproxy on the home server `defeat` (tailnet
    `100.94.98.43`, port `26380`, bound to the tailnet address only). Google then sees the household's address, not this host's or MIT's.
@@ -167,6 +167,6 @@ Tailscale's rules: restart tailscaled right after it.
    3. `hyades-watch`: the relay is the extra unit of vps-hub's `HYADES_WATCH_PROXY_HOSTS` entry (`host:unit:extra-unit`), not a separate
       leg entry, because it carries only Google traffic and would trip `leg-silent`.
    4. `nix build ./nixos#checks.x86_64-linux.google-home-leg` (CI runs it; `nixos/tests/google-home-leg.nix`) asserts that the option
-      is off in vps-primary as committed and in vps-hub with the enable forced off (`extendModules`, `mkForce`), and that the committed
+      is off by default on a minimal `defaultOff` host and in vps-hub with the enable forced off (`extendModules`, `mkForce`), and that the committed
       vps-hub, which enables it, has the relay unit, the filter, the firewall rules (26368 from 18.4.60.84 only) and credentials and no
       secret in the store.

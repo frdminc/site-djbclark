@@ -14,7 +14,7 @@ on:
         required: false
         type: choice
         default: vps-hub
-        options: [vps-hub, vps-primary]
+        options: [vps-hub]
       published_master:
         description: 'Exact reviewed published master revision to build for deployment'
         required: false
@@ -49,7 +49,7 @@ jobs:
         run: |
           python3 - <<'PYCODE'
           import os
-          assert os.environ['TARGET_HOST'] in {'vps-hub', 'vps-primary'}
+          assert os.environ['TARGET_HOST'] == 'vps-hub'
           PYCODE
       - uses: cachix/install-nix-action@master
         with:
@@ -103,7 +103,7 @@ jobs:
         run: |
           python3 - <<'PYCODE'
           import os
-          assert os.environ['TARGET_HOST'] in {'vps-hub', 'vps-primary'}
+          assert os.environ['TARGET_HOST'] == 'vps-hub'
           PYCODE
       - uses: actions/checkout@v7
         with:

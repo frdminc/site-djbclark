@@ -70,15 +70,16 @@ jobs:
 
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
-      - name: Create pull request
+      - name: Create or update rolling pull request
         if: steps.update.outputs.updated == 'true'
         run: |
+          set -euo pipefail
           new_count=$(python3 -c "import json; print(len(json.load(open('/tmp/new-issues.json'))))")
-          branch="auto/track-new-issues-$(date +%Y%m%d)"
+          branch="auto/track-new-issues"
 
           git config user.name "djbclark[bot]"
           git config user.email "131936+djbclark[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
+          git checkout -B "$branch"
           git add .github/tracked-issues.json
 
           python3 << 'PYEOF'
@@ -102,18 +103,34 @@ jobs:
             cat /tmp/pr-body.txt
           } > /tmp/commit-msg.txt
           git commit -F /tmp/commit-msg.txt
-          git push origin "$branch"
+          git fetch origin "$branch" 2>/dev/null || true
+          git push --force-with-lease origin "$branch"
 
-          label_args=()
-          if gh label list --repo djbclark/site-djbclark --json name --jq '.[].name' | grep -qx automated; then
-            label_args=(--label automated)
-          fi
-          gh pr create \
-            --repo djbclark/site-djbclark \
-            --base master \
+          title="ci: auto-add $new_count new tracked third-party issues ($(date +%Y-%m-%d))"
+          existing=$(gh pr list \
+            --repo "${GITHUB_REPOSITORY}" \
             --head "$branch" \
-            --title "ci: auto-add $new_count new tracked third-party issues ($(date +%Y-%m-%d))" \
-            --body-file /tmp/pr-body.txt \
-            "${label_args[@]}"
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
 
-          echo "PR created on branch $branch"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "$title" \
+              --body-file /tmp/pr-body.txt
+            echo "Updated rolling PR #${existing} on branch $branch"
+          else
+            label_args=()
+            if gh label list --repo "${GITHUB_REPOSITORY}" --json name --jq '.[].name' | grep -qx automated; then
+              label_args=(--label automated)
+            fi
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base master \
+              --head "$branch" \
+              --title "$title" \
+              --body-file /tmp/pr-body.txt \
+              "${label_args[@]}"
+            echo "Created rolling PR on branch $branch"
+          fi

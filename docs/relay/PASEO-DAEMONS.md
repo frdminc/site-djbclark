@@ -1,6 +1,6 @@
 # Paseo daemons and saved-host edges
 
-Edges re-verified 2026-12-07 (12 of 12 online); daemons first mapped 2026-12-05 by read-only `paseo --host wss://NAME.greyhound-sidemirror.ts.net:7263 daemon status --json`
+Edges re-verified 2026-12-08 (12 of 12 online; live MCP `list_workspaces` and `list_agents` passed on all 12 directed edges with all 9 permissions); daemons first mapped 2026-12-05 by read-only `paseo --host wss://NAME.greyhound-sidemirror.ts.net:7263 daemon status --json`
 and `host ls`. A daemon is a Paseo daemon that answers on tailnet port 7263. Not daemons (7263 closed): defeat,
 grok-bot-box, pastebin, pastebin-1, get.
 
@@ -40,7 +40,7 @@ Policy: full mesh among bigmac, mac, dann and vps-hub. vps-primary is never a so
 | dann | bigmac | added 2026-12-05 after the D1.9a ACL fix and its three checks (strict TLS `wss://`; password from `PASEO_BIGMAC_DAEMON_PASSWORD` via `sudo-secretspec run`, never argv); online |
 | dann | vps-hub | added |
 | dann | mac | added |
-| vps-hub | bigmac | existed |
+| vps-hub | bigmac | existed (normalized from `tcp://…?ssl=true` to `wss://bigmac.greyhound-sidemirror.ts.net:7263` on 2026-12-08 via `sudo-secretspec run`, verified online) |
 | vps-hub | mac | added |
 | vps-hub | dann | added |
 
@@ -79,3 +79,12 @@ refused. vps-hub and mac still reach bigmac. dann to bigmac was added after that
 
 All 12 edges of the four-daemon mesh now exist. The vps-primary daemon is for Paseo test use (operator ruling
 2026-12-05): leave it alone and keep it out of the mesh.
+
+## Desktop app (`Paseo.app`) shared-`serverId` caveat (2026-12-08)
+
+Because `vps-hub` and `vps-primary` share `serverId` `srv_N-kMZYxz7uv1`, a `Paseo.app` client whose Electron
+`Local Storage` (`@paseo:daemon-registry`) still holds a saved `vps-primary` entry will silently merge newly added
+`vps-hub.greyhound-sidemirror.ts.net:7263` or daemon-routed `via:<origin>` connections into that `vps-primary`
+profile while keeping the old `vps-primary` label and `preferredConnectionId: direct:vps-primary.greyhound-sidemirror.ts.net:7263`.
+Fix in **Settings → `vps-primary` → Connections**: remove `TCP (vps-primary.greyhound-sidemirror.ts.net:7263)` and
+rename the host to `vps-hub` (observed on both `bigmac` and `mac` on 2026-12-08).

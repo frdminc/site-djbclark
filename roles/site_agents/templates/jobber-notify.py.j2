@@ -103,9 +103,18 @@ def send_hermes_notification(info):
             "jobber-notify: WARNING: rendered without registry/telegram-inbox.env; "
             "using fallback destination\n"
         )
+    hermes_bin = "{{ site_agents_hermes_bin }}"
+    hermes_ping = "{{ site_agents_bin_dir }}/hermes-ping"
     try:
+        if os.path.isfile(hermes_bin) and os.access(hermes_bin, os.X_OK):
+            cmd = [hermes_bin, "send", "-t", JOBBER_TARGET, msg]
+            env = None
+        else:
+            cmd = [hermes_ping, msg]
+            env = dict(os.environ, HERMES_PING_TARGET=JOBBER_TARGET)
         subprocess.run(
-            ["{{ site_agents_hermes_bin }}", "send", "-t", JOBBER_TARGET, msg],
+            cmd,
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=30,

@@ -37,7 +37,7 @@ TENDCF_FILES = frozenset(
 )
 TENDCF_PREFIXES = (".github/scripts/tendcf-consent/",)
 # Rest of nixos/: touches tendcf when an added or removed line mentions it. This is how
-# "any vps-primary line that sets services.cfengine-tendcf.*" and the flake lines that import
+# "any vps-hub line that sets services.cfengine-tendcf.*" and the flake lines that import
 # the module or package are caught, without flagging unrelated host edits.
 LINE_RE = re.compile(r"cfengine|tendcf|cf-execd|cf-agent", re.IGNORECASE)
 # Flake wiring decides which code the host imports. On a PR it counts whole (the consent

@@ -1,5 +1,5 @@
 # The login user. No local password: key login only. Root keeps its own
-# automation key (vps-primary/configuration.nix).
+# automation key (vps-hub/configuration.nix).
 { pkgs, ... }:
 {
   users.users.djbclark = {

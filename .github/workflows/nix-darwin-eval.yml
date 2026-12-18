@@ -1,0 +1,51 @@
+name: nix-darwin flake evaluation
+
+on:
+  push:
+    paths: ["macos/nix-darwin/**", ".github/workflows/nix-darwin-eval.yml"]
+  pull_request:
+    paths: ["macos/nix-darwin/**", ".github/workflows/nix-darwin-eval.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - { host: example-arm, platform: aarch64-darwin }
+          - { host: example-intel, platform: x86_64-darwin }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Check the public module without activation
+        env:
+          EXAMPLE_HOST: ${{ matrix.host }}
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+        working-directory: macos/nix-darwin
+        run: |
+          set -euo pipefail
+          nix eval --json --no-update-lock-file --no-write-lock-file \
+            --apply 'cfg: {
+              hostName = cfg.networking.hostName;
+              platform = cfg.nixpkgs.hostPlatform.system;
+              casks = map (cask: cask.name) cfg.homebrew.casks;
+              cleanup = cfg.homebrew.onActivation.cleanup;
+              upgrade = cfg.homebrew.onActivation.upgrade;
+              autoUpdate = cfg.homebrew.onActivation.autoUpdate;
+              nativeMapping = cfg.system.keyboard.enableKeyMapping;
+              mappings = cfg.system.keyboard.userKeyMapping;
+            }' "path:.#darwinConfigurations.$EXAMPLE_HOST.config" |
+          jq -e --arg platform "$EXPECTED_PLATFORM" --arg host "$EXAMPLE_HOST" '
+            .hostName == $host and
+            .platform == $platform and
+            .casks == ["karabiner-elements"] and
+            .cleanup == "none" and
+            ((.upgrade or .autoUpdate or .nativeMapping) | not) and
+            .mappings == []
+          '

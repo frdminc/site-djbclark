@@ -9,7 +9,7 @@ disk cache and carries on.
 ## Pieces
 
 1. **Node.** [FosterStack cache](https://github.com/fosterstack/cache) (MIT, one Go binary,
-   distroless image) `ghcr.io/fosterstack/cache:0.2.2`, pinned by index digest, in rootful
+   distroless image) `ghcr.io/fosterstack/cache:0.3.2`, pinned by index digest, in rootful
    Podman on vps-hub (`nixos/vps-hub/gradle-cache.nix`: `virtualisation.oci-containers`,
    container `gradle-cache`, unit `podman-gradle-cache.service`). Runs as uid/gid 5071
    (`gradle-cache`), read-only root filesystem, `--cap-drop=ALL`, `no-new-privileges`, 1 GiB
@@ -117,9 +117,13 @@ session, 2026-10-15), so hits are not split across two caches.
    UTC; also `gh workflow run gradle-cache-repin.yml`) resolves the latest
    [release](https://github.com/fosterstack/cache/releases) to its index digest
    (`bin/gradle-cache-repin resolve`, the ghcr.io registry API), verifies it with
-   `gh attestation verify oci://ghcr.io/fosterstack/cache@<digest> --repo fosterstack/cache
-   --signer-workflow fosterstack/cache/.github/workflows/stage-image.yml --source-ref
-   refs/tags/v<ver>`, rewrites the pin (`configuration.nix`, `registry/ports.yml`, item 1
+   `bin/gradle-cache-repin verify v<ver> <digest>` (checking the release signing key
+   manifest from both the release and `fosterstack/cache` `main` against our pinned
+   offline root key `.github/keys/fosterstack-release-key-root.pub`, then Cosign +
+   Rekor verification of `ghcr.io/fosterstack/cache@<digest>` and
+   `provenance.bundle.json` SLSA v1 digest and `release.yml` tag binding; replaces the
+   pre-v0.3 `gh attestation verify` / `stage-image.yml` check), rewrites the pin
+   (`nixos/vps-hub/gradle-cache.nix`, `registry/ports.yml`, item 1
    above), checks that vps-hub still evaluates with exactly that image, commits to
    `master`, and fast-forwards `deploy-vps-hub` when nothing else under `nixos/` is
    waiting (the [nixos-in-git.md](nixos-in-git.md) rule); the host's 04:00 run pulls it.
@@ -129,9 +133,21 @@ session, 2026-10-15), so hits are not split across two caches.
    A failed run, or a pin that could not be promoted, opens one issue labelled
    `gradle-cache-repin` and sends a message; it closes itself once the deploy branch
    carries the latest digest. By hand, the same steps: `bin/gradle-cache-repin resolve`,
-   the `gh attestation verify` above, `bin/gradle-cache-repin apply <ver> <digest>`,
+   `bin/gradle-cache-repin verify v<ver> <digest>`, `bin/gradle-cache-repin apply <ver> <digest>`,
    commit, then promote and apply as in [nixos-in-git.md](nixos-in-git.md)
    (`git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the VPS).
+6. Pinned FosterStack root key (`.github/keys/fosterstack-release-key-root.pub`, ECDSA P-256):
+   sourced from `fosterstack/cache` tag `v0.3.2` (commit `6fc5f921a552102dce334f18f14e2a0f45ae9260`,
+   `.github/policy/release-key-root.pub`), PEM SHA-256
+   `21f88787cf676949d99bd7d12bae4a23402e25f235b565b1b3ee631f904bacd1`, DER SPKI SHA-256
+   `648bcfb5191d705cff2bdd6c9ab557edcc189ddeb457cace0ccf807267eefe98`.
+   **Threat model & rotation:** `verify` requires both the release's
+   `release-key-manifest.json` and upstream `main`'s `.github/policy/release-key-manifest.json`
+   to be root-signed, active, and carry the same `key_id` and public key, catching published
+   key revocations and rotations fail-closed. An attacker who compromises the upstream GitHub
+   repo could still serve an older unrevoked root-signed manifest on both `main` and a release,
+   so on upstream root-key rotation or out-of-band compromise, verify the new key out-of-band
+   and update or remove `.github/keys/fosterstack-release-key-root.pub` via a reviewed PR.
 
 ## Pitfalls met
 

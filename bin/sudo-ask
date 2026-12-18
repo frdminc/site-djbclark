@@ -1,10 +1,13 @@
 #!/bin/bash
-# sudo-ask: show the exact command in a macOS dialog, then run it with sudo.
+# sudo-ask: show the exact command and context in a macOS dialog, then run it with sudo.
 #
 # Why: the Touch ID sudo prompt (pam_tid) never shows the command, and a
 # cached sudo runs silently. This adds a per-command Allow/Deny gate that shows
-# what is about to run as root and from which directory. It fails closed: no
-# GUI session, Deny, or a timeout all mean the command does not run.
+# what is about to run as root, who requested it, and from which directory. It
+# uses a native macOS AppKit window anchored top-center directly under the menu
+# bar (so it never overlaps Touch ID fingerprint boxes), falls back to osascript
+# if the native bundle is not installed, and fails closed: no GUI session, Deny,
+# or a timeout all mean the command does not run.
 #
 # Use `sudo-ask <command...>` instead of `sudo <command...>` (agents included).
 # The real `sudo` is not shadowed, so launchd/ansible/scripts are unaffected.
@@ -17,7 +20,7 @@
 # nvram, user/admin changes, ...), which still get the dialog and Touch ID. The helper
 # re-checks everything as root; this client only decides whether to try it.
 #   sudo-ask --grant [DURATION]   open a window (30m, 2h, 8h; default 8h, max 24h): dialog + Touch ID
-#   sudo-ask --revoke             end it now (Touch ID)
+#   sudo-ask --revoke             end it now (no Touch ID needed)
 #   sudo-ask --status             is a window open, and until when (exit 0 open, 1 not)
 #   sudo-ask --status --audit [EPOCH]   setuid files and launchd targets changed since the grant (or EPOCH)
 # `grant`, `revoke` and `status` without the dashes work too, but only when no program of that
@@ -29,6 +32,8 @@
 # `sudo-ask --no-window [-k] CMD...` bypasses any open approval window unconditionally and always
 # shows the Allow/Deny dialog + fresh `sudo -k` Touch ID (used by always-prompt boundaries such as
 # sudoers installers and PR-merge sign-off).
+# Optional leading `--reason TEXT` attaches caller context shown in the native dialog (never
+# forwarded to sudo or approval-gate).
 
 export PATH="/opt/homebrew/bin:$PATH"
 set -u
@@ -37,7 +42,10 @@ SUDO=/usr/bin/sudo
 OSASCRIPT=/usr/bin/osascript
 PING=hermes-ping
 GATE=$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")/approval-gate
-[ $# -gt 0 ] || { echo "usage: sudo-ask [--no-window] <command...> | --grant [DURATION] | --revoke | --status" >&2; exit 64; }
+DIALOG_BIN="$HOME/.local/libexec/sudo-ask-dialog/SudoAskDialog.app/Contents/MacOS/sudo-ask-dialog"
+CONTEXT_HELPER=$(dirname "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")")/macos/sudo-ask-dialog/sudo_ask_context.py
+JEV_HELPER=$(dirname "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")")/macos/sudo-ask-dialog/sudo_ask_jev.py
+[ $# -gt 0 ] || { echo "usage: sudo-ask [--no-window] [--reason TEXT] <command...> | --grant [DURATION] | --revoke | --status" >&2; exit 64; }
 
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sudo-ask"
 mkdir -p "$LOG_DIR"
@@ -88,13 +96,21 @@ describe_window() {
   local r=$W_REMAINING
   echo "sudo-ask window: OPEN until $(ny "$W_EXPIRES_EPOCH") ($W_EXPIRES_UTC; $((r / 3600))h$(((r % 3600) / 60))m left)"
 }
+WINDOW_DENY_REASON=""
 # try_window CMD...: the window covers it (approval-gate check: gate registry, open window, denylist) -> run it
 # through the gate and never return. An option first, or VAR=value first, is sudo syntax this path does not take.
 try_window() {
   [ $# -gt 0 ] && [ "${1#-}" = "$1" ] && [[ $1 != *=* ]] && [ -x "$GATE" ] || return 1
-  "$GATE" check --gate sudo-ask -- "$@" >/dev/null 2>&1 || return 1
+  local gate_err
+  if ! gate_err=$("$GATE" check --gate sudo-ask -- "$@" 2>&1 >/dev/null); then
+    WINDOW_DENY_REASON=${gate_err#approval-gate: prompt: }
+    return 1
+  fi
   cmd=""; local a; for a in "$@"; do cmd+="$(quote_arg "$a") "; done; cmd=${cmd% }
   log GRANTED-WINDOW
+  if [ -x "$DIALOG_BIN" ] && [ -f "$JEV_HELPER" ]; then
+    (/usr/bin/python3 -I "$JEV_HELPER" screen --request-id "win-$$-$(gdate +%s)-$RANDOM" --mode window --cwd "$PWD" --command "$cmd" --log "$LOG_DIR/jev.jsonl" --operator-decision GRANTED-WINDOW -- "$@" </dev/null >/dev/null 2>&1 &)
+  fi
   exec "$GATE" ask --gate sudo-ask --reason "sudo-ask" -- "$@"
 }
 # The first use after a window ended tells the operator once (best effort).
@@ -109,14 +125,27 @@ note_expiry_once() {
 }
 
 grant_mode=
+grant_dur=
+grant_expires_epoch=
 note=
+caller_reason=
 sub=
 no_window=0
 nk=0   # leading `-k` words (the approval-probe form)
-while [ $# -gt 0 ] && [ "$1" = "--no-window" ]; do
-  no_window=1; shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-window)
+      no_window=1; shift ;;
+    --reason)
+      [ $# -ge 2 ] || { echo "sudo-ask: --reason requires an argument" >&2; exit 64; }
+      caller_reason=$2; shift 2 ;;
+    --reason=*)
+      caller_reason=${1#--reason=}; shift ;;
+    *)
+      break ;;
+  esac
 done
-[ $# -gt 0 ] || { echo "usage: sudo-ask [--no-window] <command...> | --grant [DURATION] | --revoke | --status" >&2; exit 64; }
+[ $# -gt 0 ] || { echo "usage: sudo-ask [--no-window] [--reason TEXT] <command...> | --grant [DURATION] | --revoke | --status" >&2; exit 64; }
 if [ "$no_window" = 0 ]; then
   case $1 in
     --grant|--revoke|--status) sub=${1#--}; shift ;;
@@ -128,6 +157,9 @@ else
     --grant|--revoke|--status)
       echo "sudo-ask: --no-window cannot be combined with $1" >&2; exit 64 ;;
   esac
+fi
+if [ -n "$caller_reason" ] && { [ "$sub" = "status" ] || [ "$sub" = "revoke" ]; }; then
+  echo "sudo-ask: --reason cannot be combined with --$sub" >&2; exit 64
 fi
 case $sub in
   status)
@@ -166,6 +198,8 @@ case $sub in
     [ -x "$HELPER" ] || { echo "sudo-ask: no window helper installed ($HELPER); see roles/sudo_ask_grant/README.md" >&2; exit 1; }
     set -- "$HELPER" grant "$dur"
     grant_mode=1
+    grant_dur=$dur
+    grant_expires_epoch=$(( $(gdate +%s) + secs ))
     note="OPENS AN APPROVAL WINDOW for $dur: every agent's sudo-ask then runs as root with NO dialog and NO Touch ID, except denylisted commands. Touch ID follows."
     ;;
   *)
@@ -191,20 +225,146 @@ if [ -z "$note" ]; then
     note="THIS COMMAND IS THE APPROVAL-WINDOW HELPER ITSELF: it can open or end an approval window, bypassing sudo-ask --grant."
   fi
 fi
-shown=$cmd
-[ ${#shown} -gt 700 ] && shown="${shown:0:700}... [truncated, ${#cmd} chars]"
 
-# Enter and Esc must never decide: the default button is "Wait" (a no-op that
-# re-shows the dialog), and Esc is mapped to it too. Wait is also the leftmost
-# button, because with keyboard navigation on (AppleKeyboardUIMode=2) Return
-# presses the focused button, which starts on the leftmost (2026-10-10: Enter
-# hit Deny when Deny was leftmost). Only a mouse click on Allow
-# or Deny decides. Total wait is capped so an ignored dialog still fails closed.
 MAX_WAIT=${SUDO_ASK_MAX_WAIT:-600}
-start=$SECONDS
-while :; do
-  # Command goes to AppleScript via argv, never interpolated into the script text.
-  answer=$($OSASCRIPT - "$shown" "$PWD" "$note" 2>&1 <<'APPLESCRIPT'
+dialog_pid=""
+jev_pid=""
+jev_req_id=""
+dialog_tmp=""
+record_jev_outcome() {
+  if [ -n "$jev_req_id" ] && [ -f "$JEV_HELPER" ]; then
+    /usr/bin/python3 -I "$JEV_HELPER" outcome --request-id "$jev_req_id" --mode interactive --decision "$1" --log "$LOG_DIR/jev.jsonl" </dev/null >/dev/null 2>&1 || true
+  fi
+}
+cleanup_dialog() {
+  if [ -n "$jev_pid" ]; then
+    kill "$jev_pid" 2>/dev/null || true
+    wait "$jev_pid" 2>/dev/null || true
+    jev_pid=""
+  fi
+  if [ -n "$dialog_pid" ]; then
+    kill "$dialog_pid" 2>/dev/null || true
+    wait "$dialog_pid" 2>/dev/null || true
+    dialog_pid=""
+  fi
+  if [ -n "$dialog_tmp" ] && [ -d "$dialog_tmp" ]; then
+    rm -rf "$dialog_tmp" 2>/dev/null || true
+    dialog_tmp=""
+  fi
+}
+
+if [ -x "$DIALOG_BIN" ] && [ -f "$CONTEXT_HELPER" ]; then
+  # Native AppKit dialog anchored top-center under the menu bar, with queue serialization
+  # and a slim read-only Touch ID reminder strip after Allow.
+  trap cleanup_dialog EXIT INT TERM
+  mkdir -p -m 700 "$LOG_DIR/run" "$LOG_DIR/queue"
+  dialog_tmp=$(/usr/bin/mktemp -d "$LOG_DIR/run/req.XXXXXX") || { log NO_DIALOG; echo "sudo-ask: could not create dialog temp dir" >&2; exit 1; }
+  chmod 700 "$dialog_tmp"
+  payload_file="$dialog_tmp/payload.json"
+  decision_file="$dialog_tmp/decision"
+  jev_file="$dialog_tmp/jev.json"
+  err_file="$dialog_tmp/err.log"
+  jev_req_id="int-$$-$(gdate +%s)-$RANDOM"
+
+  ctx_args=(
+    --cwd "$PWD"
+    --note "$note"
+    --reason "$caller_reason"
+    --timeout "$MAX_WAIT"
+    --queue-dir "$LOG_DIR/queue"
+    --parent-pid "$$"
+  )
+  if [ -f "$JEV_HELPER" ]; then
+    ctx_args+=(--jev-result-file "$jev_file")
+  fi
+  if [ -n "$grant_mode" ]; then
+    ctx_args+=(--grant-mode --grant-duration "$grant_dur" --grant-expires-epoch "$grant_expires_epoch")
+  fi
+  if [ "$no_window" = 1 ]; then
+    ctx_args+=(--no-window)
+  elif [ -z "$grant_mode" ] && [ -n "$WINDOW_DENY_REASON" ]; then
+    case "$WINDOW_DENY_REASON" in
+      "no window"*|"approval-gate is missing"*) ;;
+      *)
+        if window_status; then
+          ctx_args+=(--window-open --window-expires-epoch "$W_EXPIRES_EPOCH")
+        fi
+        ;;
+    esac
+    ctx_args+=(--window-deny-reason "$WINDOW_DENY_REASON")
+  fi
+
+  if ! /usr/bin/python3 -I "$CONTEXT_HELPER" "${ctx_args[@]}" -- "$@" >"$payload_file" 2>"$err_file"; then
+    err_msg=$(cat "$err_file" 2>/dev/null || true)
+    log NO_DIALOG
+    echo "sudo-ask: could not build dialog context: $err_msg" >&2
+    exit 1
+  fi
+
+  if [ -f "$JEV_HELPER" ]; then
+    /usr/bin/python3 -I "$JEV_HELPER" screen --request-id "$jev_req_id" --mode interactive --payload-file "$payload_file" --out "$jev_file" --log "$LOG_DIR/jev.jsonl" -- "$@" </dev/null >/dev/null 2>&1 &
+    jev_pid=$!
+  fi
+  dlg_args=(--payload "$payload_file" --decision-file "$decision_file" --parent-pid "$$")
+  [ -n "$grant_mode" ] && dlg_args+=(--wait-signal-only)
+  "$DIALOG_BIN" "${dlg_args[@]}" </dev/null >/dev/null 2>"$err_file" &
+  dialog_pid=$!
+
+  decision=""
+  while :; do
+    if [ -f "$decision_file" ]; then
+      decision=$(cat "$decision_file" 2>/dev/null || true)
+      break
+    fi
+    if ! kill -0 "$dialog_pid" 2>/dev/null; then
+      [ -f "$decision_file" ] && decision=$(cat "$decision_file" 2>/dev/null || true)
+      break
+    fi
+    sleep 0.1
+  done
+
+  case "$decision" in
+    ALLOW)
+      record_jev_outcome ALLOWED ;;
+    DENY)
+      record_jev_outcome DENIED
+      cleanup_dialog
+      log DENIED
+      echo "sudo-ask: denied" >&2
+      exit 1 ;;
+    TIMEOUT)
+      record_jev_outcome TIMEOUT
+      cleanup_dialog
+      log "DENIED(timeout)"
+      echo "sudo-ask: timed out waiting" >&2
+      exit 1 ;;
+    NO_GUI|"")
+      err_msg=$(cat "$err_file" 2>/dev/null || true)
+      cleanup_dialog
+      log NO_DIALOG
+      echo "sudo-ask: could not show dialog (no GUI session?): $err_msg" >&2
+      exit 1 ;;
+    *)
+      cleanup_dialog
+      log "DENIED($decision)"
+      echo "sudo-ask: not allowed ($decision)" >&2
+      exit 1 ;;
+  esac
+else
+  # Fallback: AppleScript dialog when SudoAskDialog.app is not installed.
+  shown=$cmd
+  [ ${#shown} -gt 700 ] && shown="${shown:0:700}... [truncated, ${#cmd} chars]"
+
+  # Enter and Esc must never decide: the default button is "Wait" (a no-op that
+  # re-shows the dialog), and Esc is mapped to it too. Wait is also the leftmost
+  # button, because with keyboard navigation on (AppleKeyboardUIMode=2) Return
+  # presses the focused button, which starts on the leftmost (2026-10-10: Enter
+  # hit Deny when Deny was leftmost). Only a mouse click on Allow
+  # or Deny decides. Total wait is capped so an ignored dialog still fails closed.
+  start=$SECONDS
+  while :; do
+    # Command goes to AppleScript via argv, never interpolated into the script text.
+    answer=$($OSASCRIPT - "$shown" "$PWD" "$note" 2>&1 <<'APPLESCRIPT'
 on run argv
   set theCmd to item 1 of argv
   set theDir to item 2 of argv
@@ -223,35 +383,37 @@ on run argv
 end run
 APPLESCRIPT
 )
-  rc=$?
+    rc=$?
 
-  # Ask again, until MAX_WAIT, on: Wait/Enter/Esc (error -128); the dialog giving
-  # up after 120 s ("|true"); an Apple event timeout (-1712); System Events not
-  # running (-600, it quits when idle), which is relaunched first.
-  if { [ $rc -ne 0 ] && [[ "$answer" == *"-128"* || "$answer" == *"-1712"* || "$answer" == *"-600"* ]]; } ||
-     { [ $rc -eq 0 ] && [[ "$answer" == *"|true" ]]; }; then
-    [ $((SECONDS - start)) -ge "$MAX_WAIT" ] && { log "DENIED(timeout)"; echo "sudo-ask: timed out waiting" >&2; exit 1; }
-    if [[ "$answer" == *"-600"* ]]; then
-      /usr/bin/open -g -a "System Events" 2>/dev/null
-      sleep 2
+    # Ask again, until MAX_WAIT, on: Wait/Enter/Esc (error -128); the dialog giving
+    # up after 120 s ("|true"); an Apple event timeout (-1712); System Events not
+    # running (-600, it quits when idle), which is relaunched first.
+    if { [ $rc -ne 0 ] && [[ "$answer" == *"-128"* || "$answer" == *"-1712"* || "$answer" == *"-600"* ]]; } ||
+       { [ $rc -eq 0 ] && [[ "$answer" == *"|true" ]]; }; then
+      [ $((SECONDS - start)) -ge "$MAX_WAIT" ] && { log "DENIED(timeout)"; echo "sudo-ask: timed out waiting" >&2; exit 1; }
+      if [[ "$answer" == *"-600"* ]]; then
+        /usr/bin/open -g -a "System Events" 2>/dev/null
+        sleep 2
+      fi
+      continue
     fi
-    continue
-  fi
-  if [ $rc -ne 0 ]; then
-    log NO_DIALOG; echo "sudo-ask: could not show dialog (no GUI session?): $answer" >&2; exit 1
-  fi
-  case "$answer" in
-    "Allow|false") break ;;
-    "Deny|false")  log DENIED; echo "sudo-ask: denied" >&2; exit 1 ;;
-    *)             log "DENIED($answer)"; echo "sudo-ask: not allowed ($answer)" >&2; exit 1 ;;
-  esac
-done
+    if [ $rc -ne 0 ]; then
+      log NO_DIALOG; echo "sudo-ask: could not show dialog (no GUI session?): $answer" >&2; exit 1
+    fi
+    case "$answer" in
+      "Allow|false") break ;;
+      "Deny|false")  log DENIED; echo "sudo-ask: denied" >&2; exit 1 ;;
+      *)             log "DENIED($answer)"; echo "sudo-ask: not allowed ($answer)" >&2; exit 1 ;;
+    esac
+  done
+fi
 
 log ALLOWED
 if [ -n "$grant_mode" ]; then
   # A fresh sudo ticket is required (-k; the sudoers drop-in also sets timestamp_timeout=0 for the helper).
   "$SUDO" -k
-  "$SUDO" -k "$@" || { log "WINDOW-GRANT-FAILED"; echo "sudo-ask: grant failed" >&2; exit 1; }
+  "$SUDO" -k "$@" || { cleanup_dialog; log "WINDOW-GRANT-FAILED"; echo "sudo-ask: grant failed" >&2; exit 1; }
+  cleanup_dialog
   if window_status; then
     log "WINDOW-GRANT($W_EXPIRES_UTC)"
     printf '%s\n' "$W_EXPIRES_EPOCH" > "$MARKER"
@@ -263,4 +425,10 @@ if [ -n "$grant_mode" ]; then
 fi
 # -k with a command: sudo ignores any cached ticket and does not leave one, so an approval here never feeds the
 # machine-wide ticket that would let another process run sudo with no prompt (and open a window).
+if [ -n "$dialog_pid" ]; then
+  "$SUDO" -k "${@:nk+1}"
+  rc=$?
+  cleanup_dialog
+  exit "$rc"
+fi
 exec "$SUDO" -k "${@:nk+1}"

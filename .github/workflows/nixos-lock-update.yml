@@ -1,4 +1,6 @@
-# Weekly nixpkgs bump for the NixOS hosts in nixos/ (vps-hub).
+# Weekly nixpkgs bump for the NixOS hosts in nixos/ (vps-hub). Every input except the held ones
+# (sudo-secretspec and its nixpkgs-broker: the broker binary moves only by its own reviewed pin PR,
+# operator ruling 2026-12-17; the job refuses if the broker's out path changes).
 #
 # The host builds exactly nixos/flake.lock from the deploy-vps-hub branch, so this job is
 # what moves nixpkgs forward: update the lock, BUILD the whole vps-hub system on the runner
@@ -70,7 +72,28 @@ jobs:
         run: |
           set -euo pipefail
           old=$(jq -r '.nodes.nixpkgs.locked.rev[0:7]' nixos/flake.lock)
-          nix flake update --flake ./nixos
+          # Held inputs never move in this unattended bump: each moves only by its own reviewed pin PR.
+          # sudo-secretspec is the credential privilege boundary (operator ruling 2026-12-17,
+          # djbclark-ade queue Carried 161, ruling 5: no broker change without a canary and the operator's
+          # merge). nixpkgs-broker is the nixpkgs the broker builds with (nixos/flake.nix), held for the
+          # same reason; the out-path check below catches any other route by which the binary could move.
+          held=(sudo-secretspec nixpkgs-broker)
+          broker_attr='./nixos#nixosConfigurations.vps-hub.config.services.sudo-secretspec.package.outPath'
+          broker_before=$(nix eval --raw "$broker_attr")
+          held_args=()
+          for h in "${held[@]}"; do held_args+=(-e "$h"); done
+          mapfile -t inputs < <(jq -r '.nodes.root.inputs | keys[]' nixos/flake.lock | grep -vxF "${held_args[@]}")
+          if [ "${#inputs[@]}" -eq 0 ]; then
+            echo "::error::no inputs left to update after holding: ${held[*]}"; exit 1
+          fi
+          echo "updating: ${inputs[*]} (held: ${held[*]})"
+          nix flake update --flake ./nixos "${inputs[@]}"
+          broker_after=$(nix eval --raw "$broker_attr")
+          if [ "$broker_before" != "$broker_after" ]; then
+            echo "::error::the sudo-secretspec broker out path moved ($broker_before -> $broker_after); a broker change needs its own reviewed pin PR. Refusing."
+            exit 1
+          fi
+          echo "broker unchanged: $broker_after"
           new=$(jq -r '.nodes.nixpkgs.locked.rev[0:7]' nixos/flake.lock)
           if git diff --quiet -- nixos/flake.lock; then
             echo "changed=false" >>"$GITHUB_OUTPUT"

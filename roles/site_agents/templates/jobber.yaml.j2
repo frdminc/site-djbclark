@@ -94,10 +94,12 @@ jobs:
   # times a day to catch a window with the browser quit. Silent on success.
   # Weekly: re-apply APFS compression to the pnpm store, uv cache and Android SDK
   # (new files land uncompressed). Skips any cache whose tooling is running.
+  # Continue, not Backoff (2026-12-08): a transient unreadable/vanishing entry
+  # in cold transcript dirs must not park weekly compression in Backoff.
   apfs-compress:
     cmd: {{ site_agents_apfs_compress_script }}
     time: 0 30 4 * * 0
-    onError: Backoff
+    onError: Continue
     notifyOnError: [*programSink]
     notifyOnFailure: [*programSink, *filesystemSink]
     mode: "0755"
@@ -118,5 +120,17 @@ jobs:
     cmd: {{ site_agents_chrome_cache_trim_script }}
     time: 0 45 0,6,12,18 * * *
     onError: Backoff
+    notifyOnError: [*programSink]
+    notifyOnFailure: [*programSink, *filesystemSink]
+
+  # Daily age- and lsof-guarded cleanup of orphaned media/download temp files
+  # inside $TMPDIR/tmp*, yt-dlp*, ffmpeg* (operator directive 2026-12-10 after
+  # 18.19 GiB of orphaned tmp*/audio_*.mp3/.webm accumulated over 5 days).
+  # Continue, not Backoff: a transient lsof/disappearing-file error must not
+  # park daily temp cleanup indefinitely.
+  tmpdir-media-clean:
+    cmd: {{ site_agents_tmpdir_media_clean_script }} --min-age-hours {{ site_agents_tmpdir_media_clean_min_age_hours }}
+    time: 0 15 4 * * *
+    onError: Continue
     notifyOnError: [*programSink]
     notifyOnFailure: [*programSink, *filesystemSink]

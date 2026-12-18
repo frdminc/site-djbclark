@@ -13,7 +13,7 @@ password: the tailnet is the only boundary (never `tailscale funnel`, never a pu
 | Piece | Where |
 | --- | --- |
 | Browser URL | `https://vps-primary.greyhound-sidemirror.ts.net:7263` ([paseo.md](paseo.md)). |
-| Configuration | `nixos/vps-primary/configuration.nix` (login-shell environment, session bus, volume, nix-ld, `paseo.service`); changes ship as in `docs/nixos-in-git.md`. |
+| Configuration | Historically `nixos/vps-primary/configuration.nix` (removed in PR #319; login-shell environment, session bus, volume, nix-ld, `paseo.service`); active NixOS deployments live on `vps-hub` (`docs/nixos-in-git.md`). |
 | Account and data | User `djbclark`, home `/home/djbclark` (the agents' installs, logins, checkouts, Paseo state in `~/.paseo`), on its own Hetzner Volume `vps-primary-home` (ext4, UUID `cef32561-f50a-4332-ae46-b5ee5a1570eb`, mounted by UUID with `nofail,nosuid,nodev`; not `noexec` because nix-ld binaries run from `~/.local`). `paseo` has `RequiresMountsFor`, so without the volume it fails to start instead of making an empty home. |
 | Memory | `agents.slice` (`MemoryHigh` 2816M, `MemoryMax` 3G) holds Paseo and every agent it starts (4 GB host, also running the Gradle cache and Athena). |
 | Session bus | `agent-session-bus.service` serves `/run/agent-session-bus/bus`; `DBUS_SESSION_BUS_ADDRESS` points at it for login shells and `paseo`. |
@@ -43,7 +43,7 @@ serves one bus; the lookups still fail (no Secret Service) and the agents fall b
 Nothing compiles on the host beyond what every NixOS switch builds (configuration files, units, wrappers). Flake
 builds and lock bumps run on the Forgejo runner through the
 [`nix-build` workflow of hyades-nix-build](https://forgejo.mit.edu/djbclark/hyades-nix-build) (local
-`~/src/hyades-nix-build`), including this repo's vps-primary system at a commit before promotion (`dir=nixos`, attr
+`~/src/hyades-nix-build`), historically including this repo's vps-primary system before its retirement in PR #319 (`dir=nixos`, former attr
 `nixosConfigurations.vps-primary.config.system.build.toplevel`; `docs/nixos-in-git.md`). Index of my MIT projects:
 [djbclark/mit](https://forgejo.mit.edu/djbclark/mit).
 

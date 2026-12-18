@@ -5,9 +5,8 @@
 # The list of issues lives in .github/tracked-issues.json (not in this
 # workflow file) so the nightly Sync tracked issues job can open a PR
 # without the `workflows` permission, which GITHUB_TOKEN does not have.
-# Add an entry there, or let that job do it. Discussions aren't covered
-# by the REST Issues API, so give those entries `"type": "discussion"` —
-# everything else defaults to issue.
+# Runs as a single job using batched GraphQL queries (~50 items per request),
+# avoiding GitHub Actions' 256-job matrix cap and unauthenticated REST calls.
 # Setup: TELEGRAM_BOT_TOKEN must be set as a repo secret.
 
 name: Track issue activity
@@ -27,37 +26,12 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  load-matrix:
-    name: Load tracked-issue matrix
-    runs-on: ubuntu-latest
-    outputs:
-      issue: ${{ steps.load.outputs.issue }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: load
-        name: Read .github/tracked-issues.json
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          issues = json.loads(Path(".github/tracked-issues.json").read_text())["issue"]
-          Path("/tmp/issue-matrix.json").write_text(
-              json.dumps(issues, separators=(",", ":"))
-          )
-          print(f"Loaded {len(issues)} tracked issue(s)")
-          PY
-          echo "issue=$(cat /tmp/issue-matrix.json)" >> "$GITHUB_OUTPUT"
-
   check-issues:
-    name: "${{ matrix.issue.repo }} #${{ matrix.issue.number }}"
-    needs: load-matrix
-    if: needs.load-matrix.outputs.issue != '[]'
+    name: Check tracked third-party issues
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        issue: ${{ fromJson(needs.load-matrix.outputs.issue) }}
-
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -65,178 +39,102 @@ jobs:
         id: cache-state
         uses: actions/cache/restore@v6
         with:
-          path: .cache/gh-tracker/${{ matrix.issue.slug }}.json
-          # Unique key per run + prefix restore: GitHub caches are immutable,
-          # so a static key could never be overwritten (caused duplicate
-          # notifications). Prefix restore picks the newest saved entry.
-          # v3 prefix: ignore v1/v2 caches that used an unreliable page-length
-          # comment count instead of GitHub's authoritative issue comment count.
-          key: gh-tracker-v3-${{ matrix.issue.slug }}-${{ github.run_id }}
-          restore-keys: gh-tracker-v3-${{ matrix.issue.slug }}-
+          path: ${{ runner.temp }}/gh-tracker/state.json
+          key: gh-tracker-v4-${{ github.run_id }}
+          restore-keys: gh-tracker-v4-
 
-      - name: Fetch issue and compare
+      - name: Fetch issues and compare in GraphQL batches
         id: check
         env:
-          ISSUE_REPO: ${{ matrix.issue.repo }}
-          ISSUE_NUMBER: ${{ matrix.issue.number }}
-          ISSUE_TYPE: ${{ matrix.issue.type || 'issue' }}
-          CACHE_FILE: .cache/gh-tracker/${{ matrix.issue.slug }}.json
+          STATE_FILE: ${{ runner.temp }}/gh-tracker/state.json
+          MESSAGES_FILE: ${{ runner.temp }}/gh-tracker/messages.json
+          NOTIFY_UNCHANGED: ${{ github.event_name == 'workflow_dispatch' && inputs.notify_even_if_unchanged == true }}
         run: |
-          mkdir -p .cache/gh-tracker
-
-          if [ "$ISSUE_TYPE" = "discussion" ]; then
-            # Discussions aren't in the REST Issues API at all (confirmed: a
-            # discussion number 404s there) - GraphQL is the only route.
-            owner="${ISSUE_REPO%%/*}"
-            repo="${ISSUE_REPO##*/}"
-            response=$(gh api graphql -f query='
-              query($owner: String!, $repo: String!, $number: Int!) {
-                repository(owner: $owner, name: $repo) {
-                  discussion(number: $number) {
-                    title
-                    closed
-                    updatedAt
-                    comments { totalCount }
-                  }
-                }
-              }' -f owner="$owner" -f repo="$repo" -F number="$ISSUE_NUMBER" 2>/dev/null) || response=""
-
-            found=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin); print('yes' if d.get('data',{}).get('repository',{}).get('discussion') else 'no')" 2>/dev/null) || found="no"
-
-            if [ -z "$response" ] || [ "$found" != "yes" ]; then
-              echo "fetch_ok=false" >> "$GITHUB_OUTPUT"
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "fetch_ok=true" >> "$GITHUB_OUTPUT"
-
-            new_state=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin)['data']['repository']['discussion']; print('closed' if d['closed'] else 'open')")
-            new_count=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin)['data']['repository']['discussion']; print(d['comments']['totalCount'])")
-            new_updated=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin)['data']['repository']['discussion']; print(d['updatedAt'])")
-            new_title=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin)['data']['repository']['discussion']; print(d['title'])")
-          else
-            # Fetch the issue once. GitHub's issue payload includes the authoritative
-            # total comment count; do not use a per_page=1 comments response as a
-            # count, because that stops detecting comments after the first one.
-            response=$(curl -sf --retry 3 --retry-delay 2 --retry-all-errors \
-              "https://api.github.com/repos/$ISSUE_REPO/issues/$ISSUE_NUMBER" 2>/dev/null) || response=""
-
-            # If the fetch failed after retries, skip silently: no notification,
-            # no cache write. Keep the last known good state for the next run.
-            if [ -z "$response" ]; then
-              echo "fetch_ok=false" >> "$GITHUB_OUTPUT"
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "fetch_ok=true" >> "$GITHUB_OUTPUT"
-
-            new_state=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('state','unknown'))")
-            new_count=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('comments',0))")
-            new_updated=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('updated_at',''))")
-            new_title=$(echo "$response" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('title',''))")
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/gh-tracker"
+          extra=()
+          if [ "$NOTIFY_UNCHANGED" = "true" ]; then
+            extra+=(--notify-even-if-unchanged)
           fi
-
-          echo "state=$new_state" >> "$GITHUB_OUTPUT"
-          echo "comment_count=$new_count" >> "$GITHUB_OUTPUT"
-          echo "updated_at=$new_updated" >> "$GITHUB_OUTPUT"
-          echo "title=$new_title" >> "$GITHUB_OUTPUT"
-
-          # Compare with cached state
-          if [ -f "$CACHE_FILE" ]; then
-            old_count=$(python3 -c "import json; print(json.load(open('$CACHE_FILE')).get('comment_count',-1))")
-            old_state=$(python3 -c "import json; print(json.load(open('$CACHE_FILE')).get('state',''))")
-            echo "had_cache=true" >> "$GITHUB_OUTPUT"
-          else
-            old_count=-1
-            old_state=""
-            echo "had_cache=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          has_changed=false
-          note=""
-          state_change_note=""
-
-          if [ "$new_state" != "$old_state" ] && [ -n "$old_state" ]; then
-            has_changed=true
-            state_change_note="State changed: $old_state → $new_state"
-          fi
-
-          if [ "$new_count" -gt "$old_count" ] && [ "$old_count" -ge 0 ]; then
-            has_changed=true
-            note="$((new_count - old_count)) new comment(s)"
-          fi
-
-          echo "changed=$has_changed" >> "$GITHUB_OUTPUT"
-          echo "note=$note" >> "$GITHUB_OUTPUT"
-          echo "state_change_note=$state_change_note" >> "$GITHUB_OUTPUT"
-
-          # Save current state
-          echo "{\"comment_count\":$new_count,\"state\":\"$new_state\",\"updated_at\":\"$new_updated\"}" > "$CACHE_FILE"
-
-      - name: Compose notification text
-        id: compose
-        if: steps.check.outputs.fetch_ok == 'true' && (steps.check.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.notify_even_if_unchanged == true))
-        env:
-          ISSUE_URL: "https://github.com/${{ matrix.issue.repo }}/${{ (matrix.issue.type || 'issue') == 'discussion' && 'discussions' || 'issues' }}/${{ matrix.issue.number }}"
-          REPO: ${{ matrix.issue.repo }}
-          NUM: ${{ matrix.issue.number }}
-          TITLE: ${{ steps.check.outputs.title }}
-          NOTE: ${{ steps.check.outputs.note }}
-          STATE_NOTE: ${{ steps.check.outputs.state_change_note }}
-          STATE: ${{ steps.check.outputs.state }}
-        run: |
-          esc() { python3 -c 'import html,sys;print(html.escape(sys.argv[1]))' "$1"; }
-          REPO_ESC=$(esc "$REPO")
-          NUM_ESC=$(esc "$NUM")
-          TITLE_ESC=$(esc "$TITLE")
-          STATE_ESC=$(esc "$STATE")
-          NOTE_ESC=$(esc "$NOTE")
-          STATE_NOTE_ESC=$(esc "$STATE_NOTE")
-
-          MSG=$(cat <<EOF
-          🔔 <b>$REPO_ESC#$NUM_ESC</b>
-
-          <b>$TITLE_ESC</b>
-
-          Status: <b>$STATE_ESC</b>
-          EOF
-          )
-
-          if [ -n "$NOTE" ] && [ "$NOTE" != "null" ]; then
-            MSG="$MSG"$'\n'"Comments: $NOTE_ESC"
-          fi
-          if [ -n "$STATE_NOTE" ] && [ "$STATE_NOTE" != "null" ]; then
-            MSG="$MSG"$'\n'"$STATE_NOTE_ESC"
-          fi
-
-          MSG="$MSG"$'\n\n'"<a href=\"$ISSUE_URL\">Open on GitHub</a>"
-
-          d="EOF_$(openssl rand -hex 16)"
-          {
-            echo "text<<$d"
-            echo "$MSG"
-            echo "$d"
-          } >>"$GITHUB_OUTPUT"
+          python3 .github/scripts/track_issue_activity.py \
+            --tracked .github/tracked-issues.json \
+            --state "$STATE_FILE" \
+            --messages-out "$MESSAGES_FILE" \
+            "${extra[@]}"
+          dirty=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["cache_dirty"]).lower())' "${MESSAGES_FILE%.json}.meta.json")
+          count=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["message_count"])' "${MESSAGES_FILE%.json}.meta.json")
+          echo "cache_dirty=${dirty}" >> "$GITHUB_OUTPUT"
+          echo "message_count=${count}" >> "$GITHUB_OUTPUT"
 
       - name: Notify via Telegram
-        if: steps.check.outputs.fetch_ok == 'true' && (steps.check.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.notify_even_if_unchanged == true))
-        uses: ./.github/actions/inbox-send
-        with:
-          route: gha.track-issue-activity
-          message: ${{ steps.compose.outputs.text }}
-          parse_mode: HTML
-          disable_web_page_preview: "true"
-          token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        if: steps.check.outputs.message_count != '0'
+        env:
+          INBOX_ROUTE: gha.track-issue-activity
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MESSAGES_FILE: ${{ runner.temp }}/gh-tracker/messages.json
+        run: |
+          set -euo pipefail
+          key=$(printf '%s' "$INBOX_ROUTE" | tr '[:lower:].-' '[:upper:]__')
+          chat_var="INBOX_ROUTE_${key}_CHAT"
+          thread_var="INBOX_ROUTE_${key}_THREAD"
+          # shellcheck disable=SC1091
+          . registry/telegram-inbox.env
+          chat_id="${!chat_var:-}"
+          thread_id="${!thread_var:-}"
+          if [ -z "$chat_id" ] || [ -z "$thread_id" ]; then
+            echo "::error::unknown inbox route '${INBOX_ROUTE}'"
+            exit 1
+          fi
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "::error::TELEGRAM_BOT_TOKEN is not set"
+            exit 1
+          fi
+          python3 - "$MESSAGES_FILE" "$chat_id" "$thread_id" <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          messages = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          chat_id, thread_id = sys.argv[2], sys.argv[3]
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          url = f"https://api.telegram.org/bot{token}/sendMessage"
+          for idx, text in enumerate(messages, start=1):
+              body = urllib.parse.urlencode(
+                  {
+                      "chat_id": chat_id,
+                      "message_thread_id": thread_id,
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": "true",
+                      "text": text,
+                  }
+              ).encode("utf-8")
+              req = urllib.request.Request(url, data=body, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  print(
+                      f"::error::Telegram HTTP {exc.code} on chunk {idx}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              except Exception as exc:
+                  print(
+                      f"::error::Telegram send error on chunk {idx}: {type(exc).__name__}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              if not payload.get("ok"):
+                  print(
+                      f"::error::Telegram API error on chunk {idx}: {payload.get('description')}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+          print(f"Telegram accepted {len(messages)} notification chunk(s).")
+          PY
 
       - name: Save state cache
-        # Save when something changed, OR on first run (no cache yet) to seed
-        # the baseline — otherwise a cold start would never notify again.
-        # Never save when the fetch failed (would poison the cache with bad state).
-        # Runs after the Telegram send so a failed send does not mark the
-        # event as handled.
-        if: steps.check.outputs.fetch_ok == 'true' && (steps.check.outputs.changed == 'true' || steps.check.outputs.had_cache == 'false' || (github.event_name == 'workflow_dispatch' && inputs.notify_even_if_unchanged == true))
+        # Save only after Telegram notifications succeed so a failed send does
+        # not advance the baseline.
+        if: steps.check.outputs.cache_dirty == 'true' || steps.cache-state.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: .cache/gh-tracker/${{ matrix.issue.slug }}.json
-          # Unique key per run — caches are immutable; a new key creates a new entry
-          key: gh-tracker-v3-${{ matrix.issue.slug }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/gh-tracker/state.json
+          key: gh-tracker-v4-${{ github.run_id }}

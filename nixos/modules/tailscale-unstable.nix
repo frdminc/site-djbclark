@@ -3,7 +3,7 @@
 # https://github.com/tailscale/tailscale/issues/22540). nixpkgs only ships stable (even minor), so this
 # repackages Tailscale's static unstable tarball (pkgs.tailscale.com/unstable) and replaces pkgs.tailscale.
 # To move to a newer unstable: change version and hash (sha256sum of the tarball, as SRI), nothing else.
-# Revert: delete this file and its import in vps-hub/ and vps-primary/configuration.nix.
+# Revert: delete this file and its import in vps-hub/configuration.nix.
 { lib, pkgs, ... }:
 let
   version = "1.107.93";

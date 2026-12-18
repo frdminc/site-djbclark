@@ -1,5 +1,5 @@
 # Builds the tendcf CFEngine fork package from nixos/ (pkgs/cfengine-tendcf.nix) and proves the
-# NixOS module (modules/cfengine-tendcf.nix) on vps-primary installs only the package and its
+# NixOS module (modules/cfengine-tendcf.nix) on vps-hub installs only the package and its
 # work directory: the package builds and names the fork commit, the host toplevel builds, the
 # module introduces no store-path name outside the package's closure, cf-execd stays off (tendcf spec D3), and
 # the cf-execd unit exists only when both enable options are true.
@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   build:
-    name: Build cfengine-tendcf, check vps-primary
+    name: Build cfengine-tendcf, check vps-hub
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -58,30 +58,30 @@ jobs:
               ;;
           esac
 
-      - name: vps-primary toplevel builds (module enabled, cf-execd off)
+      - name: vps-hub toplevel builds (module enabled, cf-execd off)
         run: |
           set -euo pipefail
           nix build --no-link \
-            './nixos#nixosConfigurations.vps-primary.config.system.build.toplevel'
+            './nixos#nixosConfigurations.vps-hub.config.system.build.toplevel'
 
       # tendcf step 8 stage B (tendcf docs/architecture/nixos-passthrough-plan.md section 3):
-      # what the module adds to vps-primary. A twin of the real configuration with the module
+      # what the module adds to vps-hub. A twin of the real configuration with the module
       # OFF is built and its closure compared to the real (enabled) one: every store path NAME
       # new to the real host must belong to the cfengine-tendcf package's own runtime closure.
       # Rebuilt system derivations (system-path, etc, the toplevel) keep their names and are
       # allowed to differ.
-      - name: Stage B closure diff (module off twin vs. vps-primary as configured)
+      - name: Stage B closure diff (module off twin vs. vps-hub as configured)
         run: |
           set -euo pipefail
           enabled=$(nix build --print-out-paths --no-link \
-            './nixos#nixosConfigurations.vps-primary.config.system.build.toplevel')
+            './nixos#nixosConfigurations.vps-hub.config.system.build.toplevel')
           base=$(nix build --print-out-paths --no-link --impure --expr '
             let flake = builtins.getFlake "path:${builtins.getEnv "GITHUB_WORKSPACE"}/nixos";
-            in (flake.nixosConfigurations.vps-primary.extendModules {
+            in (flake.nixosConfigurations.vps-hub.extendModules {
                   modules = [ { services.cfengine-tendcf.enable = flake.inputs.nixpkgs.lib.mkForce false; } ];
                 }).config.system.build.toplevel')
           pkg=$(nix build --print-out-paths --no-link './nixos#cfengine-tendcf')
-          echo "## closure diff, module off -> vps-primary as configured"
+          echo "## closure diff, module off -> vps-hub as configured"
           nix store diff-closures "$base" "$enabled"
           names() { nix path-info -r "$1" | sed -E 's#^/nix/store/[a-z0-9]{32}-##' | sort -u; }
           names "$base" > /tmp/base.names
@@ -99,20 +99,20 @@ jobs:
           grep -qx 'cfengine-tendcf-3.29.0a.b8abf2840' /tmp/new.names
           echo "every newly introduced store-path name belongs to the package runtime closure"
 
-      - name: vps-primary has the module on, cf-execd off and no execd unit
+      - name: vps-hub has the module on, cf-execd off and no execd unit
         run: |
           set -euo pipefail
           enabled=$(nix eval --json \
-            './nixos#nixosConfigurations.vps-primary.config.services.cfengine-tendcf.enable')
+            './nixos#nixosConfigurations.vps-hub.config.services.cfengine-tendcf.enable')
           execd=$(nix eval --json \
-            './nixos#nixosConfigurations.vps-primary.config.services.cfengine-tendcf.execd.enable')
+            './nixos#nixosConfigurations.vps-hub.config.services.cfengine-tendcf.execd.enable')
           echo "services.cfengine-tendcf.enable = $enabled, execd.enable = $execd"
           [ "$enabled" = true ]
           [ "$execd" = false ]
           # The unit is only defined when both enable options are true, so with execd off the
           # attribute must be absent (evaluating `.enable` of an absent unit would error).
           absent=$(nix eval --json \
-            './nixos#nixosConfigurations.vps-primary.config.systemd.services' \
+            './nixos#nixosConfigurations.vps-hub.config.systemd.services' \
             --apply 'services: !(services ? "cfengine-tendcf-execd")')
           echo "cfengine-tendcf-execd unit absent = $absent"
           [ "$absent" = true ]

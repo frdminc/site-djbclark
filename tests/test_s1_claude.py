@@ -8,10 +8,12 @@ the file we were tailing.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
@@ -138,6 +140,45 @@ class TestTailSemantics(AdapterTestCase):
         self.assertEqual(self.store.stats()["events"], 0)
         self.assertIsNone(self.store.checkpoint(
             adapter.PRODUCER, self.transcript.resolve().as_uri()))
+
+
+class TestScan(AdapterTestCase):
+    def test_scope_cache_spans_files_and_is_fresh_per_scan(self) -> None:
+        projects = self.root / "projects"
+        project = projects / "example"
+        project.mkdir(parents=True)
+        repo_cwd = "/work/repo/src"
+        missing_cwd = "/work/missing"
+        lines = "\n".join(record(cwd=cwd) for cwd in (repo_cwd, missing_cwd, None)) + "\n"
+        (project / "first.jsonl").write_text(lines)
+        (project / "second.jsonl").write_text(lines)
+        args = [
+            "--db", str(self.root / "db.sqlite3"),
+            "--cas", str(self.root / "cas"),
+            "--projects", str(projects),
+            "scan", "--quiet",
+        ]
+
+        def lookup(command, **_kwargs):
+            if command[2] == missing_cwd:
+                raise FileNotFoundError(missing_cwd)
+            self.assertEqual(command[2], repo_cwd)
+            return subprocess.CompletedProcess(command, 0, stdout="/work/repo\n")
+
+        with patch.object(adapter.subprocess, "run", side_effect=lookup) as git:
+            self.assertEqual(adapter.main(args), 0)
+            self.assertEqual([call.args[0][2] for call in git.call_args_list],
+                             [repo_cwd, missing_cwd])
+            scopes = self.store.db.execute(
+                "SELECT scope, COUNT(*) FROM event GROUP BY scope"
+            ).fetchall()
+            self.assertEqual(dict(map(tuple, scopes)), {"repo": 2, "missing": 2, "unknown": 2})
+
+            git.reset_mock()
+            (project / "third.jsonl").write_text(lines)
+            self.assertEqual(adapter.main(args), 0)
+            self.assertEqual([call.args[0][2] for call in git.call_args_list],
+                             [repo_cwd, missing_cwd])
 
 
 class TestMetadata(AdapterTestCase):

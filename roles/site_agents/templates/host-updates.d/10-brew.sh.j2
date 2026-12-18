@@ -59,12 +59,21 @@ held_casks() {
   printf '%s\n' ${HOST_UPDATES_SKIP_CASKS:-${BREW_FAST_UPGRADE_SKIP_CASKS:-}} paseo ${MISSING_APP_CASKS:-}
 }
 
-brew_outdated_upgradable() {
+brew_outdated_formulae() {
+  brew outdated --formula --quiet 2>/dev/null || true
+}
+
+brew_outdated_casks() {
   local skip
   skip="$(sudo_casks; held_casks)"
-  { brew outdated --formula --quiet 2>/dev/null; brew outdated --cask --greedy --quiet 2>/dev/null; } |
+  brew outdated --cask --greedy --quiet 2>/dev/null |
     gawk 'NR == FNR { if ($0 != "") skipset[$0] = 1; next } { short = $0; sub(/^.*\//, "", short); if (!(short in skipset)) print }' \
       <(printf '%s\n' "$skip") -
+}
+
+brew_outdated_upgradable() {
+  brew_outdated_formulae
+  brew_outdated_casks
 }
 
 report_sudo_casks() {
@@ -95,7 +104,7 @@ unquarantine_casks() {
 }
 
 run_brew_pass() {
-  local chrome_outdated=0 chrome_running=0 rc=0 outdated
+  local chrome_outdated=0 chrome_running=0 rc=0 outdated_formulae outdated_casks
 
   if brew outdated --cask google-chrome 2>/dev/null | ggrep -q "google-chrome"; then
     chrome_outdated=1
@@ -109,10 +118,17 @@ run_brew_pass() {
     return 1
   fi
 
-  outdated="$(brew_outdated_upgradable)"
-  if [ -n "$outdated" ]; then
-    # shellcheck disable=SC2086
-    brew upgrade --greedy $outdated || rc=1
+  outdated_formulae="$(brew_outdated_formulae)"
+  outdated_casks="$(brew_outdated_casks)"
+  if [ -n "$outdated_formulae" ] || [ -n "$outdated_casks" ]; then
+    if [ -n "$outdated_formulae" ]; then
+      # shellcheck disable=SC2086
+      brew upgrade --formula $outdated_formulae || rc=1
+    fi
+    if [ -n "$outdated_casks" ]; then
+      # shellcheck disable=SC2086
+      brew upgrade --cask --greedy $outdated_casks || rc=1
+    fi
   else
     echo "[host-updates/10-brew] brew: nothing to upgrade."
   fi

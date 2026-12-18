@@ -12,15 +12,15 @@
       "locked": {
         "lastModified": 1793467855,
         "narHash": "sha256-iT7/Xk9hQGm6lnTQtp7s3ufzvxkSaehza5A4abOo+zc=",
-        "ref": "refs/heads/main",
+        "owner": "frdminc",
+        "repo": "athena-nixos",
         "rev": "ef30237089134b9880f95a88e1dcb4392047e7d3",
-        "revCount": 7,
-        "type": "git",
-        "url": "https://forgejo.mit.edu/djbclark/athena-nixos"
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "https://forgejo.mit.edu/djbclark/athena-nixos"
+        "owner": "frdminc",
+        "repo": "athena-nixos",
+        "type": "github"
       }
     },
     "bot-briefs": {
@@ -51,11 +51,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796026689,
-        "narHash": "sha256-D95UsazXHYGv3cCKoiKAdkWttY+IewbtrCy1IB/b7rQ=",
+        "lastModified": 1796912355,
+        "narHash": "sha256-wqU68YYaaIq4x24qBe3IrlnOwxrB5DPYrHY2gbDIcWs=",
         "owner": "nix-community",
         "repo": "disko",
-        "rev": "b4b178f363e2e301a6137d734414b1c0182690aa",
+        "rev": "e1bafa5eb173b5449fd61e5cb39ec175418fb15e",
         "type": "github"
       },
       "original": {
@@ -104,17 +104,33 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796497007,
-        "narHash": "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=",
+        "lastModified": 1796799557,
+        "narHash": "sha256-rrW2cA6jM5VYd2NOOsqf+MhcY+SbEPWKqzGN5HQ7pIY=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "3c1b4aef12b6d7161428c0a4caf721a9ebc69277",
+        "rev": "1a679097240bd2402722c2ee3340320ee9b770c5",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
         "ref": "nixos-26.05",
         "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-broker": {
+      "locked": {
+        "lastModified": 1796799557,
+        "narHash": "sha256-rrW2cA6jM5VYd2NOOsqf+MhcY+SbEPWKqzGN5HQ7pIY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1a679097240bd2402722c2ee3340320ee9b770c5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1a679097240bd2402722c2ee3340320ee9b770c5",
         "type": "github"
       }
     },
@@ -125,17 +141,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796589967,
-        "narHash": "sha256-w1v0Q5/i73mnHejEPJ4BRcFrVuWiDut6lY4LgNXJo68=",
-        "ref": "refs/heads/main",
-        "rev": "f04e51eb330dc7214f0f47688a06980a7e9e8197",
-        "revCount": 30,
-        "type": "git",
-        "url": "https://forgejo.mit.edu/djbclark/paseo-nix"
+        "lastModified": 1797261727,
+        "narHash": "sha256-ctoBN1WJm+IrcHFG/N67LA1VYNPtELZ+SER1cGLmBmw=",
+        "owner": "frdminc",
+        "repo": "paseo-nix",
+        "rev": "bdadb396b406dc2e7b15f73d7ccc7f034c2cab84",
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "https://forgejo.mit.edu/djbclark/paseo-nix"
+        "owner": "frdminc",
+        "repo": "paseo-nix",
+        "type": "github"
       }
     },
     "rex": {
@@ -162,6 +178,7 @@
         "disko": "disko",
         "nixathena": "nixathena",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-broker": "nixpkgs-broker",
         "paseo-nix": "paseo-nix",
         "rex": "rex",
         "sudo-secretspec": "sudo-secretspec"
@@ -170,7 +187,7 @@
     "sudo-secretspec": {
       "inputs": {
         "nixpkgs": [
-          "nixpkgs"
+          "nixpkgs-broker"
         ]
       },
       "locked": {

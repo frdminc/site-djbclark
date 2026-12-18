@@ -113,6 +113,55 @@ if [ -n "${HERMES_PING_DRY:-}" ]; then printf '%s\n' "$text"; exit 0; fi
 target="${HERMES_PING_TARGET:-$("$REPO_ROOT/bin/inbox-target" hermes-ping)}"
 target="${target:-telegram:838808636:44130}"
 hermes_bin="${HERMES_BIN:-$HOME/.local/bin/hermes}"
+
+send_via_telegram_api() {
+  local py_cmd='
+import json, os, sys, urllib.error, urllib.request
+target, text = sys.argv[1], sys.argv[2]
+token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+if not token:
+    sys.stderr.write("hermes-ping: TELEGRAM_BOT_TOKEN not set\n")
+    sys.exit(1)
+parts = target.split(":")
+if len(parts) not in (2, 3) or parts[0] != "telegram":
+    sys.stderr.write(f"hermes-ping: unsupported telegram target: {target}\n")
+    sys.exit(2)
+payload = {"chat_id": int(parts[1]), "text": text[:4096]}
+if len(parts) == 3 and parts[2]:
+    payload["message_thread_id"] = int(parts[2])
+base = os.environ.get("HERMES_PING_TG_API_BASE", "https://api.telegram.org").rstrip("/")
+url = f"{base}/bot{token}/sendMessage"
+req = urllib.request.Request(
+    url,
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not body.get("ok"):
+            sys.stderr.write("hermes-ping: Telegram API returned ok=false\n")
+            sys.exit(1)
+except urllib.error.HTTPError as exc:
+    sys.stderr.write(f"hermes-ping: Telegram API HTTP {exc.code}\n")
+    sys.exit(1)
+except Exception as exc:
+    sys.stderr.write(f"hermes-ping: Telegram API request failed ({type(exc).__name__})\n")
+    sys.exit(1)
+print("sent")
+'
+  local py_bin="${PYTHON_BIN:-python3}"
+  if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && command -v sudo-secretspec >/dev/null 2>&1; then
+    exec sudo-secretspec run --reason "hermes-ping" -- "$py_bin" -c "$py_cmd" "$target" "$text"
+  fi
+  exec "$py_bin" -c "$py_cmd" "$target" "$text"
+}
+
+if [ "${HERMES_PING_TRANSPORT:-auto}" = "telegram-api" ] || [ ! -x "$hermes_bin" ]; then
+  send_via_telegram_api
+fi
+
 # On hosts with managed credentials, inject the token only for the send.
 if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && command -v sudo-secretspec >/dev/null 2>&1 &&
    ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN[[:space:]]*=' "$HOME/.hermes/.env" 2>/dev/null; then

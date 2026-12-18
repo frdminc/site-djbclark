@@ -231,8 +231,64 @@ redact() { gsed -E 's#//[^/@ ]*@#//#g'; }
 # the dirty-tree check pass without checking).
 need_tools="git gawk gsed gtimeout greadlink gmktemp ghead gtail gwc gdate gtr gfind gsort gsha256sum"
 [ "${BG_OFFLOAD_TESTING:-0}" = 1 ] && need_tools="$need_tools ${BG_OFFLOAD_TOOLS_EXTRA:-}"
+# Use the same scratch directory for the PATH shims and offload state. Its EXIT
+# trap also covers tool-check failures and early exits from --probe. Bash runs
+# EXIT on TERM while polling; run_group handles TERM for its runner process group.
+tmp=""
+mktmp() {
+  [ -n "$tmp" ] && return
+  tmp=$("${1:-gmktemp}" -d "${TMPDIR:-/tmp}/bg-offload.XXXXXX") || exit 69
+  trap 'rm -rf "$tmp"' EXIT
+}
+
+gnu_offload_tool() {
+  local version package
+  if version=$(LC_ALL=C "$1" --version </dev/null 2>/dev/null); then
+    case "${version%%$'\n'*}" in *GNU*) return 0 ;; esac
+  fi
+  # NixOS exposes store binaries through the system profile's symlinks.
+  case "${1##*/}" in
+    awk) package='gawk' ;;
+    find) package='findutils' ;;
+    grep) package='gnugrep' ;;
+    sed) package='(gnu)?sed' ;;
+    *) package='coreutils(-full)?' ;;
+  esac
+  [[ "$2" =~ ^/nix/store/[a-z0-9]{32}-${package}-[0-9][^/]*/bin/[^/]+$ ]]
+}
+
+shim_offload_tools() {
+  local platform t tool resolved shim_dir=""
+  platform=$(uname -s) || return 1
+  [ "$platform" != Darwin ] || return 0
+  # The generic GitHub runner also uses ggrep when checking its overlay.
+  for t in $need_tools ggrep; do
+    case "$t" in git) continue ;; g?*) ;; *) continue ;; esac
+    command -v "$t" >/dev/null 2>&1 && continue
+    tool=$(type -P "${t#g}") || continue
+    case "$tool" in /*) ;; *) tool="$PWD/$tool" ;; esac
+    resolved=$(readlink -f -- "$tool" 2>/dev/null) || resolved=""
+    gnu_offload_tool "$tool" "$resolved" || continue
+    if [ -z "$shim_dir" ]; then
+      mktmp mktemp
+      shim_dir="$tmp/gnu-bin"
+      case "$shim_dir" in /*) ;; *) shim_dir="$PWD/$shim_dir" ;; esac
+      mkdir -- "$shim_dir" || return 1
+    fi
+    if [ "${resolved##*/}" = coreutils ]; then
+      # Multicall coreutils selects the applet from argv[0].
+      printf '#!%s\nexec %q "$@"\n' "$BASH" "$tool" > "$shim_dir/$t" || return 1
+      chmod +x "$shim_dir/$t" || return 1
+    else
+      ln -s -- "$tool" "$shim_dir/$t" || return 1
+    fi
+  done
+  if [ -n "$shim_dir" ]; then export PATH="$shim_dir:$PATH"; fi
+}
+
 tools_ok() {
   local t
+  shim_offload_tools || { say "offload: could not initialize GNU tool shims"; return 1; }
   for t in $need_tools "$gh_bin"; do
     command -v "$t" >/dev/null 2>&1 || { say "offload: required tool '$t' not found"; return 1; }
   done
@@ -573,14 +629,6 @@ run_group() {
 }
 
 base_ref=""; base_bad=0; vis=""; transient=0; have2=0; have3=0; fj_missing=0
-# mktmp: the helper's scratch directory, removed on exit. bg may kill us (it runs us as a child): bash runs the EXIT
-# trap when a TERM ends it (checked 2026-10-23), so no TERM trap is needed while polling; only run_group traps TERM,
-# to kill a runner's process group.
-mktmp() {
-  tmp=$(gmktemp -d "${TMPDIR:-/tmp}/bg-offload.XXXXXX") || exit 69
-  trap 'rm -rf "$tmp"' EXIT
-}
-
 # probe_key: what a probe's answer depends on that is cheap to read here (adversary F9): the repo, the CI remote and
 # its urls, the forgejo url, HEAD, the local ci/base copies, the route scripts and the hooks in effect. Network answers
 # (ls-remote, gh) are behind it for up to BG_OFFLOAD_PROBE_TTL seconds (300; 0 = no cache; tests default to 0); a

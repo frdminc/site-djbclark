@@ -1,5 +1,7 @@
 # macos
 
+Shared declarative settings for new Macs live in [the nix-darwin flake](nix-darwin/).
+
 What in this folder cuts the RAM and CPU macOS spends on its own background
 daemons, and how to install that on a Mac that does not have the rest of
 `~/ops`.

@@ -59,13 +59,13 @@ cold_pass() {
   lsof -w -F an 2>/dev/null | gawk '/^a/{m=substr($0,2)} /^n\//{if(m=="w"||m=="u")print substr($0,2)}' | gsort -u > "$open_list" || true
   for d in "${cold_dirs[@]}"; do
     [ -d "$d" ] || continue
-    before="$(gdu -skL "$d" 2>/dev/null | gawk '{print $1}')"
+    before="$(gdu -skL "$d" 2>/dev/null | gawk '{print $1}' || true)"
     fd --follow --type f --hidden --no-ignore --changed-before 7d -e jsonl -e json -e log -e txt --absolute-path . "$d" 2>/dev/null \
       | ggrep -vxFf "$open_list" > "$file_list" || true
     if [ -s "$file_list" ]; then
       gtr '\n' '\0' < "$file_list" | gxargs -0 nice -n 15 afsctool -c -j2 -s 10 >/dev/null 2>&1 || true
     fi
-    after="$(gdu -skL "$d" 2>/dev/null | gawk '{print $1}')"
+    after="$(gdu -skL "$d" 2>/dev/null | gawk '{print $1}' || true)"
     echo "apfs-compress: cold $d ${before:-0} KiB -> ${after:-0} KiB"
   done
   rm -f "$open_list" "$file_list"

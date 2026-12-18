@@ -1,5 +1,5 @@
 # The consent gate for changes that touch tendcf (the CFEngine fork) on the NixOS host
-# vps-primary. Spec: tendcf docs/architecture/schema-v4-reconciliation-2026-10-31.md section 5.
+# vps-hub. Spec: tendcf docs/architecture/schema-v4-reconciliation-2026-10-31.md section 5.
 # Rules and file layout: docs/tendcf-consent.md.
 #
 # Two jobs, one per event:
@@ -26,9 +26,9 @@
 #                    `git diff oldrev..newrev` (nixpkgs is not diffed; EFFECT covers it)
 #         SUMMARY    services.cfengine-tendcf as JCS JSON at base and head, with a diff, and
 #                    the hard-check results
-#         EFFECT     nix store diff-closures of the base and head vps-primary toplevels, built
+#         EFFECT     nix store diff-closures of the base and head vps-hub toplevels, built
 #                    on the runner; base is the PR's base branch, which can be ahead of
-#                    deploy-vps-primary
+#                    deploy-vps-hub
 #         then the plain-language question. The job also fails when a part of the AUTHORITY
 #         cannot be fetched. The PR approver reads the artifact: that is the consent.
 #
@@ -73,7 +73,7 @@ permissions:
   pull-requests: read
 
 env:
-  HOST: vps-primary
+  HOST: vps-hub
   SCRIPTS: .github/scripts/tendcf-consent
 
 jobs:

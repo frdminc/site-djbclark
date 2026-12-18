@@ -1,12 +1,18 @@
 # Hermes web dashboard (bigmac)
 
-> **Hermes runs only on `bigmac` (djbclark, 2026-12-04).** `mac` retired its Hermes
-> LaunchAgents (dashboard, MCP bridge/auth, memory-journal; gateway and signal-cli were
-> already disabled) and its `/hermes-mcp` Funnel route. The switch is `site_hermes_host`
+> **Hermes runs only on `bigmac` (djbclark, 2026-12-04; expanded 2026-12-13: "We should
+> no longer have hermes on mac, only on bigmac").** `mac` retired all Hermes services,
+> binaries (`~/.local/bin/hermes*`), LaunchAgents (including unmanaged
+> `com.nousresearch.hermes.runtime.*` jobs), Paseo's `hermes/*` provider
+> (`agents.providers.hermes.enabled: false` in `~/.paseo/config.json`), `~/.hermes`
+> runtime state, and its `/hermes-mcp` Funnel route. The switch is `site_hermes_host`
 > in `inventory/group_vars/all.yml`; `roles/site_agents` keeps the dashboard on that host
 > and parks the plists as `*.plist.disabled` elsewhere. `mac` clients reach the MCP at
 > `https://bigmac.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp` with the bearer
-> `HERMES_MCP_TOKEN` (sudo-secretspec). `hermes-ping` keeps using the local `hermes send` CLI.
+> `HERMES_MCP_TOKEN` (sudo-secretspec). `hermes-ping` (plus `hibernate-disk-check` and
+> `jobber-notify`) falls back to outbound-only Telegram Bot API `sendMessage` via
+> `sudo-secretspec` when no local `hermes` binary is installed — no local Hermes runtime
+> or `~/.hermes` state is needed on `mac`.
 
 KeepAlive LaunchAgent so the Android Hermes app can reach bigmac over
 Tailscale after a reboot or a closed Terminal. Not the stayturgid fleet
@@ -42,16 +48,23 @@ is loaded — launchd will restart it. Boot it out instead:
 launchctl bootout "gui/$(id -u)/com.djbclark.hermes-dashboard"
 ```
 
-## Do not start a second gateway
+## Do not start a second gateway (or Paseo `hermes/*` provider) on `mac`
 
-Both Macs were clones, so `mac` still has the same bot tokens in `~/.hermes` and the same
-37-job cron table in `~/.hermes/cron/jobs.json`. Nothing ticks it while mac's gateway is
-stopped. Only the launchd disables hold it off (`com.stayturgid.hermes-gateway`,
-`ai.hermes.signal-cli`, and the four labels the role parks). A second gateway breaks
-things at once: on 2026-12-04 mac's gateway took the Telegram `getUpdates` poll and
-bigmac's Telegram adapter died with a polling conflict; every cron job that delivers to
-Telegram would also fire twice. A stayturgid deploy to `mac` may try to bootstrap the
-gateway again: check `launchctl print-disabled gui/$(id -u) | grep hermes` there first.
+Both Macs were clones, so `mac` originally carried the same bot tokens in `~/.hermes` and
+the same 37-job cron table in `~/.hermes/cron/jobs.json`. A second gateway breaks things
+at once: on 2026-12-04 mac's gateway took the Telegram `getUpdates` poll and bigmac's
+Telegram adapter died with a polling conflict, and every cron job that delivers to
+Telegram would also fire twice.
+
+**2026-12-13 regression:** keeping disabled LaunchAgents alone was not sufficient — live
+Paseo `hermes/*` agents on `mac` auto-spawned an unmanaged launchd job
+(`com.nousresearch.hermes.runtime.<hash>`) via `ensure_gateway_runtime(idle_exit=True)`,
+which again knocked `bigmac`'s Telegram adapter into fatal `token_in_use_elsewhere`.
+Following that regression, djbclark ruled that Hermes (including Paseo's `hermes/*`
+provider, local binaries, plists, and `~/.hermes` runtime state) is retired completely on
+`mac` and runs **only on `bigmac`**. A stayturgid deploy to `mac` must not bootstrap
+`com.stayturgid.hermes-gateway`: check `launchctl print-disabled gui/$(id -u) | grep hermes`
+and `launchctl list | grep -i hermes` there first.
 
 ## Moving Hermes to another Mac
 

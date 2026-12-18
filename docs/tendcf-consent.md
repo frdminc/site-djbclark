@@ -1,7 +1,7 @@
 # tendcf consent gate
 
 The consent channel for changes that touch tendcf (the CFEngine fork) on the NixOS host
-`vps-primary`. Spec: tendcf `docs/architecture/schema-v4-reconciliation-2026-10-31.md` section 5.
+`vps-hub`. Spec: tendcf `docs/architecture/schema-v4-reconciliation-2026-10-31.md` section 5.
 Implementation: `.github/workflows/tendcf-consent.yml` and `.github/scripts/tendcf-consent/`.
 
 **It is not an approval record.** It has no nonce, sequence number or signature. The consent is
@@ -94,7 +94,7 @@ gate's own files. That, not the text of the diff, decides whether the hard check
   Nix step or an AUTHORITY part that could not be fetched or whose lock rev/URL looks malformed.
   The artifact (`tendcf-consent`, also in the job log and step summary) has AUTHORITY, SUMMARY,
   EFFECT, then the question. EFFECT compares against the PR's base (master), which may be ahead of
-  `deploy-vps-primary`, not against what is running.
+  `deploy-vps-hub`, not against what is running.
 - **`tendcf push check`** (push to `master`). For each first-parent commit of the pushed range that
   touches tendcf, GitHub must list a pull request **merged into the default branch** for it (`GET
   /repos/{repo}/commits/{sha}/pulls`, `merged_at` set, `base.ref` equal to the default branch).
@@ -124,7 +124,7 @@ gate's own files. That, not the text of the diff, decides whether the hard check
    cases that must fail the eval), which need `nix`. The CI job **`tendcf gate tests`** (every PR,
    not a required check) installs Nix, sets `TENDCF_REQUIRE_TOOLS=1` (a missing `nix` or `jq`
    is a failure, not a skip) and fails when the junit report shows any skipped test. The first
-   run against the real `vps-primary` configuration is still the `tendcf consent` job.
+   run against the real `vps-hub` configuration is still the `tendcf consent` job.
 6. **Ruled boundary (operator, 2026-11-01).** File-backed or indirect execution paths are not
    chased: a neutral wrapper script, a unit or configuration file supplied as a `source`, a
    name built from strings, tmpfiles and other launcher configuration outside the scanned

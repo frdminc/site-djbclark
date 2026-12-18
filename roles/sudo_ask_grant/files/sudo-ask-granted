@@ -235,6 +235,8 @@ def log(event, cmd_text=""):
 PROTECTED = [
     "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/sudo.conf",
     "/private/etc/pam.d", "/usr/lib/pam",                      # sudo policy, PAM
+    "/usr/local/lib/security", "/private/etc/u2f_mappings", "/usr/local/etc/u2f_mappings",   # third-party PAM modules, FIDO key map
+    "/private/etc/smartcardlogin.plist", "/library/preferences/com.apple.security.smartcard",   # Apple smart-card PAM config
     "/private/var/db/sudo-ask", "/private/var/log/sudo-ask-grant.log",   # this feature
     "/usr/local/libexec", "/usr/local/sbin",                   # root helpers, sudo-secretspec broker
     "/private/var/db/dslocal",                                 # users/groups/admin membership
@@ -254,11 +256,12 @@ PROTECTED_RE = [
     r"/users/[^/]+/library/keychains(/|$)",
     r"(^|/)login\.keychain[^/]*$",
     r"^/library/preferences/(com\.apple\.)?loginwindow[^/]*$",
+    r"^/library/preferences/com\.apple\.security\.smartcard[^/]*$",
     r"^/dev/r?disk",
 ]
 # Substrings that, in an argument of a command that is not read-only, send it to the prompt.
 TRIPWIRE = ["sudoers", "/pam.d", "sudo-ask", "secretspec", "com.apple.tcc", "tcc.db",
-            "library/keychains", ".keychain", "dslocal"]
+            "library/keychains", ".keychain", "dslocal", "smartcardlogin.plist", "com.apple.security.smartcard"]
 
 READ_ONLY = frozenset(
     "ls stat file cat head tail wc grep egrep fgrep rg readlink realpath du df basename dirname"
@@ -267,7 +270,7 @@ READ_ONLY = frozenset(
 READ_ONLY_BANNED_FLAG = {"rg": ("--pre",), "file": ("-C",)}
 
 ALWAYS_DENY = frozenset(
-    "visudo csrutil nvram tccutil fdisk gpt asr fdesetup passwd pwpolicy profiles systemsetup"
+    "visudo csrutil nvram tccutil sc_auth pamu2fcfg fdisk gpt asr fdesetup passwd pwpolicy profiles systemsetup"
     " sntp ntpdate sudo-ask sudo-ask-granted sudo-secretspec su login script expect screen tmux"
     " at batch ssh parallel watch entr chroot osascript taskpolicy sandbox-exec xcrun"
     # programs that run a command or script that is part of their own arguments or input (MED-2 B3)

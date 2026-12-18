@@ -4,8 +4,9 @@
 # djbclark's ruling (2026-10-24): installed software is not held at a version; being current
 # beats stability. The image stays pinned by index digest (the host pulls exactly what was
 # checked), but this job moves the pin: resolve the latest GitHub release of fosterstack/cache
-# to its ghcr.io index digest (bin/gradle-cache-repin), verify its build provenance
-# (gh attestation verify, as in docs/gradle-remote-cache.md), rewrite the pin, check that
+# to its ghcr.io index digest (bin/gradle-cache-repin resolve), verify its Cosign image
+# signature and SLSA v1 provenance against our pinned FosterStack root key
+# (bin/gradle-cache-repin verify, as in docs/gradle-remote-cache.md), rewrite the pin, check that
 # vps-hub still evaluates with the new image, commit to master, and fast-forward
 # deploy-vps-hub when nothing else under nixos/ is waiting there (the rule of
 # nixos-lock-update.yml: a pending config change is never promoted for you). The host's own
@@ -73,17 +74,16 @@ jobs:
           echo "$out"
           echo "$out" >>"$GITHUB_OUTPUT"
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       - name: Verify build provenance
         env:
           TAG: ${{ steps.resolve.outputs.tag }}
           DIGEST: ${{ steps.resolve.outputs.digest }}
         run: |
           set -euo pipefail
-          gh attestation verify "oci://ghcr.io/fosterstack/cache@${DIGEST}" \
-            --repo fosterstack/cache \
-            --signer-workflow fosterstack/cache/.github/workflows/stage-image.yml \
-            --source-ref "refs/tags/${TAG}"
-          echo "Provenance verified: ${DIGEST} built by fosterstack/cache stage-image.yml at ${TAG}."
+          bin/gradle-cache-repin verify "$TAG" "$DIGEST"
 
       - name: Simulated failure (test of the alarm path)
         if: inputs.simulate_failure

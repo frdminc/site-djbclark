@@ -104,10 +104,8 @@ hosts:
       - {port: 7263,  bind: "127.0.0.1", owner: site, service: paseo,            status: active,
          must_be_up: false,  # the desktop app owns the daemon; down while Paseo.app is quit
          tailscale_serve_port: 7263,
-         note: "2026-10-18: Paseo daemon + web UI (github.com/getpaseo/paseo), started by Paseo.app (brew cask paseo); config and tailnet serve by roles/paseo_desktop. Also opens one ephemeral loopback port. No password, no relay: tailnet-only, never funnel. Same port on vps-primary and get. See docs/paseo.md."}
-      - {port: 3333,  bind: "100.97.8.124", owner: site, service: paseo-tailnet-alias, status: active,
-         must_be_up: false,  # fronts the 7263 daemon, which is down while Paseo.app is quit
-         note: "2026-11-21 (djbclark): tailscaled's tailnet HTTPS listener `tailscale serve --bg --https=3333 http://127.0.0.1:7263`, an alias of the 7263 front for the same Paseo daemon (no new backend; 7263 stays so no client breaks). Tailnet-only, never funnel; reachable only by the sources in the Paseo Tailscale grant. Applied by roles/paseo_desktop (paseo_desktop_serve_ports). See docs/paseo.md."}
+         note: "2026-10-18: Paseo daemon + web UI (github.com/getpaseo/paseo), started by Paseo.app (brew cask paseo); config and tailnet serve by roles/paseo_desktop. Also opens one ephemeral loopback port. Daemon password set (D1.9a), no relay: tailnet-only, never funnel. Same port on mac, vps-hub and dann. See docs/paseo.md."}
+      # :3333 freed 2026-12-10 (retired paseo-tailnet-alias; 7263 only).
       - {port: 18806, bind: "127.0.0.1", owner: unmanaged, service: paseo-dev-daemon, status: default-claim,
          must_be_up: false,  # on-demand dev daemon, started by agents working in ~/src/paseo
          note: "2026-10-24: Paseo checkout dev daemon (`PASEO_LISTEN=127.0.0.1:18806 scripts/dev-daemon.sh` in ~/src/paseo, home .dev/paseo-home). The repo default is 6768, which this registry gives to orca-app, so agents set PASEO_LISTEN; never use the repo's `npm run dev`, whose cross-env hard-codes 6768. Distinct from the production daemon on 7263 and from Paseo's own 6767. Its node worker (process title `Paseo Daemon`) also opens ephemeral inspector and helper ports: see ephemeral_processes."}
@@ -172,8 +170,9 @@ hosts:
       # stale. There was never a second proxy: the uv-tool install IS what
       # serves the :4000 litellm-proxy row above, so the two were the same
       # process recorded twice. Verified nothing listens on 14000.
-      - {port: 24543, bind: "127.0.0.1", owner: site, service: moshi-hook, status: active,
-         note: "/opt/homebrew/opt/moshi-hook/bin/moshi-hook serve, via brew services (homebrew.mxcl.moshi-hook). KEEP — confirmed wanted by the operator 2026-08-07: the Moshi mobile app is in active use and this daemon is its agent bridge. What was retired 2026-07-30 was only the Moshi *webhook* ping path in favour of `hermes send`; that retirement never applied to moshi-hook itself, and the tap formula (rjyo/moshi) is not deprecated. Do not reclaim."}
+      # :24543 moshi-hook removed 2026-12-16. Moshi is deprecated: Homebrew tap
+      # untapped, launch agent booted out, agent hooks and the moshi-visuals skill
+      # deleted. Do not reinstall. The 2026-08-07 KEEP note is superseded.
       - {port: 19825, bind: "127.0.0.1", owner: site, service: opencli-browser-bridge, status: default-claim,
          note: "site-djbclark#105: @jackwener/opencli's own micro-daemon (its hardcoded default port), auto-started on demand by the `opencli` CLI -- not a launchd service we manage. Backs bin/gemini_opencli_bridge.py (Hermes gemini_status/gemini_read/gemini_ask). See docs/reference/gemini-opencli-bridge.md."}
       - {port: 25463, bind: "127.0.0.1", owner: site, service: cline-hub, status: default-claim, must_be_up: false,
@@ -181,11 +180,11 @@ hosts:
       - {port: 25467, bind: "127.0.0.1", owner: site, service: cline-native-acceptance-hub, status: planned, must_be_up: false,
          note: "2026-10-26: dedicated loopback TCP port for the Cline native-TUI acceptance Hub, claimed before any bind. Separate from the production Cline Hub on its independently verified default claim at 25463. No listener exists until the acceptance run starts it; nothing listened on 25467 when claimed (lsof, 2026-10-26)."}
 
-      # ── SuperBrain (independent local application) ────────────────────────
-      - {port: 5001,  bind: "*",         owner: unmanaged, service: superbrain-api, status: active,
-         note: "SuperBrain FastAPI service. Moved 5000 -> 5001 on 2026-09-26: macOS AirPlay Receiver (ControlCenter) owns *:5000 and *:7000, so the launchd job crash-looped 9,082 times over 31 h (EADDRINUSE) while the 8443 funnel delivered YouTube WebSub pushes to AirPlay's 403. PORT env in the plist; tailscale serve 8443/api/youtube/webhook repointed to 5001."}
-      - {port: 8443,  bind: "*",         owner: unmanaged, service: superbrain-websub-funnel, status: active,
-         note: "Dedicated Tailscale Funnel HTTPS listener for /api/youtube/webhook; must not replace the site HTTPS listener on 443. 2026-12-05 (djbclark): the /api/youtube/webhook path was removed from mac's Serve (com.djbclark.superbrain is disabled here; bigmac publishes it); 8443 on mac now carries only the MCP paths"}
+      # ── Tailscale Funnel 8443 (MCP paths; SuperBrain retired 2026-12-10) ──
+      # superbrain-api (5001): retired 2026-12-10 by operator directive
+      # (com.djbclark.superbrain booted out & disabled, ~/.superbrain-server deleted) — claim dropped.
+      - {port: 8443,  bind: "*",         owner: unmanaged, service: tailscale-mcp-funnel, status: active,
+         note: "Dedicated Tailscale Funnel HTTPS listener for MCP paths (8443/saner-mcp, 8443/claude-mcp, 8443/hermes-mcp); must not replace the site HTTPS listener on 443. Previously also served SuperBrain /api/youtube/webhook (removed from mac 2026-12-05; SuperBrain fully retired across fleet 2026-12-10)."}
 
       # ── site: existing com.djbclark.* agents (no listeners) ──────────────
       # system-state-backup, hibernate-disk-check — no ports.
@@ -325,7 +324,7 @@ hosts:
       - {port: 4000, bind: "127.0.0.1", owner: site, service: litellm-proxy, status: planned,
          note: "E5 LiteLLM systemd user service, loopback until authentication is configured."}
       - {port: 5071, bind: "100.82.208.87", owner: site, service: gradle-build-cache, status: active,
-         note: "FosterStack cache v0.2.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
+         note: "FosterStack cache v0.3.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
       - {port: 26369, bind: "public-iface", owner: site, service: google-proxy, status: active,
          note: "Hyades SearXNG CONNECT proxy. Ingress restricted to the Hyades egress IP. Peer is pastebin.xvm.mit.edu:26370."}
       - {port: 26368, bind: "public-iface", owner: site, service: google-proxy-home-relay, status: active,
@@ -342,11 +341,11 @@ hosts:
          note: "Local NATS health and monitoring endpoint; no public or tailnet listener."}
       - {port: 4422, bind: "127.0.0.1", owner: site, service: ade-nats-recovery-proof, status: planned,
          note: "Disposable isolated restore proof only, separate private store and credential; never production authority or an SSH forward to production."}
-      - {port: 443, bind: "91.90.82.78", owner: site, service: ade-nats-cloud-wss, status: planned,
-         note: "S9 air-gapped cloud-agent NATS WebSocket TLS 1.3 edge broker (cloud-nats.dclark.us). Explicit public IPv4 bind only (disjoint from Tailscale Serve briefs-web on 100.82.208.87:443)."}
-      - {port: 4223, bind: "100.82.208.87", owner: site, service: ade-nats-cloud, status: planned,
+      - {port: 443, bind: "91.90.82.78", owner: site, service: ade-nats-cloud-wss, status: active,
+         note: "S9 air-gapped cloud-agent NATS WebSocket TLS 1.3 edge broker (cloud-nats.fiefd.com). Explicit public IPv4 bind only (disjoint from Tailscale Serve briefs-web on 100.82.208.87:443)."}
+      - {port: 4223, bind: "100.82.208.87", owner: site, service: ade-nats-cloud, status: active,
          note: "S9 air-gapped cloud-agent NATS standard listener over Tailscale only (Mac BRIDGE/SYS intake); disjoint from ade-nats 4222; data /var/lib/ade-nats-cloud."}
-      - {port: 8223, bind: "127.0.0.1", owner: site, service: ade-nats-cloud-monitor, status: planned,
+      - {port: 8223, bind: "127.0.0.1", owner: site, service: ade-nats-cloud-monitor, status: active,
          note: "Local S9 cloud-agent NATS health/monitoring endpoint; loopback only."}
 
 # ── Fleet device ports (android; stayturgid product defaults, for reference)

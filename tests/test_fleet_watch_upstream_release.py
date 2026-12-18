@@ -208,7 +208,7 @@ def test_annotated_tag_uses_tagger_date(setup):
 
 def test_paseo_status_semver_and_titles_only(setup, monkeypatch, capsys):
     reg, state, data, fake, watcher, pings, run = setup
-    monkeypatch.setattr(m.Watcher, 'api', lambda self, path: [{'name': 'v0.16.0'}, {'name': 'v0.17.0-beta.2'}, {'name': 'v0.17.0-beta.10'}])
+    monkeypatch.setattr(m.Watcher, 'list_tags', lambda self, repo: ['v0.16.0', 'v0.17.0-beta.2', 'v0.17.0-beta.10'])
     monkeypatch.setattr(m.Watcher, 'app_version', staticmethod(lambda row: '0.16.0'))
     def cmd(argv):
         if argv[0] == 'git':
@@ -285,3 +285,205 @@ def test_tick_runs_existing_profiles_before_nonfatal_release_check():
     release = script.index('"$REPO_ROOT/bin/fleet_watch_upstream_release.py" --scheduled')
     assert profiles < release
     assert '--scheduled || echo "upstream-release: check failed" >&2' in script
+
+
+def test_ls_remote_zero_rest_steady_state_and_skips_nonconforming_tags(setup, capsys):
+    reg, state, data, fake, watcher, pings, run = setup
+    gh_calls = []
+    def tracking_gh(args):
+        gh_calls.append(args)
+        return fake(args)
+    tags = ['v1.0.0', '_gh-attach-assets', '__sso_probe__']
+    w = m.Watcher(tracking_gh, lambda: 1800000000, pings.append, lambda row: 'n/a',
+                  ls_remote=lambda repo: list(tags), include_headers=True)
+    # Baseline: 0 REST calls, non-conforming tags skipped safely without aborting repo.
+    w.run(reg, state, force=False)
+    assert gh_calls == []
+    saved = json.loads(state.read_text())['upstreams']['getpaseo/paseo']
+    assert saved['seen'] == ['v1.0.0']
+    assert 'skipped 2 non-conforming tag(s)' in capsys.readouterr().err
+    # Steady-state hourly refresh with no new tags: still 0 REST calls.
+    w.clock = lambda: 1800004000
+    w.run(reg, state, force=False)
+    assert gh_calls == []
+
+
+def test_releases_page1_only_etag_and_304_free(setup):
+    reg, state, data, fake, watcher, pings, run = setup
+    tags = ['v1'] + [f'v-old-{i}' for i in range(99)]
+    release_calls = []
+    def header_gh(args):
+        if args[:2] == ['api', 'rate_limit']:
+            return json.dumps({'resources': {'core': {'remaining': 4000, 'reset': 1800003600}}})
+        if args[0] == 'api' and any('/releases?' in a for a in args):
+            release_calls.append(args)
+            if '-H' in args and 'If-None-Match: W/"etag-1"' in args:
+                # Real gh exits 1 on HTTP 304 Not Modified with headers on stdout and `gh: HTTP 304` on stderr.
+                raise subprocess.CalledProcessError(
+                    1, ['gh', *args],
+                    output='HTTP/2.0 304 Not Modified\r\nETag: W/"etag-1"\r\nX-RateLimit-Remaining: 3999\r\n\r\n',
+                    stderr='gh: HTTP 304\n',
+                )
+            # Return 100 items to verify we NEVER paginate to page=2.
+            items = [{'tag_name': f'v-old-{i}', 'prerelease': False, 'published_at': '2026-11-18T00:00:00Z'} for i in range(99)]
+            items.insert(0, {'tag_name': 'v2', 'prerelease': False, 'published_at': '2026-11-18T05:00:00Z'})
+            return 'HTTP/2.0 200 OK\r\nETag: W/"etag-1"\r\nX-RateLimit-Remaining: 3999\r\n\r\n' + json.dumps(items)
+        return fake(args)
+    w = m.Watcher(header_gh, lambda: 1800000000, pings.append, lambda row: 'n/a',
+                  ls_remote=lambda repo: list(tags), include_headers=True)
+    w.run(reg, state, force=True)
+    assert release_calls == []
+    # New tag v2 triggers exactly ONE page=1 release fetch and saves ETag.
+    tags.append('v2')
+    w.run(reg, state, force=True)
+    assert len(release_calls) == 1
+    assert any('page=1' in a for a in release_calls[0])
+    assert json.loads(state.read_text())['upstreams']['getpaseo/paseo']['releases_etag'] == 'W/"etag-1"'
+    # Another tag v3 (lightweight, no new release) sends If-None-Match and handles real gh exit-1 304 cleanly.
+    w.calls = 0
+    w.remaining = 3999
+    res_before_304 = w.fetch_releases_page1('getpaseo/paseo', etag='W/"etag-1"')
+    assert res_before_304 == (None, 'W/"etag-1"')
+    assert w.calls == 0 and w.remaining == 3999
+    # Full end-to-end run with lightweight tag v3 + exit-1 304 advances seen, opens issue, and records no retry failure.
+    tags.append('v3')
+    w.run(reg, state, force=True)
+    saved = json.loads(state.read_text())
+    assert 'v3' in saved['upstreams']['getpaseo/paseo']['seen']
+    assert 'getpaseo/paseo' not in saved.get('retry', {})
+    assert len(fake.created) == 2
+
+
+def test_per_repo_backoff_and_recovery(setup):
+    reg, state, data, fake, watcher, pings, run = setup
+    now = [1800000000]
+    ls_calls = []
+    should_fail = [True]
+    def flaky_ls(repo):
+        ls_calls.append(now[0])
+        if should_fail[0]:
+            raise subprocess.CalledProcessError(128, ['git', 'ls-remote'], stderr='fatal: network')
+        return ['v1']
+    w = m.Watcher(fake, lambda: now[0], pings.append, lambda row: 'n/a', ls_remote=flaky_ls)
+    with pytest.raises(ValueError, match='backoff 300s'):
+        w.run(reg, state, force=False)
+    assert len(ls_calls) == 1
+    saved = json.loads(state.read_text())
+    assert saved['upstreams'] == {}
+    assert saved['retry']['getpaseo/paseo']['fails'] == 1
+    assert saved['retry']['getpaseo/paseo']['next_retry_at'] == 1800000300
+    # 2 minutes later: inside backoff window -> 0 calls, no error!
+    now[0] += 120
+    w.run(reg, state, force=False)
+    assert len(ls_calls) == 1
+    # At +300s: retries and fails again -> backoff doubles to 600s.
+    now[0] += 180
+    with pytest.raises(ValueError, match='backoff 600s'):
+        w.run(reg, state, force=False)
+    assert len(ls_calls) == 2
+    assert json.loads(state.read_text())['retry']['getpaseo/paseo']['next_retry_at'] == 1800000900
+    # At +600s: recovers, baselines repo, clears retry entry.
+    now[0] += 600
+    should_fail[0] = False
+    w.run(reg, state, force=False)
+    assert len(ls_calls) == 3
+    saved = json.loads(state.read_text())
+    assert 'getpaseo/paseo' in saved['upstreams']
+    assert 'getpaseo/paseo' not in saved.get('retry', {})
+
+
+def test_budget_hold_stops_sweep_immediately_and_pauses_next_ticks(setup):
+    reg, state, data, fake, watcher, pings, run = setup
+    for idx in range(3):
+        repo = f'org/repo{idx}'
+        data['components'].append({
+            'id': f'r{idx}', 'private': False, 'catalog_ids': [], 'upstream_repo': repo,
+            'fork_repo': f'djbclark/repo{idx}', 'upstream': f'https://github.com/{repo}',
+            'fork': f'https://github.com/djbclark/repo{idx}', 'base_tag': None, 'watch_releases': True,
+        })
+    reg.write_text(json.dumps(data))
+    now = [1800000000]
+    calls = []
+    def low_quota_gh(args):
+        calls.append(args)
+        if args == ['api', 'rate_limit']:
+            return json.dumps({'resources': {'core': {'remaining': 450, 'reset': now[0] + 1200}}})
+        return fake(args)
+    w = m.Watcher(low_quota_gh, lambda: now[0], pings.append, lambda row: 'n/a')
+    with pytest.raises(ValueError, match='budget held'):
+        w.run(reg, state, force=False)
+    # Stopped on the FIRST repo instead of hammering all 4 repos.
+    assert len(calls) == 1
+    saved = json.loads(state.read_text())
+    assert saved['budget_hold_until'] == now[0] + 1230
+    # 5 minutes later: skipped completely with 0 API calls.
+    now[0] += 300
+    w.run(reg, state, force=False)
+    assert len(calls) == 1
+
+
+def test_parse_ls_remote_tags_and_local_git_repo(tmp_path):
+    repo_dir = tmp_path / 'upstream.git'
+    work_dir = tmp_path / 'work'
+    subprocess.run(['git', 'init', '--bare', str(repo_dir)], check=True, capture_output=True)
+    subprocess.run(['git', 'init', str(work_dir)], check=True, capture_output=True)
+    env = dict(subprocess.os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@e',
+               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@e')
+    (work_dir / 'f').write_text('x')
+    subprocess.run(['git', '-C', str(work_dir), 'add', 'f'], check=True, env=env)
+    subprocess.run(['git', '-C', str(work_dir), 'commit', '-m', 'init'], check=True, env=env, capture_output=True)
+    subprocess.run(['git', '-C', str(work_dir), 'tag', 'v1.0.0'], check=True, env=env)
+    subprocess.run(['git', '-C', str(work_dir), 'tag', '-a', 'v1.1.0', '-m', 'rel'], check=True, env=env)
+    subprocess.run(['git', '-C', str(work_dir), 'tag', '_gh-attach-assets'], check=True, env=env)
+    subprocess.run(['git', '-C', str(work_dir), 'push', str(repo_dir), '--tags'], check=True, env=env, capture_output=True)
+    out = subprocess.run(['git', 'ls-remote', '--tags', '--refs', '--', str(repo_dir)],
+                         capture_output=True, text=True, check=True).stdout
+    parsed = m.parse_ls_remote_tags(out)
+    assert set(parsed) == {'v1.0.0', 'v1.1.0', '_gh-attach-assets'}
+    assert not any(t.endswith('^{}') for t in parsed)
+
+
+def test_fleet_watch_repo_uses_graphql_and_backs_off_on_failure(tmp_path):
+    script = Path(__file__).resolve().parents[1] / 'bin/fleet-watch'
+    fake_gh = tmp_path / 'fake-gh'
+    state = tmp_path / 'state'
+    state.mkdir()
+    gh_log = tmp_path / 'gh.log'
+    gh_mode = tmp_path / 'gh.mode'
+    gh_mode.write_text('ok')
+    fake_gh.write_text(
+        '#!/bin/bash\n'
+        f'echo "$*" >> "{gh_log}"\n'
+        f'mode=$(cat "{gh_mode}")\n'
+        '[ "$mode" = "fail" ] && exit 1\n'
+        'echo "abcdef1/42"\n'
+    )
+    fake_gh.chmod(0o755)
+    gdate = subprocess.run(['which', 'gdate'], capture_output=True, text=True).stdout.strip() or 'date'
+    gstat = subprocess.run(['which', 'gstat'], capture_output=True, text=True).stdout.strip() or 'stat'
+    gtee = subprocess.run(['which', 'gtee'], capture_output=True, text=True).stdout.strip() or 'tee'
+    # Extract and invoke `repo` from bin/fleet-watch with explicit FLEET_WATCH_GH (no PATH hijack).
+    harness = (
+        f'export FLEET_WATCH_GH="{fake_gh}"\n'
+        f'STATE_DIR="{state}"\n'
+        'REPO_INTERVAL=3600\n'
+        'GH_TIMEOUT=10\n'
+        f'gdate() {{ "{gdate}" "$@"; }}\n'
+        f'gstat() {{ "{gstat}" "$@"; }}\n'
+        f'gtee() {{ "{gtee}" "$@"; }}\n'
+        'runb() { shift; "$@"; }\n'
+        f'eval "$(awk \'/^repo\\(\\) \\{{/ {{p=1}} p {{print}} p && /^\\}}$/ {{exit}}\' "{script}")"\n'
+        'repo pkb-rocks/plektra\n'
+    )
+    r1 = subprocess.run(['bash', '-c', harness], capture_output=True, text=True, check=True)
+    assert r1.stdout.strip() == 'abcdef1/42'
+    calls = gh_log.read_text().splitlines()
+    assert len(calls) == 1 and calls[0].startswith('api graphql ')
+    assert 'repos/' not in calls[0]
+    # Failure backoff: clear cache, set fail mode, run twice -> only ONE gh call!
+    (state / 'repo-pkb-rocks_plektra').unlink()
+    gh_mode.write_text('fail')
+    r2 = subprocess.run(['bash', '-c', harness], capture_output=True, text=True, check=True)
+    r3 = subprocess.run(['bash', '-c', harness], capture_output=True, text=True, check=True)
+    assert r2.stdout.strip() == 'unknown' and r3.stdout.strip() == 'unknown'
+    assert len(gh_log.read_text().splitlines()) == 2

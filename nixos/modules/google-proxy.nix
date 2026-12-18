@@ -228,21 +228,18 @@ let
   '';
 in
 {
-  # Per-host values (2026-11-09, for the vps-hub leg). The defaults are vps-primary's, so importing this module there
-  # behaves exactly as before.
+  # Set explicitly by each host importing the proxy.
   options.services.google-proxy = {
     publicInterface = lib.mkOption {
       type = lib.types.str;
-      default = "enp1s0";
       description = "Interface carrying the public IPv4 Hyades connects to.";
     };
     proxyIp = lib.mkOption {
       type = lib.types.str;
-      default = "2.28.231.104";
       description = "Public IPv4 Hyades connects to (only used for the :443/:80 redirect; the listener reads the interface).";
     };
 
-    # 2026-12-05. Off by default: vps-primary and a host that does not set it are unchanged.
+    # 2026-12-05. Off by default: a host that does not set it is unchanged.
     homeLeg = {
       enable = lib.mkEnableOption "the Google-only relay unit (tinyproxy-home-relay) that forwards to the home proxy over the tailnet";
       upstream = lib.mkOption {

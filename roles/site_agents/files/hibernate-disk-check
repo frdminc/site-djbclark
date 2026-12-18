@@ -1,25 +1,203 @@
 #!/usr/bin/env bash
 # Notify when free disk space is low enough to threaten the emergency
-# hibernation write (which can need up to RAM size, 16GB on this Mac).
+# hibernation write (which can need up to RAM size, 16GB on this Mac), and
+# automatically reclaim safe caches / escalate to /diskfree when disk space is
+# dangerously low (operator directive 2026-12-08).
 # Site-managed: roles/site_agents (Phase F1). Run by LaunchAgent
 # com.<site_ns>.hibernate-disk-check.plist
-export PATH="/opt/homebrew/bin:$PATH"
+export PATH="$PATH:$HOME/.local/bin:$HOME/.kiri/bin:/opt/homebrew/bin:/usr/local/bin"
 set -euo pipefail
 
 THRESHOLD_GB="${HIBERNATE_DISK_THRESHOLD_GB:-25}"
-RENOTIFY_SECS=$((6 * 3600))
-STATE="$HOME/.local/state/hibernate-disk-check.last"
+AUTO_THRESHOLD_GB="${DISKFREE_AUTO_THRESHOLD_GB:-15}"
+RENOTIFY_SECS="${HIBERNATE_RENOTIFY_SECS:-$((6 * 3600))}"
+AUTO_COOLDOWN_SECS="${DISKFREE_AUTO_COOLDOWN_SECS:-$((6 * 3600))}"
 
-FREE_GB=$(df -g / | gawk 'NR==2 {print $4}')
+STATE_DIR="${DISKFREE_STATE_DIR:-$HOME/.local/state}"
+STATE="$STATE_DIR/hibernate-disk-check.last"
+AUTO_STATE="$STATE_DIR/diskfree-auto.last"
+AUTO_LOCK="$STATE_DIR/diskfree-auto.lock"
+
+LOAD_WATCH_BIN="${LOAD_WATCH_BIN:-$HOME/src/djbclark-ade/bin/load-watch}"
+PASEO_BIN="${PASEO_BIN:-paseo}"
+HERMES_PING_BIN="${HERMES_PING_BIN:-hermes-ping}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+TMPDIR_MEDIA_CLEAN_BIN="${TMPDIR_MEDIA_CLEAN_BIN:-$HOME/.local/bin/tmpdir-media-clean}"
+
+get_free_gb() {
+    df -g / | gawk 'NR==2 {print $4}'
+}
+
+get_df_human() {
+    if [[ -d /System/Volumes/Data ]]; then
+        df -h /System/Volumes/Data 2>/dev/null || df -h /
+    else
+        df -h /
+    fi
+}
+
+run_tier1_reclaim() {
+    # Low-risk guarded steps only, matching skills/diskfree/SKILL.md.
+    if [[ -d "$HOME/.cargo/target-shared" ]]; then
+        pgrep -x cargo >/dev/null 2>&1 \
+            || pgrep -x rustc >/dev/null 2>&1 \
+            || pgrep -f maturin >/dev/null 2>&1 \
+            || rm -rf "$HOME/.cargo/target-shared" || true
+    fi
+
+    if command -v npm >/dev/null 2>&1; then
+        npm cache clean --force >/dev/null 2>&1 || true
+    fi
+
+    if [[ -d "$HOME/.cache/pre-commit" ]]; then
+        rm -rf "$HOME/.cache/pre-commit" || true
+    fi
+
+    if command -v go >/dev/null 2>&1; then
+        pgrep -x go >/dev/null 2>&1 \
+            || pgrep -x compile >/dev/null 2>&1 \
+            || pgrep -x link >/dev/null 2>&1 \
+            || { go clean -cache && go clean -modcache; } >/dev/null 2>&1 || true
+    fi
+
+    if command -v pnpm >/dev/null 2>&1; then
+        pnpm store prune >/dev/null 2>&1 || true
+    fi
+
+    if command -v brew >/dev/null 2>&1; then
+        brew cleanup -s >/dev/null 2>&1 || true
+    fi
+
+    if command -v kiri >/dev/null 2>&1; then
+        local kiri_running
+        if kiri_running="$(kiri ps -q 2>/dev/null)" && [[ -z "$kiri_running" ]]; then
+            kiri storage reclaim >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ -x "$TMPDIR_MEDIA_CLEAN_BIN" ]] || command -v "$TMPDIR_MEDIA_CLEAN_BIN" >/dev/null 2>&1; then
+        "$TMPDIR_MEDIA_CLEAN_BIN" >/dev/null 2>&1 || true
+    fi
+}
+
+escalate_tier2() {
+    local before_gb="$1"
+    local after_gb="$2"
+    local df_reading watcher_json watcher_id inspect_json eligible prompt note host_short
+
+    df_reading="$(get_df_human 2>/dev/null || true)"
+    host_short="$(hostname -s 2>/dev/null || echo mac)"
+    note="standing watcher unavailable — manual /diskfree needed"
+
+    if [[ -x "$LOAD_WATCH_BIN" ]] || command -v "$LOAD_WATCH_BIN" >/dev/null 2>&1; then
+        watcher_json="$("$LOAD_WATCH_BIN" watcher show --json 2>/dev/null || true)"
+        watcher_id="$("$PYTHON_BIN" -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+    target = data.get("target")
+    if isinstance(target, str) and target.strip():
+        print(target.strip())
+except Exception:
+    pass
+' "$watcher_json" 2>/dev/null || true)"
+
+        if [[ -n "$watcher_id" ]] && command -v "$PASEO_BIN" >/dev/null 2>&1; then
+            inspect_json="$("$PASEO_BIN" inspect "$watcher_id" --json 2>/dev/null || true)"
+            eligible="$("$PYTHON_BIN" -c '
+import json, sys
+try:
+    info = json.loads(sys.argv[1])
+    if (
+        isinstance(info, dict)
+        and info.get("Status") == "idle"
+        and info.get("Archived") is False
+        and info.get("PendingPermissions") == []
+    ):
+        print("yes")
+except Exception:
+    pass
+' "$inspect_json" 2>/dev/null || true)"
+
+            if [[ "$eligible" == "yes" ]]; then
+                prompt="/diskfree — automated low-disk escalation (hibernate-disk-check on ${host_short}): ${after_gb}GB free (threshold ${AUTO_THRESHOLD_GB}GB) after Tier 1 safe cache reclaim (${before_gb}GB -> ${after_gb}GB). Follow ~/.agents/skills/diskfree/SKILL.md to measure and step the operator through medium-risk hogs if needed.
+
+Current df:
+${df_reading}"
+                if "$PASEO_BIN" send --json --no-wait --behavior queue "$watcher_id" "$prompt" >/dev/null 2>&1; then
+                    note="queued /diskfree to standing watcher ${watcher_id}"
+                else
+                    note="failed to queue /diskfree to standing watcher ${watcher_id}"
+                fi
+            else
+                note="standing watcher ${watcher_id} not idle/eligible — manual /diskfree needed"
+            fi
+        fi
+    fi
+
+    echo "hibernate-disk-check: Tier 2 escalation: ${note}"
+    if command -v "$HERMES_PING_BIN" >/dev/null 2>&1; then
+        "$HERMES_PING_BIN" "ops: Low disk on ${host_short}: ${after_gb}GB free (<${AUTO_THRESHOLD_GB}GB) after Tier 1 auto-reclaim (${before_gb}GB -> ${after_gb}GB); ${note}" >/dev/null 2>&1 || true
+    fi
+}
+
+FREE_GB="$(get_free_gb)"
 
 if (( FREE_GB >= THRESHOLD_GB )); then
-    rm -f "$STATE"
+    rm -f "$STATE" "$AUTO_STATE"
     exit 0
 fi
 
-now=$(gdate +%s)
+# Tier 1 + Tier 2 automatic low-disk reclaim when dangerously low (< AUTO_THRESHOLD_GB).
+if (( FREE_GB < AUTO_THRESHOLD_GB )); then
+    if [[ "${DISKFREE_LOCKED:-0}" != "1" ]]; then
+        mkdir -p "$STATE_DIR"
+        exec "$PYTHON_BIN" -c '
+import fcntl, os, sys
+lock_path = sys.argv[1]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+os.set_inheritable(fd, True)
+env = os.environ.copy()
+env["DISKFREE_LOCKED"] = "1"
+os.execvpe("/bin/bash", ["/bin/bash", sys.argv[2]] + sys.argv[3:], env)
+' "$AUTO_LOCK" "$0" "$@"
+    fi
+
+    now="$(gdate +%s)"
+    auto_due=1
+    if [[ -f "$AUTO_STATE" ]]; then
+        auto_last="$(cat "$AUTO_STATE" 2>/dev/null || echo 0)"
+        if [[ "$auto_last" =~ ^[0-9]+$ ]] && (( now - auto_last < AUTO_COOLDOWN_SECS )); then
+            auto_due=0
+        fi
+    fi
+
+    if (( auto_due == 1 )); then
+        mkdir -p "$STATE_DIR"
+        echo "$now" > "$AUTO_STATE"
+        BEFORE_GB="$FREE_GB"
+        run_tier1_reclaim
+        FREE_GB="$(get_free_gb)"
+        echo "hibernate-disk-check: Tier 1 auto-diskfree complete: ${BEFORE_GB}GB -> ${FREE_GB}GB free"
+
+        if (( FREE_GB < AUTO_THRESHOLD_GB )); then
+            escalate_tier2 "$BEFORE_GB" "$FREE_GB"
+        fi
+
+        if (( FREE_GB >= THRESHOLD_GB )); then
+            rm -f "$STATE"
+            exit 0
+        fi
+    fi
+fi
+
+now="$(gdate +%s)"
 if [[ -f "$STATE" ]]; then
-    last=$(cat "$STATE")
+    last="$(cat "$STATE")"
     (( now - last < RENOTIFY_SECS )) && exit 0
 fi
 
@@ -40,5 +218,11 @@ if [[ -z "$HERMES_TO" ]]; then
     HERMES_TO="telegram:838808636:44132"
 fi
 
-"${HERMES_BIN:-$HOME/.local/bin/hermes}" send -t "$HERMES_TO" \
-    "Low disk space for hibernation: ${MSG}" >/dev/null 2>&1 || true
+HERMES_CLI="${HERMES_BIN:-$HOME/.local/bin/hermes}"
+if [[ -x "$HERMES_CLI" ]]; then
+    "$HERMES_CLI" send -t "$HERMES_TO" \
+        "Low disk space for hibernation: ${MSG}" >/dev/null 2>&1 || true
+elif command -v "$HERMES_PING_BIN" >/dev/null 2>&1; then
+    HERMES_PING_TARGET="$HERMES_TO" "$HERMES_PING_BIN" \
+        "Low disk space for hibernation: ${MSG}" >/dev/null 2>&1 || true
+fi

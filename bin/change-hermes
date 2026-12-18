@@ -97,13 +97,14 @@ class Model:
 
 # Only routes Hermes can reach today (providers in config.yaml, built-in xai-oauth).
 CATALOG: tuple[Model, ...] = (
-    Model("DeepSeek", "flash", "v4", "cline2", "cline2-pass/deepseek-v4-flash", 1_000_000),
+    Model("Z.ai", "glm-5.3-flash", "5.3", "cline2", "cline-pass/glm-5.3-flash", 1_048_576),
+    Model("Z.ai", "glm-5.3-flash", "5.3", "cline", "cline-pass/glm-5.3-flash", 1_048_576),
+    Model("Xiaomi", "mimo-v2.6-flash", "2.6", "cline2", "cline-pass/mimo-v2.6-flash", 1_050_000),
+    Model("Xiaomi", "mimo-v2.6-flash", "2.6", "cline", "cline-pass/mimo-v2.6-flash", 1_050_000),
     Model("DeepSeek", "pro", "v4", "cline2", "cline2-pass/deepseek-v4-pro", 1_000_000),
     Model("Moonshot", "kimi", "k3", "cline2", "cline2-pass/kimi-k3", 1_048_576),
-    Model("Z.ai", "glm", "5.2", "cline2", "cline2-pass/glm-5.2", 1_000_000),
     Model("MiniMax", "minimax", "m3", "cline2", "cline2-pass/minimax-m3", 1_048_576),
     Model("Alibaba", "qwen max", "3.7", "cline2", "cline2-pass/qwen3.7-max", 1_000_000),
-    Model("DeepSeek", "flash", "v4", "cline", "cline-pass/deepseek-v4-flash", 1_000_000),
     Model("DeepSeek", "pro", "v4", "cline", "cline-pass/deepseek-v4-pro", 1_000_000),
     Model("xAI", "grok", "4.7", "xai-oauth", "grok-4.7", 500_000, aiuse_provider="grok"),
 )
@@ -112,13 +113,16 @@ CATALOG: tuple[Model, ...] = (
 # --auto preference (model-routing skill: Flash-primary chain with same-model provider
 # failover first; cheap pools before reserve pools; the xai-oauth subscription last so a
 # depleted grok pool is not also the side-model route the main model falls back to).
+# 2026-12-07 (/steps): replaced officially deprecated deepseek-v4-flash and glm-5.2 with
+# live-verified cline-pass/glm-5.3-flash and cline-pass/mimo-v2.6-flash.
 AUTO_ORDER: tuple[str, ...] = (
-    "cline2:cline2-pass/deepseek-v4-flash",
-    "cline:cline-pass/deepseek-v4-flash",
+    "cline2:cline-pass/glm-5.3-flash",
+    "cline:cline-pass/glm-5.3-flash",
+    "cline2:cline-pass/mimo-v2.6-flash",
+    "cline:cline-pass/mimo-v2.6-flash",
     "cline2:cline2-pass/deepseek-v4-pro",
     "cline:cline-pass/deepseek-v4-pro",
     "cline2:cline2-pass/kimi-k3",
-    "cline2:cline2-pass/glm-5.2",
     "cline2:cline2-pass/minimax-m3",
     "cline2:cline2-pass/qwen3.7-max",
     "xai-oauth:grok-4.7",

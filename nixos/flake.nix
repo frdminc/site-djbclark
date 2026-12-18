@@ -1,5 +1,5 @@
 {
-  description = "djbclark site NixOS hosts (vps-primary, vps-hub)";
+  description = "djbclark site NixOS host (vps-hub)";
 
   # The stable branch is the same stream the old `nixos` channel followed. Which commit a
   # host builds is decided by flake.lock alone; the weekly workflow
@@ -8,9 +8,9 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   # services.paseo, the Paseo agent workspace and now the only interface to the agents (2026-10-18; docs/paseo.md). Its package is
-  # a tarball Forgejo CI built (forgejo.mit.edu/djbclark/paseo-nix); the host only downloads it.
+  # a tarball GitHub Actions built (github.com/frdminc/paseo-nix); the host only downloads it.
   inputs.paseo-nix = {
-    url = "git+https://forgejo.mit.edu/djbclark/paseo-nix";
+    url = "github:frdminc/paseo-nix";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # SIPB's Athena module (Kerberos, OpenAFS, moira/remctl/athrun); public, no credential
@@ -21,8 +21,9 @@
   };
   # Our headless Athena + pushed-ticket OpenAFS modules (extracted 2026-10-16 from the in-tree
   # copies); its nixathena follows ours, so the host keeps building the one locked nixathena.
+  # Temporary public GitHub mirror of forgejo.mit.edu/djbclark/athena-nixos while Forgejo is blocked.
   inputs.athena-nixos = {
-    url = "git+https://forgejo.mit.edu/djbclark/athena-nixos";
+    url = "github:frdminc/athena-nixos";
     inputs.nixpkgs.follows = "nixpkgs";
     inputs.nixathena.follows = "nixathena";
   };
@@ -30,12 +31,17 @@
   # sudo-secretspec: the privilege boundary for credentials on this host. A flake input because
   # it ships its own NixOS module (`nixosModules.default`, option services.sudo-secretspec),
   # whose sudoers policy is derived from the broker binary by import-from-derivation (Nix's
-  # default allows it; vps-primary/sudo-secretspec.nix pins it). Follows our nixpkgs, same as
-  # site-dann. `sudo-main` is the shipping branch (release v0.21.1-sudo.3); the weekly
-  # nixos-lock-update workflow moves it and builds the result before promoting.
+  # default allows it; vps-hub/sudo-secretspec.nix pins it). Follows our nixpkgs, same as
+  # site-dann. `sudo-main` is the shipping branch (release v0.21.1-sudo.3).
+  # Held (operator ruling 2026-12-17, djbclark-ade Carried 161 ruling 5): the broker binary changes only
+  # by a reviewed pin PR, never by the weekly nixos-lock-update bump. Holding the source rev alone is not
+  # enough, because a follows on the root nixpkgs rebuilds the broker every week. So it follows its own
+  # nixpkgs-broker, pinned by rev (set to the root nixpkgs rev of 2026-12-17, so the deployed broker
+  # store path did not change), and the workflow holds both inputs and refuses if the broker's out path moves.
+  inputs.nixpkgs-broker.url = "github:NixOS/nixpkgs/1a679097240bd2402722c2ee3340320ee9b770c5";
   inputs.sudo-secretspec = {
     url = "github:frdminc/sudo-secretspec/sudo-main";
-    inputs.nixpkgs.follows = "nixpkgs";
+    inputs.nixpkgs.follows = "nixpkgs-broker";
   };
 
   # 2026-10-28: disko, sops-nix and hermes-agent were dropped with the `dann` output — that
@@ -85,15 +91,27 @@
       };
 
       # services.google-proxy.homeLeg (modules/google-proxy.nix): enabled on vps-hub (2026-12-04) and off by default elsewhere
-      # (vps-primary as committed; vps-hub with the enable forced off). The committed vps-hub must evaluate to the intended relay
-      # (Google-only filter, no secret in the store, both credential files, firewall rule). Build-only (no VM): see
-      # tests/google-home-leg.nix.
+      # (a minimal host importing the module with default options; vps-hub with the enable forced off). The committed vps-hub
+      # must evaluate to the intended relay (Google-only filter, no secret in the store, both credential files, firewall rule).
+      # Build-only (no VM): see tests/google-home-leg.nix.
       checks.x86_64-linux.google-home-leg = import ./tests/google-home-leg.nix {
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
         hubOff = self.nixosConfigurations.vps-hub.extendModules {
           modules = [ { services.google-proxy.homeLeg.enable = nixpkgs.lib.mkForce false; } ];
         };
-        primaryOff = self.nixosConfigurations.vps-primary;
+        defaultOff = nixpkgs.lib.nixosSystem {
+          modules = [
+            ./modules/google-proxy.nix
+            {
+              nixpkgs.hostPlatform = "x86_64-linux";
+              system.stateVersion = "26.05";
+              services.google-proxy = {
+                publicInterface = "eth0";
+                proxyIp = "192.0.2.1";
+              };
+            }
+          ];
+        };
         hubOn = self.nixosConfigurations.vps-hub;
       };
 
@@ -104,19 +122,6 @@
 
       # services.cfengine-tendcf: off by default, and its cf-execd unit off by default again.
       nixosModules.cfengine-tendcf = ./modules/cfengine-tendcf.nix;
-
-      nixosConfigurations.vps-primary = nixpkgs.lib.nixosSystem {
-        specialArgs = { inherit paseo-nix; };
-        modules = [
-          athena-nixos.nixosModules.default # nixathena default + athena + athena-afs
-          paseo-nix.nixosModules.default
-          sudo-secretspec.nixosModules.default # services.sudo-secretspec, enabled in vps-primary/sudo-secretspec.nix
-          self.nixosModules.cfengine-tendcf # enabled by the host; cf-execd remains disabled
-          ./vps-primary/configuration.nix
-          # `nixos-version --configuration-revision` on the host then names the git commit.
-          { system.configurationRevision = self.rev or self.dirtyRev or null; }
-        ];
-      };
 
       # vps-hub (Contabo, 2026-11-08): a clone of vps-primary minus its secrets and identity; installed
       # with nixos-anywhere. sudo-secretspec added 2026-11-09 (vps-hub/sudo-secretspec.nix).

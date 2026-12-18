@@ -34,6 +34,7 @@ deploy-check:
 deploy-mac:
     ANSIBLE_CONFIG="${ANSIBLE_CONFIG:-$PWD/ansible.cfg}" STAYTURGID_ROOT="{{ stayturgid_root }}" STAYTURGID_SITE_DIR="{{ site_dir }}" just --justfile "{{ stayturgid_root }}/justfile" deploy-mac
     just launchd-path-apply
+    just sudo-ask-dialog-build --if-stale
 
 dryrun-termux:
     ANSIBLE_CONFIG="${ANSIBLE_CONFIG:-$PWD/ansible.cfg}" STAYTURGID_ROOT="{{ stayturgid_root }}" STAYTURGID_SITE_DIR="{{ site_dir }}" hosts="{{ hosts }}" just --justfile "{{ stayturgid_root }}/justfile" dryrun-termux
@@ -311,6 +312,16 @@ sudo-ask-grant-verify:
 
 sudo-ask-grant-rollback:
     roles/sudo_ask_grant/files/sudo-ask-grant-setup.sh --rollback --live
+
+# Native macOS sudo-ask dialog (top-center under menu bar, context-aware, queued).
+sudo-ask-dialog-build *args:
+    python3 macos/sudo-ask-dialog/build.py {{ args }}
+
+sudo-ask-dialog-test:
+    python3 macos/sudo-ask-dialog/build.py --self-test
+
+sudo-ask-dialog-demo kind="approval":
+    python3 macos/sudo-ask-dialog/build.py --demo {{ kind }}
 
 # launchd's per-user PATH = the login-shell PATH (roles/launchd_path). Takes
 # effect at the next reboot. `launchd-path-setup` is the one privileged step
