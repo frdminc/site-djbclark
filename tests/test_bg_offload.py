@@ -29,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,11 @@ case "$1 $2" in
     if [ -f "$d/gh.rearm" ]; then
       mv "$d/gh.rearm" "$d/gh.fail"; cp "$d/runs.final" "$d/runs.json"
     fi
+    ;;
+  "api --hostname")
+    [ -f "$d/pr-runs.json" ] || exit 1
+    while [ "$#" -gt 1 ] && [ "$1" != --jq ]; do shift; done
+    jq -r "$2" "$d/pr-runs.json"
     ;;
   "run view") cat "$d/failed.log" ;;
   "repo view")
@@ -2229,15 +2235,25 @@ def test_cheap_check_waits_for_admission_in_ci_repo(s, argv):
     assert not s.read("runner.calls")
 
 
-def test_cheap_check_does_not_run_on_admission_error(s):
+@pytest.mark.parametrize(("fake_long_wait", "attempts"), [(False, 3), (True, 1)])
+def test_cheap_check_does_not_run_on_admission_error(s, fake_long_wait, attempts):
+    if fake_long_wait:
+        (s.state / "sleep-shim.sh").write_text("sleep() { SECONDS=$((SECONDS + 60)); }\n")
     s.codes([2])
-    result = s.bg("/bin/ruff", BG_MAX_WAIT="1")
+    result = s.bg("/bin/ruff", BG_MAX_WAIT=None)
     assert result.returncode == 75, result.stderr
-    assert "admission unavailable" in result.stderr
+    assert "admission unavailable (status 2)" in result.stderr
+    assert len(s.read("admit.calls").splitlines()) == attempts
     assert not s.read("runner.calls")
 
 
-@pytest.mark.parametrize("argv", [("pytest", "-k", "ruff"), ("ade-queue", "build")])
+@pytest.mark.parametrize("argv", [
+    ("pytest", "-k", "ruff"),
+    ("ade-queue", "build"),
+    ("ruff", "server"),
+    ("ruff", "--config", "ruff.toml", "server"),
+    ("ruff", "check", "--watch"),
+])
 def test_non_allowlisted_command_still_offloads(s, argv):
     result = s.bg(*argv)
     assert result.returncode == 0, result.stderr
@@ -2259,8 +2275,10 @@ def test_github_dedupe(s, status, conclusion, expected):
     if status != "unconfigured":
         git(s.work, "config", "remote.origin.bgoffloadfullsuiteworkflow", "tests.yml")
     (s.state / "existing.json").write_text(json.dumps([
-        run(42, "completed" if status == "wrong_sha" else status, conclusion,
-            sha=COMMIT if status == "wrong_sha" else sha),
+        dict(run(42, "completed" if status == "wrong_sha" else status, conclusion,
+                 sha=COMMIT if status == "wrong_sha" else sha),
+             event="push", headBranch="main",
+             createdAt=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     ]))
     if status == "lookup_error":
         (s.state / "existing.fail").touch()
@@ -2278,3 +2296,34 @@ def test_github_dedupe(s, status, conclusion, expected):
         assert not s.read("runner.calls")
     else:
         assert s.read("runner.calls")
+
+
+@pytest.mark.parametrize(("event", "head_repo_id", "status", "created", "reused"), [
+    ("workflow_dispatch", 1, "completed", None, False),
+    ("schedule", 1, "completed", None, False),
+    ("pull_request", 2, "completed", None, False),
+    ("pull_request", None, "completed", None, False),
+    ("pull_request", 1, "completed", None, True),
+    ("push", 1, "queued", "2020-01-01T00:00:00Z", False),
+    ("push", 1, "queued", "invalid", False),
+])
+def test_github_dedupe_requires_covering_event_and_fresh_queue(
+    s, event, head_repo_id, status, created, reused
+):
+    sha = git_out(s.work, "rev-parse", "HEAD")
+    git(s.work, "config", "remote.origin.bgoffloadfullsuiteworkflow", "tests.yml")
+    (s.state / "existing.json").write_text(json.dumps([
+        dict(run(42, status, "success" if status == "completed" else "", sha=sha),
+             event=event, headBranch="feature", createdAt=created),
+    ]))
+    (s.state / "pr-runs.json").write_text(json.dumps({"workflow_runs": [
+        {"id": 42, "repository": {"id": 1}, "head_repository": {"id": head_repo_id}}
+    ]}))
+
+    result = s.bg("pytest")
+
+    assert result.returncode == 0, result.stderr
+    assert ("/actions/runs/42" in result.stderr) == reused
+    assert bool(s.read("runner.calls")) != reused
+    if event == "pull_request":
+        assert f"actions/workflows/tests.yml/runs -f head_sha={sha} -f event=pull_request" in s.read("gh.calls")

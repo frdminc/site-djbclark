@@ -189,11 +189,17 @@ including in CI-first repositories.
 - `zizmor`
 
 The allowlist matches the executable basename or the script basename after
-`python3` or `uv run` with recognized wrapper options. Shell snippets and
-arguments to unrelated programs do not qualify. `BG_LOAD_WAIT=0` is ignored for
-these checks. They use the normal wait budget and exit 75 if admission cannot
-be obtained. A direct `bg-offload` request for one of these checks exits 69 and
-points back to `bgrun`.
+`python3` or `uv run` with recognized wrapper options. A repository-local
+script named `ruff` matches by basename. Shell snippets and arguments to
+unrelated programs do not qualify. `ruff server` and commands with a
+`--watch` flag follow normal routing.
+
+Cheap checks use the normal admission wait budget even with
+`BG_LOAD_WAIT=0`. If load-watch is missing or the wait budget expires, bgrun
+returns 75. If load-watch reports errors, bgrun returns 75 after three
+consecutive errors or 60 seconds of errors, whichever comes first. A direct
+`bg-offload` request for one of these checks exits 69 and points back to
+`bgrun`.
 
 ### Reusing an existing GitHub Actions run
 
@@ -208,9 +214,11 @@ the remote has no equivalent workflow. For example, this repo's
 
 Before invoking the GitHub push runner, `bg-offload` queries that workflow on
 the configured GitHub CI remote using `gh run list --commit` with the full
-original HEAD SHA. It verifies the returned head SHA as well. If the run is
-queued or in progress, it prints its URL and status and returns 76. If it has
-completed successfully, it reports success and returns 0. Both outcomes skip
-the `ci/run/*` push. An API error, unavailable lookup, unsuccessful run, or
+original HEAD SHA. It verifies the returned head SHA and accepts push runs
+and pull request runs whose head repository is the CI repository. GitHub's
+workflow-run API provides the head repository. A queued run must be at most
+six hours old. If an eligible run is queued or in progress, the helper prints
+its URL and status and returns 76. A successful eligible run returns 0. Both
+outcomes skip the `ci/run/*` push. An API error, unavailable lookup, unsuccessful run, or
 missing match leaves the usual offload path in place. The check is best effort
 and simultaneous lookups can still race. Forgejo keeps its existing behavior.

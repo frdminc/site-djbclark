@@ -1010,25 +1010,39 @@ workflow=$(git config --get "remote.$remote.bgoffloadfullsuiteworkflow")
 if [[ "$workflow" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.ya?ml$ ]]; then
   run_group 15 "$tmp/existing.out" "$tmp/existing.err" \
     "$gh_bin" run list -R "$gh_repo" --commit "$ref" --workflow "$workflow" \
-    --json headSha,status,conclusion,databaseId
+    --json headSha,headBranch,event,createdAt,status,conclusion,databaseId
   if [ "$rc" = 0 ]; then
-    existing=$(jq -er --arg sha "$ref" '
-      map(select(.headSha == $sha and
-        (.status == "queued" or .status == "in_progress" or
-         (.status == "completed" and .conclusion == "success"))))
-      | sort_by(.status != "completed") | first
-      | select(.databaseId | type == "number")
-      | [.databaseId, (if .status == "completed" then .conclusion else .status end)]
+    candidates=$(jq -er --arg sha "$ref" '
+      map(select(.headSha == $sha and (.headBranch | type == "string" and length > 0) and
+        (.event == "push" or .event == "pull_request") and
+        (.status == "in_progress" or
+         (.status == "queued" and ((try (.createdAt | fromdateiso8601) catch 0) >= (now - 21600))) or
+         (.status == "completed" and .conclusion == "success")) and
+        (.databaseId | type == "number")))
+      | sort_by(.status != "completed", .event != "push")[]
+      | [.databaseId, (if .status == "completed" then .conclusion else .status end), .event]
       | @tsv
-    ' "$tmp/existing.out" 2>/dev/null) || existing=
-    if [ -n "$existing" ]; then
-      IFS=$'\t' read -r existing_id existing_status <<< "$existing"
-      if [[ "$existing_id" =~ ^[0-9]+$ ]]; then
-        say "offload: existing CI run ($existing_status) for $ref: https://github.com/$gh_repo/actions/runs/$existing_id"
-        [ "$existing_status" = success ] && exit 0
-        exit 76
+    ' "$tmp/existing.out" 2>/dev/null) || candidates=
+    checked_pr_repos=0
+    while IFS=$'\t' read -r existing_id existing_status existing_event; do
+      [[ "$existing_id" =~ ^[0-9]+$ ]] || continue
+      if [ "$existing_event" = pull_request ]; then
+        # gh run list omits the head repository. Verify PR run IDs against
+        # GitHub's REST response, never against a branch name alone.
+        if [ "$checked_pr_repos" = 0 ]; then
+          checked_pr_repos=1
+          run_group 15 "$tmp/pr-run-ids" "$tmp/pr-runs.err" \
+            "$gh_bin" api --hostname github.com --method GET "repos/$gh_repo/actions/workflows/$workflow/runs" \
+            -f "head_sha=$ref" -f event=pull_request -F per_page=100 \
+            --jq '.workflow_runs[] | select(.head_repository.id != null and .head_repository.id == .repository.id) | .id'
+          [ "$rc" = 0 ] || : > "$tmp/pr-run-ids"
+        fi
+        grep -Fxq -- "$existing_id" "$tmp/pr-run-ids" || continue
       fi
-    fi
+      say "offload: existing CI run ($existing_status) for $ref: https://github.com/$gh_repo/actions/runs/$existing_id"
+      [ "$existing_status" = success ] && exit 0
+      exit 76
+    done <<< "$candidates"
   fi
 fi
 say "offload: running the repo's CI on $what via ${runner#$top/}${remote:+ (remote $remote)}"
