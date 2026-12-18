@@ -23,6 +23,14 @@ and
 | `registry/ports.yml`, `registry/paths.yml`                       | Port and path/namespace allocation authorities — check before adding either; lint with `bin/registry_lint.py`                                                       |
 | `bin/check_hostnames.py`                                         | Site-specific Mac/Linux/Android hostname audit (`just hostnames-audit`)                                                                                             |
 
+## Running checks with bgrun
+
+`bgrun` waits for local load-watch admission for cheap lint and validation
+commands. Full suites in CI-first repositories still use CI. GitHub offloads
+can reuse a run of a configured equivalent full-suite workflow on the exact
+commit. See [bgrun admission and CI offload](docs/load-governor.md#bgrun-admission-and-ci-offload)
+for the allowlist, configuration, and exit codes.
+
 ## Versioned deployments
 
 **Optional since 2026-08-23.** The `${OPS_ROOT:-~/ops}` checkouts are worked

@@ -173,3 +173,44 @@ The log directory must exist before launchd starts it (`mkdir -p ~/.local/state/
    throttled will keep it engaged, rotating by the cap and grace windows.
 7. Replacing static throttling in `home-agents.md` (the "heavy builds run at background
    QoS" rule) is left to the operator; this tool does not edit it.
+
+
+## bgrun admission and CI offload
+
+`bgrun` always runs these checks locally after `load-watch admit` succeeds,
+including in CI-first repositories.
+
+- `ade-lint`
+- `instruction-lint`
+- `changelog-fold`
+- `ade-queue build --check`
+- `ruff`
+- `actionlint`
+- `zizmor`
+
+The allowlist matches the executable basename or the script basename after
+`python3` or `uv run` with recognized wrapper options. Shell snippets and
+arguments to unrelated programs do not qualify. `BG_LOAD_WAIT=0` is ignored for
+these checks. They use the normal wait budget and exit 75 if admission cannot
+be obtained. A direct `bg-offload` request for one of these checks exits 69 and
+points back to `bgrun`.
+
+### Reusing an existing GitHub Actions run
+
+For a CI remote with an equivalent full-suite workflow, configure its workflow
+**filename**, for example `git config remote.origin.bgoffloadfullsuiteworkflow tests.yml`.
+Set this only when that workflow covers all work the offload route promises,
+including the relevant tests and build jobs. This also covers requests for a
+subset of that work. A workflow with a similar name, a lint workflow, or a
+workflow that runs only a subset is insufficient. Leave the key unset when
+the remote has no equivalent workflow. For example, this repo's
+`moved-tests.yml` runs a subset.
+
+Before invoking the GitHub push runner, `bg-offload` queries that workflow on
+the configured GitHub CI remote using `gh run list --commit` with the full
+original HEAD SHA. It verifies the returned head SHA as well. If the run is
+queued or in progress, it prints its URL and status and returns 76. If it has
+completed successfully, it reports success and returns 0. Both outcomes skip
+the `ci/run/*` push. An API error, unavailable lookup, unsuccessful run, or
+missing match leaves the usual offload path in place. The check is best effort
+and simultaneous lookups can still race. Forgejo keeps its existing behavior.

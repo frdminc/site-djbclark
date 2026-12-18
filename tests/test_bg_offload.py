@@ -42,12 +42,12 @@ _GNU_OFFLOAD_TOOLS = ("gdate", "gawk", "gtimeout", "gsed", "ghead", "gmktemp")
 pytestmark = [
     pytest.mark.skipif(shutil.which("jq") is None, reason="the gh stub applies bg-offload's --jq with jq"),
     pytest.mark.skipif(
-        any(shutil.which(t) is None for t in _GNU_OFFLOAD_TOOLS),
-        reason="bg-offload requires Homebrew GNU tools (gdate, gawk, gtimeout, ...)",
+        any(not (shutil.which(t) or shutil.which(t[1:])) for t in _GNU_OFFLOAD_TOOLS),
+        reason="bg-offload requires GNU tools (with or without the g prefix)",
     ),
 ]
 
-LW_STUB = """#!/bin/bash
+LW_STUB = """#!/usr/bin/env bash
 d={state}
 case "$1" in
   ci) printf '%s\\t%s\\t%s\\n' {mode} 'scripts/github-ci-run REF' "$2"; exit 0 ;;
@@ -63,7 +63,7 @@ esac
 exit 0
 """
 
-RUNNER_STUB = """#!/bin/bash
+RUNNER_STUB = """#!/usr/bin/env bash
 d={state}
 printf '%s\\n' "$*" >> "$d/runner.calls"
 printf '%s\\n' "${{GITHUB_CI_REMOTE:-}}" > "$d/runner.remote"
@@ -86,7 +86,7 @@ echo "overlay {commit} for $2 -> origin ci/run/x-abc"
 echo "pushed https://github.com/$(cat "$d/runner.repo" 2>/dev/null || echo djbclark/stubrepo)/tree/ci/run/x-abc"
 """
 
-GH_STUB = """#!/bin/bash
+GH_STUB = """#!/usr/bin/env bash
 d={state}
 printf '%s\\n' "$*" >> "$d/gh.calls"
 printf '%s|%s\\n' "${{GH_HOST:-}}" "${{GH_REPO:-}}" >> "$d/gh.env"
@@ -104,6 +104,11 @@ case "$1 $2" in
       case "$1" in --branch) branch=$2 ;; --limit) limit=$2 ;; --jq) expr=$2 ;; esac
       shift
     done
+    if [ -z "$branch" ]; then
+      if [ -f "$d/existing.fail" ]; then exit 1; fi
+      if [ -f "$d/existing.json" ]; then cat "$d/existing.json"; else echo '[]'; fi
+      exit 0
+    fi
     [ "$branch" = ci/run/x-abc ] || exit 0
     jq -c ".[0:$limit]" < "$d/runs.json" | jq -r "$expr"
     # gh.rearm: after serving one good poll, fail the next N polls and then show runs.final (no timer involved)
@@ -160,7 +165,7 @@ class Setup:
         (self.state / "repo.private").write_text("false\n")  # a public repo: GitHub routes (djbclark 2026-11-01)
         (self.state / "failed.log").write_text("".join(f"line {i}\n" for i in range(1, 101)) + "FAILED test_x\n")
         fake = self.home / "fakebin" / "pytest"
-        fake.write_text(f'#!/bin/bash\ntouch {shlex.quote(str(self.marker))}\necho "FAKE-PYTEST $*"\n')
+        fake.write_text(f'#!/usr/bin/env bash\ntouch {shlex.quote(str(self.marker))}\necho "FAKE-PYTEST $*"\n')
         fake.chmod(0o755)
         (self.work / "tests" / "test_a.py").write_text("def test_x(): pass\n")
         self.route(True)
@@ -209,7 +214,8 @@ class Setup:
              # fakebin is a $PATH directory, like a real tool's: its build-app is not "another tree" (F6)
              "PATH": f"{self.home / 'fakebin'}:{os.environ['PATH']}", "BG_OFFLOAD_URL_ALIAS": self.alias, **env}
         e = {k: v for k, v in e.items() if v is not None}
-        e.pop("BG_LOAD_WAIT", None)  # 0 would skip the gate under test
+        if "BG_LOAD_WAIT" not in env:
+            e.pop("BG_LOAD_WAIT", None)  # 0 would skip the gate under test
         cmd = argv or (str(self.home / "fakebin" / "pytest"), "tests/test_a.py")
         return subprocess.run([str(BG), *cmd], cwd=cwd or self.work, env=e, capture_output=True, text=True, timeout=120)
 
@@ -346,7 +352,7 @@ def _gitfile_runner(s):
     pushes the ref it was given from there; committed, so the worktree has it too."""
     r = s.work / "scripts" / "github-ci-run"
     body = RUNNER_STUB.format(state=shlex.quote(str(s.state)), commit=COMMIT)
-    body = body.replace("#!/bin/bash\n", '#!/bin/bash\ntop=$(git rev-parse --show-toplevel); export GIT_DIR="$top/.git"\n', 1)
+    body = body.replace("#!/usr/bin/env bash\n", '#!/usr/bin/env bash\ntop=$(git rev-parse --show-toplevel); export GIT_DIR="$top/.git"\n', 1)
     r.write_text(body)
     r.chmod(0o755)
     (s.state / "runner.push").write_text("")  # the stub pushes "$2" to refs/heads/ci/run/x-abc of the CI remote
@@ -2202,3 +2208,73 @@ def test_an_inherited_github_ci_remote_needs_the_owner_check_on_every_github_rou
     (s.state / "repo.perm").write_text("ADMIN\n")
     (s.state / "runner.repo").write_text("someone/upstream\n")
     _never_ran(s, s.bg(_build(s), GITHUB_CI_REMOTE="upstream", BG_OFFLOAD_URL_ALIAS=alias), 0)  # control: admin
+
+
+@pytest.mark.parametrize("argv", [
+    ("ruff", "check", "."),
+    ("python3", "./instruction-lint.py"),
+    ("uv", "run", "--with", "some-package", "python3", "./changelog-fold"),
+    ("uv", "run", "--", "/tools/ade-queue", "build", "--check"),
+])
+def test_cheap_check_waits_for_admission_in_ci_repo(s, argv):
+    executable = s.home / "fakebin" / Path(argv[0]).name
+    executable.write_text("#!/bin/sh\nprintf 'ran cheap check\\n'\n")
+    executable.chmod(0o755)
+    s.codes([75, 0])
+    result = s.bg(str(executable), *argv[1:], BG_LOAD_WAIT="0")
+    assert result.returncode == 0, result.stderr
+    assert "ran cheap check" in result.stdout
+    assert len(s.read("admit.calls").splitlines()) >= 2
+    assert not s.read("gh.calls")
+    assert not s.read("runner.calls")
+
+
+def test_cheap_check_does_not_run_on_admission_error(s):
+    s.codes([2])
+    result = s.bg("/bin/ruff", BG_MAX_WAIT="1")
+    assert result.returncode == 75, result.stderr
+    assert "admission unavailable" in result.stderr
+    assert not s.read("runner.calls")
+
+
+@pytest.mark.parametrize("argv", [("pytest", "-k", "ruff"), ("ade-queue", "build")])
+def test_non_allowlisted_command_still_offloads(s, argv):
+    result = s.bg(*argv)
+    assert result.returncode == 0, result.stderr
+    assert s.read("runner.calls")
+
+
+@pytest.mark.parametrize(("status", "conclusion", "expected"), [
+    ("queued", "", 76),
+    ("in_progress", "", 76),
+    ("completed", "success", 0),
+    ("completed", "failure", 0),
+    ("completed", "skipped", 0),
+    ("wrong_sha", "success", 0),
+    ("lookup_error", "", 0),
+    ("unconfigured", "", 0),
+])
+def test_github_dedupe(s, status, conclusion, expected):
+    sha = git_out(s.work, "rev-parse", "HEAD")
+    if status != "unconfigured":
+        git(s.work, "config", "remote.origin.bgoffloadfullsuiteworkflow", "tests.yml")
+    (s.state / "existing.json").write_text(json.dumps([
+        run(42, "completed" if status == "wrong_sha" else status, conclusion,
+            sha=COMMIT if status == "wrong_sha" else sha),
+    ]))
+    if status == "lookup_error":
+        (s.state / "existing.fail").touch()
+
+    result = s.bg("pytest")
+
+    assert result.returncode == expected, result.stderr
+    if status == "unconfigured":
+        assert "--commit" not in s.read("gh.calls")
+    else:
+        assert f"-R djbclark/stubrepo --commit {sha} --workflow tests.yml" in s.read("gh.calls")
+    if status in {"queued", "in_progress"} or (status, conclusion) == ("completed", "success"):
+        assert "/actions/runs/42" in result.stderr
+        assert f"({conclusion or status})" in result.stderr
+        assert not s.read("runner.calls")
+    else:
+        assert s.read("runner.calls")

@@ -166,13 +166,13 @@
 #   0   at least one CI run concluded success and none failed: "CI's workflow passed on this tree". It does NOT
 #       mean the test the caller named passed on its own: CI ran the repo's whole workflow
 #   1   a CI run concluded failure: the failed-step (GitHub) or job (Forgejo) log tail is printed
-#   69  not offloaded (no route: none tracked, a private repo without a usable Forgejo route, visibility unreadable;
+#   69  not offloaded (cheap local check; no route: none tracked, a private repo without a usable Forgejo route, visibility unreadable;
 #       no gh or GNU tool, a tracked change, an unpushed commit, ci/base commits not on the remote, an unverifiable
 #       push target, a named test path CI cannot see, a --no-wait runner that failed: it may have pushed before
 #       failing, but no run is followed; or FORGEJO UNREACHABLE: route (3)'s git-forgejo or API failed, its push
 #       failed, or no run of its push appeared): bg refuses a build (exit 3), or falls back to waiting at the gate
 #       with a targeted run
-#   76  CI did not finish within BG_OFFLOAD_WAIT; the run is still going, its URL is printed
+#   76  CI did not finish within BG_OFFLOAD_WAIT, or a covering exact-SHA run is queued/in progress. The URL is printed.
 #   77  pushed, but no verdict: no GitHub run appeared, gh or the Forgejo API kept failing after a run was seen,
 #       every run was skipped/neutral, a run was cancelled/timed out, or the runner's printed repo is not the CI
 #       remote's
@@ -687,9 +687,14 @@ if [ -z "$top" ] || [ "${2:-}" != -- ]; then
   exit 2
 fi
 shift 2
-cmd_text="$*"
-
 tools_ok || exit 69
+self=$(greadlink -f "$0") || exit 69
+source "${self%/*}/bgrun-cheap-local.sh" || exit 69
+if bg_is_cheap_local "$@"; then
+  say "offload: cheap checks require local load-watch admission; run through bgrun"
+  exit 69
+fi
+cmd_text="$*"
 top=$(greadlink -f "$top") || exit 69
 mktmp
 route || { say "offload: no CI route: $route_why"; exit 69; }
@@ -860,8 +865,6 @@ fi
 # starts; the others run their runner (its own wait is skipped: --no-wait) and this helper polls GitHub below.
 if [ "$kind" = forgejo ]; then
   say "offload: running the repo's CI on $what: push to forgejo ci-run, then follow its Forgejo run"
-else
-  say "offload: running the repo's CI on $what via ${runner#$top/}${remote:+ (remote $remote)}"
 fi
 out="$tmp/runner.out"
 cd "$top" || exit 69
@@ -1001,6 +1004,34 @@ if [ "$kind" = forgejo ]; then
     wait $!
   done
 fi
+# Only an explicitly designated full-suite equivalent for this CI remote
+# can replace the offload workflow. The runner may otherwise overlay a new SHA.
+workflow=$(git config --get "remote.$remote.bgoffloadfullsuiteworkflow")
+if [[ "$workflow" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.ya?ml$ ]]; then
+  run_group 15 "$tmp/existing.out" "$tmp/existing.err" \
+    "$gh_bin" run list -R "$gh_repo" --commit "$ref" --workflow "$workflow" \
+    --json headSha,status,conclusion,databaseId
+  if [ "$rc" = 0 ]; then
+    existing=$(jq -er --arg sha "$ref" '
+      map(select(.headSha == $sha and
+        (.status == "queued" or .status == "in_progress" or
+         (.status == "completed" and .conclusion == "success"))))
+      | sort_by(.status != "completed") | first
+      | select(.databaseId | type == "number")
+      | [.databaseId, (if .status == "completed" then .conclusion else .status end)]
+      | @tsv
+    ' "$tmp/existing.out" 2>/dev/null) || existing=
+    if [ -n "$existing" ]; then
+      IFS=$'\t' read -r existing_id existing_status <<< "$existing"
+      if [[ "$existing_id" =~ ^[0-9]+$ ]]; then
+        say "offload: existing CI run ($existing_status) for $ref: https://github.com/$gh_repo/actions/runs/$existing_id"
+        [ "$existing_status" = success ] && exit 0
+        exit 76
+      fi
+    fi
+  fi
+fi
+say "offload: running the repo's CI on $what via ${runner#$top/}${remote:+ (remote $remote)}"
 export GITHUB_CI_REMOTE="$remote"  # the CI remote the checks above asked; github-ci-run pushes to it
 run_group "$t_push" "$out" "$tmp/runner.err" "$runner" --no-wait "$ref"
 if [ "$rc" != 0 ]; then

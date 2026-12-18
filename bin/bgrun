@@ -162,6 +162,7 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 #   - a targeted test run stays here, but once the gate has held it for BG_OFFLOAD_AFTER seconds (default 60) it
 #     goes to CI instead (2026-10-23: a 2 s pytest file sat over an hour in the gate at load 25-93 on 8 cores, the
 #     carve-out defeated CI-first exactly when the machine is busiest). No route or a refusal: it keeps waiting;
+#   - allowlisted cheap checks always wait for local load-watch admission.
 #   - a release, `local`, `pending` and undecided repos: unchanged, nothing offloads.
 # Routes (header of bin/bg-offload): (1) a tracked scripts/bg-offload-run, (2) a tracked scripts/github-ci-run,
 # (3) Forgejo, for a repo with a tracked scripts/forgejo-ci-run: bg-offload pushes the checked commit to ci-run on the
@@ -178,7 +179,8 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 # bg waits up to BG_OFFLOAD_WAIT (2400 s; the offload has its own budget, outside BG_MAX_WAIT). It needs `gh`,
 # `git` and the GNU tools bg-offload lists (gdate, gawk, gtimeout...). Exit codes: 0 CI's workflow passed on this
 # tree (not "the test you named passed": CI runs the repo's whole workflow), 1 CI failed (log tail printed; it can
-# come from a test you did not name), 76 CI still running at BG_OFFLOAD_WAIT, 77 pushed but no verdict (nothing
+# come from a test you did not name), 76 CI still running at BG_OFFLOAD_WAIT or a covering run already queued/running,
+# 77 pushed but no verdict (nothing
 # succeeded, cancelled, no run); 3 and 75 keep their meaning. BG_OFFLOAD=0 keeps the old behaviour (refuse a
 # build, wait with a targeted run). bg-offload publishes NOTHING that is not already on
 # the remote (a public repo's CI is outward-facing, the checkout may hold another session's work; djbclark's
@@ -1083,6 +1085,18 @@ offload_ok=0
 bg_offload=$(greadlink -f "$0") && bg_offload="${bg_offload%/*}/bg-offload" || bg_offload=
 bg_fleet_offload=$(greadlink -f "$0") && bg_fleet_offload="${bg_fleet_offload%/*}/bg-fleet-offload" || bg_fleet_offload=
 offload_after="${BG_OFFLOAD_AFTER:-60}"
+bg_cheap_local=0
+if [ -n "$bg_offload" ] && [ -r "${bg_offload%/*}/bgrun-cheap-local.sh" ]; then
+  source "${bg_offload%/*}/bgrun-cheap-local.sh"
+  if bg_is_cheap_local "$@"; then
+    bg_cheap_local=1
+    BG_LOCAL_ONLY=1
+    if [ ! -x "$lw" ]; then
+      echo "bg: cheap check requires load-watch admission, but $lw is unavailable" >&2
+      exit 75
+    fi
+  fi
+fi
 bg_fleet_shadow=0
 if [ "${ADE_FLEET_NO_RECURSION:-0}" = 1 ] \
     && top=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
@@ -1093,7 +1107,7 @@ if [ "${ADE_FLEET_NO_RECURSION:-0}" = 1 ] \
     *) case "$bg_top_real/" in "$bg_shadow_root"/*) bg_fleet_shadow=1 ;; esac ;;
   esac
 fi
-if [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
+if [ "$bg_cheap_local" = 0 ] && [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
     && top=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
   dec=$("$lw" ci check "$top" 2>/dev/null); rc=$?
   mode=${dec%%$'\t'*}; rest=${dec#*$'\t'}; text=${rest%%$'\t'*}; dec_key=${rest#*$'\t'}
@@ -1354,6 +1368,10 @@ max_per_core="${BG_MAX_LOAD_PER_CORE:-5.0}"
 wait_s="${BG_LOAD_WAIT:-900}"
 # A Gradle build always keeps the load gate (2026-10-10: a release build started with
 # BG_LOAD_WAIT=0 at load 30 and the machine went to 50-70). BG_LOAD_WAIT=0 is for small test files.
+if [ "$bg_cheap_local" = 1 ] && [ "$wait_s" = 0 ]; then
+  echo "bg: cheap checks require load-watch admission (BG_LOAD_WAIT=0 ignored)" >&2
+  wait_s=900
+fi
 if [ "$is_gradle" = 1 ] && [ "$wait_s" = 0 ]; then
   echo "bg: Gradle builds always wait for low load (BG_LOAD_WAIT=0 ignored)" >&2
   wait_s=900
@@ -1438,6 +1456,9 @@ if [ "$wait_s" != 0 ]; then
         fi
         case "$lw_out" in *forced=starved*) echo "bg: load-watch's starvation valve admitted this job after a long hold (${lw_out#*admit ok })" >&2 ;; esac
       fi
+    fi
+    if [ "$bg_cheap_local" = 1 ] && [ "$lw_rc" != 0 ] && [ "$lw_rc" != 75 ]; then
+      over=1; why="load-watch admission unavailable (status $lw_rc)"
     fi
     if [ "$over" = 0 ]; then
       # Straight through at low load; after a wait, read it twice with a random pause between.
