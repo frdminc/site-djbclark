@@ -8,6 +8,7 @@ on:
   push:
     paths:
       - "tests/test_barnowl_skill.py"
+      - "tests/test_bg_deadline.py"
       - "tests/test_bigteam_prune.py"
       - "tests/test_change_hermes_*.py"
       - "tests/test_fleet_watch*.py"
@@ -24,6 +25,7 @@ on:
       - "skills/barnowl/**"
       - "skills/diskfree/**"
       - "bin/change-hermes*"
+      - "bin/bgrun"
       - "bin/fleet*"
       - "prompts/upstream-pr-review.md"
       - ".github/workflows/moved-tests.yml"
@@ -43,6 +45,7 @@ jobs:
         run: |
           python3 -m pip install --quiet pytest pyyaml bcrypt
           PYTHONPATH=. python3 -m pytest -q tests/test_barnowl_skill.py tests/test_bigteam_prune.py \
+            tests/test_bg_deadline.py \
             tests/test_change_hermes_auto.py tests/test_change_hermes_lock.py tests/test_gradle_cache_repin.py \
             tests/test_hibernate_disk_check.py tests/test_local_lsp_entries.py tests/test_paseo_desktop_auth.py \
             tests/test_tmpdir_media_clean.py \
