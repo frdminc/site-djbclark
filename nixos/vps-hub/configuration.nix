@@ -20,6 +20,7 @@
     ./rex.nix
     ./ade-nats.nix
     ./ade-nats-cloud.nix
+    ./hermes.nix
     ../modules/google-proxy.nix
   ];
 
@@ -48,6 +49,12 @@
   };
 
   networking.hostName = "vps-hub";
+  # Preserve the existing host timezone for the migration parity gate.
+  time.timeZone = "UTC";
+  services.hermesMigration = {
+    enable = true;
+    tailnetAddress = "100.82.208.87";
+  };
   networking.useDHCP = false;
   networking.useNetworkd = true;
   systemd.network.networks."10-uplink" = {

@@ -322,7 +322,28 @@ hosts:
   vps-hub:
     ports:
       - {port: 4000, bind: "127.0.0.1", owner: site, service: litellm-proxy, status: planned,
-         note: "E5 LiteLLM systemd user service, loopback until authentication is configured."}
+         note: "Hermes migration LiteLLM NixOS system service, staged loopback only."}
+      - {port: 5433, bind: "127.0.0.1", owner: site, service: litellm-postgres, status: planned,
+         note: "Dedicated PostgreSQL 18 for the LiteLLM clone and protected restore."}
+      - {port: 8443, bind: "*", owner: site, service: hermes-mcp-funnel, status: planned,
+         note: "Dedicated /hermes-mcp path into the bearer frontend. Separately gated from the tailnet Serve listeners on 443 and 7263."}
+      - {port: 8890, bind: "127.0.0.1", owner: site, service: sipb-llms-proxy, status: planned}
+      - {port: 9119, bind: "100.82.208.87", owner: site, service: hermes-dashboard, status: planned,
+         note: "Tailnet target dashboard with its existing local login and OAuth configuration."}
+      - {port: 14011, bind: "127.0.0.1", owner: site, service: xai-oauth-bridge, status: planned,
+         note: "Raw xAI refresh bridge remains stopped during staging."}
+      - {port: 14012, bind: "100.82.208.87", owner: site, service: xai-oauth-auth, status: planned,
+         note: "Tailnet-only bearer frontend for the raw loopback OAuth bridge."}
+      - {port: 18765, bind: "127.0.0.1", owner: site, service: signal-cli-hermes, status: planned,
+         note: "Existing linked-device HTTP transport, stopped during staging."}
+      - {port: 18790, bind: "127.0.0.1", owner: site, service: hermes-mcp-bridge, status: planned}
+      - {port: 18791, bind: "127.0.0.1", owner: site, service: hermes-mcp-auth, status: planned}
+      - {port: 18796, bind: "127.0.0.1", owner: site, service: basic-memory-mcp, status: planned}
+      - {port: 18800, bind: "127.0.0.1", owner: site, service: arxiv-mcp, status: planned}
+      - {port: 18802, bind: "127.0.0.1", owner: site, service: paper-search-mcp, status: planned}
+      - {port: 18804, bind: "127.0.0.1", owner: site, service: firecrawl-mcp, status: planned,
+         note: "Loopback child behind the local Firecrawl router."}
+      - {port: 18805, bind: "127.0.0.1", owner: site, service: firecrawl-router-open, status: planned}
       - {port: 5071, bind: "100.82.208.87", owner: site, service: gradle-build-cache, status: active,
          note: "FosterStack cache v0.3.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
       - {port: 26369, bind: "public-iface", owner: site, service: google-proxy, status: active,

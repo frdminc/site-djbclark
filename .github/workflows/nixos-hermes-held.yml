@@ -1,0 +1,44 @@
+name: Held Hermes NixOS staging
+
+on:
+  pull_request:
+    paths:
+      - nixos/flake.nix
+      - nixos/flake.lock
+      - nixos/vps-hub/configuration.nix
+      - nixos/vps-hub/hermes*
+      - nixos/vps-hub/secretspec-manifest.toml
+      - nixos/tests/hermes-held.nix
+      - bin/hermes-migrate-drain
+      - bin/hermes-migrate-held-generation
+      - bin/hermes-wait-ready
+      - bin/s1_evidence.py
+      - bin/xai_oauth_bridge.py
+      - registry/ports.yml
+      - tests/test_hermes_funnel.py
+      - .github/workflows/nixos-hermes-held.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  held-hermes-rollback-rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify the planned ports and Funnel route logic
+        run: |
+          uv run --with pyyaml python bin/registry_lint.py
+          uv run --with pytest pytest -q tests/test_hermes_funnel.py
+          python3 -c 'import tomllib; tomllib.load(open("nixos/vps-hub/secretspec-manifest.toml", "rb"))'
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Rehearse staged generation restoration in an isolated VM
+        run: nix build --no-link --print-build-logs ./nixos#checks.x86_64-linux.hermes-held

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Verify the rehearsed NixOS generation before source shutdown and after rollback."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+
+
+STORE = re.compile(r"/nix/store/[a-z0-9]{32}-nixos-system-vps-hub-[0-9][^/]*")
+MIGRATION = Path("/var/lib/hermes-migration")
+GC_ROOT = Path("/nix/var/nix/gcroots/hermes-held-staging")
+UPGRADE = ("nixos-upgrade.timer", "nixos-upgrade.service")
+REVISION = re.compile(r"[0-9a-f]{40}")
+HELD = (
+    "hermes-gateway.service",
+    "xai-oauth-bridge.service",
+    "xai-oauth-auth.service",
+    "signal-cli-hermes.service",
+    "hermes-memory-journal.service",
+    "hermes-memory-journal.timer",
+    "hermes-gateway-fork-invariants.service",
+    "hermes-gateway-fork-invariants.timer",
+    "hermes-funnel.timer",
+    "hermes-funnel.service",
+    "hermes-s1-cas-proof.service",
+)
+STAGED = (
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-mcp-auth.service",
+    "litellm.service",
+    "litellm-postgres.service",
+    "basic-memory-mcp.service",
+    "arxiv-mcp.service",
+    "paper-search-mcp.service",
+    "firecrawl-router-open.service",
+    "sipb-llms-proxy.service",
+    "hermes-bot-screen.service",
+)
+
+
+def check_hold(name: str) -> None:
+    path = MIGRATION / name
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise ValueError(f"{name} hold file is missing") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError(
+            f"{name} must be a root-owned regular file without group/other writes"
+        )
+
+
+def check_unit(unit: str, *, stopped: bool) -> None:
+    observed = subprocess.check_output(
+        ["systemctl", "show", unit, "--property=LoadState,ActiveState"],
+        text=True,
+        timeout=5,
+    )
+    values = dict(line.split("=", 1) for line in observed.splitlines() if "=" in line)
+    if values.get("LoadState") != "loaded":
+        raise ValueError(f"held staging generation must contain {unit}")
+    if stopped and values.get("ActiveState") != "inactive":
+        raise ValueError(f"{unit} is not inactive in the rehearsed held generation")
+
+
+def verify(record_path: Path, run: str, *, after_rollback: bool) -> dict:
+    fd = os.open(record_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_size > 16384
+        ):
+            raise ValueError(
+                "the rollback rehearsal record must be a private regular file owned by the verifier"
+            )
+        record = json.loads(source.read(16385))
+    if (
+        not isinstance(record, dict)
+        or set(record)
+        != {
+            "schema_version",
+            "run_id",
+            "held_generation",
+            "deploy_revision",
+            "rehearsed_at_utc",
+        }
+        or record["schema_version"] != 1
+    ):
+        raise ValueError("invalid rollback rehearsal record schema")
+    if not run or record["run_id"] != run:
+        raise ValueError("rollback rehearsal belongs to a different rollout run")
+    generation = record["held_generation"]
+    revision = record["deploy_revision"]
+    if (
+        not isinstance(generation, str)
+        or not STORE.fullmatch(generation)
+        or not isinstance(revision, str)
+        or not REVISION.fullmatch(revision)
+    ):
+        raise ValueError(
+            "rollback rehearsal requires an exact vps-hub system closure and deploy SHA"
+        )
+    rehearsed = dt.datetime.fromisoformat(
+        record["rehearsed_at_utc"].replace("Z", "+00:00")
+    )
+    if rehearsed.utcoffset() != dt.timedelta(0) or rehearsed > dt.datetime.now(
+        dt.timezone.utc
+    ):
+        raise ValueError(
+            "rollback rehearsal must be recorded in UTC before the gate runs"
+        )
+    if any(
+        str(Path(path).resolve(strict=True)) != generation
+        for path in (
+            "/run/current-system",
+            "/nix/var/nix/profiles/system",
+        )
+    ):
+        raise ValueError(
+            "the rehearsed held staging generation is not both running and selected"
+        )
+    if not os.access(Path(generation) / "bin/switch-to-configuration", os.X_OK):
+        raise ValueError("the selected system closure is missing its switch command")
+    observed_revision = subprocess.check_output(
+        ["nixos-version", "--configuration-revision"],
+        text=True,
+        timeout=5,
+    ).strip()
+    if observed_revision != revision:
+        raise ValueError(
+            "the active configuration revision differs from the rehearsed deploy SHA"
+        )
+    if (
+        not GC_ROOT.is_symlink()
+        or GC_ROOT.lstat().st_uid != 0
+        or os.readlink(GC_ROOT) != generation
+    ):
+        raise ValueError(
+            "the rehearsed generation must have its exact root-owned Nix GC root"
+        )
+    for name in ("gateway.hold", "xai-refresher.hold", "upgrade.hold"):
+        check_hold(name)
+    absent = ("cutover.ready", "funnel.ready")
+    if after_rollback:
+        absent += ("staging.ready",)
+    for name in absent:
+        if os.path.lexists(MIGRATION / name):
+            raise ValueError(f"the target permit {name} must be absent")
+    for unit in (*HELD, *UPGRADE):
+        check_unit(unit, stopped=True)
+    for unit in STAGED:
+        check_unit(unit, stopped=after_rollback and unit != "litellm-postgres.service")
+    probe = subprocess.run(
+        ["/run/current-system/sw/bin/hermes-funnel", "check-held"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=35,
+    )
+    if probe.returncode:
+        raise ValueError(f"Tailscale held-state check failed: {probe.stderr.strip()}")
+    return {"ok": True, **record}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--after-rollback",
+        action="store_true",
+        help="also require the staging permit absent and the supporting services stopped",
+    )
+    args = parser.parse_args()
+    try:
+        print(
+            json.dumps(
+                verify(args.record, args.run_id, after_rollback=args.after_rollback),
+                sort_keys=True,
+            )
+        )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ) as error:
+        print(json.dumps({"ok": False, "reason": str(error)}))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

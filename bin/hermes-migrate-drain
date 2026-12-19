@@ -16,7 +16,7 @@ Modes:
       * DB/WAL/SHM mtime quiet.
   - `--mode rollback-vps` (inverse proof on vps-hub before restarting bigmac):
     proves all vps-hub Hermes gateway/xAI/Signal/memory-journal/invariants units, Paseo
-    provider, processes, and listeners (14011, 14012, 18765) are stopped/inactive.
+    provider, processes, local listeners and the Tailscale 8443 route are stopped/inactive.
 
 Exit codes: 0 quiescent/idle, 1 active writer/work detected (hold), 2 unverifiable (hold).
 """
@@ -77,8 +77,18 @@ VPS_ROLLBACK_STOP_UNITS = (
     "hermes-memory-journal.timer",
     "hermes-gateway-fork-invariants.service",
     "hermes-gateway-fork-invariants.timer",
+    "hermes-funnel.timer",
+    "hermes-funnel.service",
+    "hermes-s1-cas-proof.service",
+    "litellm.service",
+    "basic-memory-mcp.service",
+    "arxiv-mcp.service",
+    "paper-search-mcp.service",
+    "firecrawl-router-open.service",
+    "sipb-llms-proxy.service",
+    "hermes-bot-screen.service",
 )
-VPS_ROLLBACK_STOP_PORTS = {9119, 14011, 14012, 18765, 18790, 18791}
+VPS_ROLLBACK_STOP_PORTS = {4000, 8443, 8890, 9119, 14011, 14012, 18765, 18790, 18791, 18796, 18800, 18802, 18804, 18805}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -269,9 +279,19 @@ def check_systemd_rollback_stopped() -> tuple[list[str], str | None]:
         if proc is None or proc.returncode != 0:
             return [], f"systemctl show failed for {u}"
         vals = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-        if vals.get("ActiveState") in ("active", "activating", "reloading"):
-            blockers.append(f"vps-hub unit {u} is still {vals.get('ActiveState')} ({vals.get('SubState')})")
+        if vals.get("LoadState") != "loaded" or not vals.get("ActiveState"):
+            return [], f"systemd reported no usable state for {u}"
+        if vals["ActiveState"] != "inactive":
+            blockers.append(f"vps-hub unit {u} is {vals['ActiveState']} ({vals.get('SubState')}); expected inactive")
     return blockers, None
+
+
+def check_rollback_funnel() -> str | None:
+    proc = _run_argv(["/run/current-system/sw/bin/hermes-funnel", "check-held"], timeout_s=35)
+    if proc is None or proc.returncode:
+        reason = "probe failed" if proc is None else proc.stderr.strip()
+        return f"Tailscale held-state check failed: {reason}"
+    return None
 
 
 def check_ports_closed(ports: set[int], platform: str) -> tuple[list[str], str | None]:
@@ -367,6 +387,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": s_err, "blockers": blockers}))
             return 2
         blockers.extend(s_blk)
+
+    if args.mode == "rollback-vps":
+        funnel_error = check_rollback_funnel()
+        if funnel_error:
+            print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": funnel_error, "blockers": blockers}))
+            return 2
 
     if final_mode and not args.skip_port_check:
         plat = "macos" if args.mode == "final-cutover" else "linux"

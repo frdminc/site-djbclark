@@ -90,6 +90,10 @@
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
       };
 
+      checks.x86_64-linux.hermes-held = import ./tests/hermes-held.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+
       # services.google-proxy.homeLeg (modules/google-proxy.nix): enabled on vps-hub (2026-12-04) and off by default elsewhere
       # (a minimal host importing the module with default options; vps-hub with the enable forced off). The committed vps-hub
       # must evaluate to the intended relay (Google-only filter, no secret in the store, both credential files, firewall rule).
