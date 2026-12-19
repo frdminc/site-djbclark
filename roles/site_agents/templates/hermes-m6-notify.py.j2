@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Send an already redacted M6 alert through the broker-provided Telegram bot.
+
+The handoff supplies a per-host 0600 telegram-routes.json under the M6 state
+root. Both symbolic routes must retain the corresponding source chat and topic.
+No Hermes env, default chat or alternative bot is consulted.
+"""
+
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import urllib.error
+import urllib.request
+
+
+ROOT = Path({{ m6_root | to_json }})
+UID = {{ m6_host_uids[m6_host] }}
+MAX_REQUEST = 1024 * 1024
+
+
+def routes():
+    if os.getuid() != UID or os.geteuid() != UID:
+        raise ValueError("wrong sender user")
+    with os.fdopen(os.open(ROOT / "telegram-routes.json", os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != UID or info.st_mode & 0o077:
+            raise ValueError("unsafe route file")
+        return json.load(stream)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def deliver(payload, mapping, token):
+    route, text = payload["route"], payload["text"]
+    if route not in ("ops", "reminders") or not isinstance(text, str) or not text.strip():
+        raise ValueError("invalid alert")
+    address = mapping[route]
+    chat, topic = address["chat_id"], address["message_thread_id"]
+    if type(chat) is not int or not chat or type(topic) is not int or topic <= 0:
+        raise ValueError("invalid Telegram destination")
+    if not token or any(ch not in "0123456789:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-" for ch in token):
+        raise ValueError("invalid broker credential")
+    # Do not forward the bot URL to redirects or ambient proxy settings.
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    messages = []
+    for offset in range(0, len(text), 1900):
+        data = json.dumps({
+            "chat_id": chat, "message_thread_id": topic, "text": text[offset:offset + 1900],
+        }).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=data, headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with client.open(req, timeout=15) as stream:
+            response = json.load(stream)
+        if response.get("ok") is not True or type(response["result"].get("message_id")) is not int:
+            raise ValueError("unverified Telegram response")
+        item = response["result"]
+        if item.get("chat", {}).get("id") != chat or item.get("message_thread_id") != topic:
+            raise ValueError("Telegram response destination differs")
+        messages.append(item["message_id"])
+    return messages
+
+
+def main():
+    try:
+        data = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        if len(data) > MAX_REQUEST:
+            raise ValueError("alert is too large")
+        result = deliver(json.loads(data), routes(), os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+    except (OSError, ValueError, TypeError, KeyError, urllib.error.URLError):
+        print("M6 Telegram delivery failed", file=sys.stderr)
+        return 1
+    print(json.dumps({"message_ids": result}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

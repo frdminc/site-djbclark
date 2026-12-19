@@ -12,6 +12,7 @@ on:
       - "tests/test_change_hermes_*.py"
       - "tests/test_fleet_watch*.py"
       - "tests/test_gradle_cache_repin.py"
+      - "tests/test_hermes_m6_schedules.py"
       - "tests/test_hermes_migration_rollout.py"
       - "tests/test_hibernate_disk_check.py"
       - "tests/test_local_lsp_entries.py"
@@ -61,3 +62,7 @@ jobs:
           PYTHONPATH=. uv run --python 3.14 --with pytest --with pyyaml --with bcrypt pytest -q
           tests/test_hermes_migration_rollout.py tests/test_s1_hermes_remote.py
           tests/test_s1_cycle.py tests/test_change_hermes_host.py
+      - name: Verify held M6 schedules and activation
+        run: >-
+          PYTHONPATH=. uv run --python 3.14 --with pytest --with pyyaml --with jinja2
+          pytest -q tests/test_hermes_m6_schedules.py

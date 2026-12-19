@@ -1,0 +1,110 @@
+---
+# Frozen #383 host assignments. This include only stages bytes. It has no
+# activation task, launchctl call, or write to a LaunchAgents directory.
+- name: Stage inactive M6 schedules
+  vars:
+    m6_host: "{{ ansible_facts.hostname | lower }}"
+    m6_host_uids: {bigmac: 502, mac: 501}
+    m6_home: "{{ site_agents_home }}"
+    m6_root: "{{ m6_home }}/.local/state/hermes-m6"
+    m6_lib: "{{ m6_home }}/.local/libexec/hermes-m6"
+    m6_site: "{{ m6_home }}/ops/site-public-djbclark"
+    m6_python: /opt/homebrew/bin/python3
+    m6_all_jobs:
+      - id: d57379d219a6
+        hosts: [bigmac]
+        interval: 21600
+        argv: ["/bin/bash", "{{ m6_lib }}/jobs/check-launchd-loops.sh"]
+        route: ops
+      - id: "32b6ee6385da"
+        hosts: [bigmac, mac]
+        interval: 3600
+        argv: ["{{ m6_python }}", "{{ m6_site }}/bin/tcc_audit.py"]
+        route: ops
+      - id: "55e1cc2744a4"
+        hosts: [bigmac, mac]
+        interval: 3600
+        argv: ["/bin/bash", "{{ m6_site }}/macos/sip-doit-with-sudo.sh", "--check"]
+        route: ops
+      - id: "27f41da1b93a"
+        hosts: [bigmac]
+        calendar: {Weekday: 6, Hour: 3, Minute: 14}
+        argv: ["/bin/bash", "{{ m6_lib }}/jobs/weekly-mo-reminder.sh"]
+        route: reminders
+      - id: a5a1d18b8389
+        hosts: [bigmac]
+        calendar: {Hour: 9, Minute: 0}
+        argv: ["{{ m6_python }}", "{{ m6_site }}/bin/orca_upstream_watch.py"]
+        route: local
+      - id: aba7fec8f5f8
+        hosts: [bigmac]
+        calendar: {Hour: 9, Minute: 0}
+        argv: ["/bin/bash", "{{ m6_lib }}/jobs/orca-cow-upstream-watch.sh"]
+        route: ops
+      - id: "686a1823ce6d"
+        hosts: [bigmac]
+        calendar: {Hour: 5, Minute: 0}
+        argv: ["{{ m6_python }}", "{{ m6_site }}/bin/agent_stats.py", "report", "--hours", "24"]
+        route: local
+      - id: "9af9aeff6a7f"
+        hosts: [bigmac]
+        interval: 21600
+        argv: ["{{ m6_python }}", "{{ m6_site }}/bin/agent_stats.py", "burn", "--warn-hours", "48"]
+        route: local
+      - id: "7815f71831f5"
+        hosts: [bigmac, mac]
+        interval: 600
+        argv: ["{{ m6_python }}", "{{ m6_site }}/bin/session_watch.py", "check"]
+        route: local
+      - id: "9d3c911fc0c5"
+        hosts: [bigmac]
+        interval: 1800
+        argv: ["/bin/bash", "{{ m6_lib }}/jobs/shortwave-todos-sync.sh"]
+        route: reminders
+      - id: b75bca72f1cf
+        hosts: [bigmac]
+        interval: 3600
+        argv: ["/bin/bash", "{{ m6_lib }}/jobs/check-llm-backend-health.sh"]
+        route: ops
+      - id: "39d3abfde579"
+        hosts: [bigmac]
+        interval: 21600
+        argv: ["/bin/bash", "{{ m6_lib }}/jobs/check-graft-wiring-invariants.sh"]
+        route: ops
+    m6_jobs: "{{ m6_all_jobs | selectattr('hosts', 'contains', m6_host) | list }}"
+  block:
+    - name: Assert the M6 staging host and user domain
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'Darwin'
+          - m6_host in m6_host_uids
+          - (site_agents_uid | int) == m6_host_uids.get(m6_host)
+          - m6_home == '/Users/djbclark'
+
+    - name: Create private folders for the inactive M6 draft
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+        follow: false
+      loop:
+        - "{{ m6_root }}"
+        - "{{ m6_root }}/staged"
+        - "{{ m6_root }}/launcher"
+
+    - name: Render the M6 runner and notifier into staging
+      ansible.builtin.template:
+        src: "hermes-m6-{{ item }}.py.j2"
+        dest: "{{ m6_root }}/staged/{{ item }}.py"
+        mode: "0700"
+      loop: [runner, notify]
+
+    - name: Render and lint inactive per-job M6 plists
+      ansible.builtin.template:
+        src: hermes-m6-schedule.plist.j2
+        dest: "{{ m6_root }}/staged/com.djbclark.hermes-m6.{{ item.id }}.plist.disabled"
+        mode: "0600"
+        validate: "/usr/bin/plutil -lint -- %s"
+      loop: "{{ m6_jobs }}"
+      loop_control:
+        label: "{{ item.id }}"

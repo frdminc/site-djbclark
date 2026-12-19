@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Execute one M6 job after the approved handoff, recording raw child output.
+
+The stage role writes no activation file or payloads. The approved handoff
+installs the reviewed payloads and writes a private activation.json containing
+host, uid, boot_session, run_id, activated_at_utc, drained_jobs and asset_sha256
+(absolute paths to reviewed files). The expected job set is rendered here.
+The asset map includes the stable job scripts, reviewed dependency closure,
+and (for Telegram) the notify script, route file and an executable stdin-to-
+stdout redact-output helper. Staging does not install those private inputs.
+These records still require independent scheduled-invocation and readiness
+evidence before use with the rollout's cron receipt sealer.
+The boot binding requires a fresh approved handoff after reboot.
+"""
+
+import argparse
+from contextlib import closing
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import uuid
+
+
+HOST = {{ m6_host | to_json }}
+UID = {{ m6_host_uids[m6_host] }}
+HOME = Path({{ m6_home | to_json }})
+ROOT = Path({{ m6_root | to_json }})
+LIB = Path({{ m6_lib | to_json }})
+SITE = Path({{ m6_site | to_json }})
+PYTHON = {{ m6_python | to_json }}
+JOBS = {
+{% for job in m6_jobs %}
+    {{ job.id | to_json }}: ({{ job.argv | to_json }}, {{ job.route | to_json }}),
+{% endfor %}
+}
+SHORTWAVE = "9d3c911fc0c5"
+STATS_JOBS = {"686a1823ce6d", "9af9aeff6a7f"}
+ENV = {
+    "HOME": str(HOME),
+    "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
+    "TZ": "America/New_York",
+}
+TIMEOUT = 3600
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def private_json(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != UID or info.st_mode & 0o077:
+            raise ValueError("unsafe private input")
+        return json.load(stream)
+
+
+def approved_activation():
+    if os.getuid() != UID or os.geteuid() != UID:
+        raise ValueError("wrong runtime user")
+    host = subprocess.check_output(
+        ["/usr/sbin/scutil", "--get", "LocalHostName"], text=True, timeout=5, env=ENV
+    ).strip().lower()
+    boot = subprocess.check_output(
+        ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=5, env=ENV
+    ).strip()
+    if host != HOST or not boot or not Path("/etc/localtime").resolve().as_posix().endswith("/America/New_York"):
+        raise ValueError("host, boot or timezone mismatch")
+    activation = private_json(ROOT / "activation.json")
+    if type(activation["uid"]) is not int or (
+        activation["host"], activation["uid"], activation["boot_session"]
+    ) != (HOST, UID, boot):
+        raise ValueError("activation does not belong to this host boot")
+    run_id = activation["run_id"]
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("missing run ID")
+    activated = dt.datetime.fromisoformat(activation["activated_at_utc"])
+    if activated.utcoffset() != dt.timedelta(0) or activated >= dt.datetime.now(dt.timezone.utc):
+        raise ValueError("activation must be in the past and UTC")
+    drained = activation["drained_jobs"]
+    if not isinstance(drained, list) or sorted(drained) != sorted(JOBS):
+        raise ValueError("activation missing approved source drain")
+    verify_asset(Path(__file__), activation)
+    return activation
+
+
+def verify_asset(path, activation):
+    assets = activation["asset_sha256"]
+    if not isinstance(assets, dict) or sha256(path) != assets.get(str(path)):
+        raise ValueError("asset differs from the approved bytes")
+
+
+def require_source_paused(job):
+    registry = HOME / ".hermes/cron/jobs.json"
+    try:
+        jobs = json.loads(registry.read_bytes())["jobs"]
+    except FileNotFoundError:
+        if HOST == "mac":
+            return
+        raise
+    matches = [entry for entry in jobs if entry["id"] == job]
+    if (HOST == "bigmac" and len(matches) != 1) or len(matches) > 1:
+        raise ValueError("source scheduler record is ambiguous")
+    if matches and matches[0].get("enabled") is not False:
+        raise ValueError("old Hermes schedule is still enabled")
+
+
+def runtime_preflight(job):
+    if job == "32b6ee6385da":
+        for base in (Path("/"), HOME):
+            db = base / "Library/Application Support/com.apple.TCC/TCC.db"
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+                connection.execute("SELECT 1 FROM access LIMIT 1").fetchall()
+    if job == "b75bca72f1cf":
+        subprocess.run(
+            ["/opt/homebrew/bin/pg_isready", "-h", "127.0.0.1", "-p", "5433", "-d", "litellm"],
+            timeout=10, env=ENV, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
+def stop_group(process):
+    # Kill the original process group even if its shell has already exited.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def capture_child(argv, out, err):
+    with out.open("xb") as stdout, err.open("xb") as stderr:
+        process = subprocess.Popen(
+            argv, cwd=LIB, env=ENV, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+        )
+        try:
+            return process.wait(timeout=TIMEOUT), "completed"
+        except subprocess.TimeoutExpired:
+            stop_group(process)
+            return process.returncode, "timeout"
+        except InterruptedError:
+            stop_group(process)
+            return process.returncode, "interrupted"
+        except BaseException:
+            stop_group(process)
+            raise
+
+
+def wake_suppressed(stdout):
+    first = stdout.lstrip().splitlines()[0] if stdout.strip() else b""
+    try:
+        value = json.loads(first)
+    except (ValueError, UnicodeError):
+        return False
+    return isinstance(value, dict) and value.get("wakeAgent") is False
+
+
+def send_alert(route, stdout_file, stderr_file, exit_code, activation):
+    sender = LIB / "notify.py"
+    redactor = LIB / "redact-output"
+    verify_asset(sender, activation)
+    verify_asset(redactor, activation)
+    verify_asset(ROOT / "telegram-routes.json", activation)
+    if stdout_file.stat().st_size + stderr_file.stat().st_size > 256 * 1024:
+        raise ValueError("alert output exceeds transport limit")
+    text = stdout_file.read_bytes()
+    if exit_code != 0:
+        text = f"M6 scheduled job exit {exit_code}\n\n".encode() + text
+        if stderr := stderr_file.read_bytes():
+            text += b"\n\nstderr:\n" + stderr
+    safe_text = subprocess.run(
+        [str(redactor)], input=text, capture_output=True, env=ENV, timeout=30, check=True,
+    ).stdout.decode("utf-8")
+    if not safe_text.strip():
+        raise ValueError("redaction produced no alert text")
+    payload = {"route": route, "text": safe_text}
+    return subprocess.run(
+        ["/usr/local/bin/sudo-secretspec", "run", "--reason", "hermes-m6-telegram",
+         "--", PYTHON, str(sender)],
+        input=json.dumps(payload).encode(), capture_output=True, env=ENV, timeout=120, check=True,
+    ).stdout
+
+
+def deliver_shortwave(activation):
+    bridge = SITE / "bin/hermes_shortwave_bridge.py"
+    snapshot = HOME / ".hermes/inbox/shortwave-todos/latest.json"
+    verify_asset(bridge, activation)
+    package = subprocess.run(
+        [PYTHON, str(bridge), "package", "--run-id", activation["run_id"], "--snapshot", str(snapshot)],
+        capture_output=True, env=ENV, timeout=60, check=True,
+    ).stdout
+    result = subprocess.run(
+        ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+         "-o", "ClearAllForwardings=yes", "shortwave-vps-bridge", "hermes-shortwave-delivery"],
+        input=package, capture_output=True, env=ENV, timeout=60, check=True,
+    ).stdout
+    requested = json.loads(package)["manifest"]
+    received = json.loads(result)
+    seal = received.pop("receipt_sha256", None)
+    canonical = json.dumps(received, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if (seal != hashlib.sha256(canonical).hexdigest()
+        or received.get("run_id") != activation["run_id"]
+        or received.get("kind") != "hermes-shortwave-bridge-delivery"
+        or received.get("source_collection_status") != "baseline_red"
+        or received.get("producer") != "hermes-shortwave-bridge-receiver"
+        or received.get("source_host") != HOST or received.get("target_host") != "vps-hub"
+        or received.get("bridge_generated_at_utc") != requested["bridge_generated_at_utc"]
+        or received.get("payload_sha256") != requested["payload_sha256"]
+        or received.get("target_readback_sha256") != requested["payload_sha256"]
+        or not received.get("generation_id")
+        or received.get("generation_id") != received.get("current_pointer_generation")):
+        raise ValueError("Shortwave response does not match the delivered generation")
+    # This is a local copy of the response. Parity verifies the receiver's
+    # sealed files and current pointer at the target.
+    return result
+
+
+def execute(job, activation):
+    lock_dir = ROOT / "locks"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    lock_name = "agent-stats" if job in STATS_JOBS else job
+    with os.fdopen(os.open(lock_dir / lock_name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root = ROOT / "runs" / job
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run_dir = root / uuid.uuid4().hex
+        run_dir.mkdir(mode=0o700)
+        return record_execution(job, activation, run_dir)
+
+
+def record_execution(job, activation, run_dir):
+    argv, route = JOBS[job]
+    started = now()
+    out, err = run_dir / "stdout", run_dir / "stderr"
+    exit_code, status = None, "preflight_failed"
+    alert_outcome = bridge_outcome = "not_applicable"
+    try:
+        require_source_paused(job)
+        verify_asset(Path(argv[1]), activation)
+        runtime_preflight(job)
+        exit_code, status = capture_child(argv, out, err)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+        pass
+    if status == "completed" and exit_code >= 0:
+        if route != "local":
+            try:
+                # Bound the amount inspected for quiet/wake handling. The raw
+                # file and its evidence digest always retain the full output.
+                with out.open("rb") as stream:
+                    probe = stream.read(256 * 1024 + 1)
+                quiet = job == SHORTWAVE and exit_code in (0, 3)
+                if quiet or (exit_code == 0 and (
+                    len(probe) < 256 * 1024 and (not probe.strip() or wake_suppressed(probe))
+                )):
+                    alert_outcome = "quiet"
+                else:
+                    response = send_alert(route, out, err, exit_code, activation)
+                    (run_dir / "telegram-response.json").write_bytes(response)
+                    alert_outcome = "delivered"
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                alert_outcome = "failed"
+        if job == SHORTWAVE and exit_code == 2:
+            try:
+                (run_dir / "shortwave-receiver-response.json").write_bytes(deliver_shortwave(activation))
+                bridge_outcome = "receiver_response_saved"
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                bridge_outcome = "failed"
+        elif job == SHORTWAVE:
+            bridge_outcome = "source_exit_outside_frozen_baseline"
+    body = {
+        "host": HOST, "job_id": job, "label": f"com.djbclark.hermes-m6.{job}",
+        "run_id": activation["run_id"], "activated_at_utc": activation["activated_at_utc"],
+        "started_at_utc": started, "timestamp_utc": now(),
+        "exit_code": exit_code if exit_code is not None and exit_code >= 0 else None,
+        "signal": -exit_code if exit_code is not None and exit_code < 0 else None,
+        "stdout_sha256": sha256(out) if out.is_file() else None,
+        "stderr_sha256": sha256(err) if err.is_file() else None,
+        "execution_status": status, "alert_status": alert_outcome, "shortwave_status": bridge_outcome,
+        "transport_error": "failed" in (alert_outcome, bridge_outcome),
+        "trigger_evidence": "external_scheduler_record_required",
+    }
+    pending = run_dir / "execution-record.pending"
+    with pending.open("x") as stream:
+        json.dump(body, stream, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    pending.replace(run_dir / "execution-record.json")
+    # launchd sees the native child status. Delivery consumers must also
+    # inspect transport_error in the same invocation's execution record.
+    return exit_code if status == "completed" and exit_code >= 0 else 125
+
+
+def interrupted(_signum, _frame):
+    raise InterruptedError
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", choices=sorted(JOBS), required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        return execute(args.job, approved_activation())
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print("M6 invocation refused or could not record its execution", file=sys.stderr)
+        return 125
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

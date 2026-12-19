@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.djbclark.hermes-m6.{{ item.id }}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{ m6_python | e }}</string>
+    <string>{{ m6_lib | e }}/runner.py</string>
+    <string>--job</string>
+    <string>{{ item.id }}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{{ m6_lib | e }}</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+{% if item.interval is defined %}
+  <key>StartInterval</key>
+  <integer>{{ item.interval }}</integer>
+{% else %}
+  <key>StartCalendarInterval</key>
+  <dict>
+{% for key, value in item.calendar.items() %}
+    <key>{{ key }}</key>
+    <integer>{{ value }}</integer>
+{% endfor %}
+  </dict>
+{% endif %}
+  <key>StandardOutPath</key>
+  <string>{{ m6_root | e }}/launcher/{{ item.id }}.stdout</string>
+  <key>StandardErrorPath</key>
+  <string>{{ m6_root | e }}/launcher/{{ item.id }}.stderr</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{{ m6_home | e }}</string>
+    <key>PATH</key>
+    <string>{{ m6_home | e }}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>TZ</key>
+    <string>America/New_York</string>
+  </dict>
+</dict>
+</plist>

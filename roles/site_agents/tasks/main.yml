@@ -2,6 +2,14 @@
 # Control-node maintenance LaunchAgents (Phase F1): system-state-backup +
 # hibernate-disk-check. Darwin only.
 
+- name: Render held Hermes Mac schedules
+  ansible.builtin.include_tasks:
+    file: hermes-m6.yml
+    apply:
+      tags: [hermes-m6-stage]
+  when: site_agents_hermes_m6_stage | bool
+  tags: [never, hermes-m6-stage]
+
 - name: Assert site_agents prerequisites
   ansible.builtin.assert:
     that:

@@ -21,6 +21,9 @@ site_agents_bin_dir: "{{ site_agents_home }}/.local/bin"
 site_agents_state_dir: "{{ site_agents_home }}/.local/state"
 site_agents_launchagents_dir: "{{ site_agents_home }}/Library/LaunchAgents"
 
+# Render inactive replacement schedules only, with the explicit hermes-m6-stage tag.
+site_agents_hermes_m6_stage: false
+
 # --- system-state-backup ----------------------------------------------------
 site_agents_system_state_label: "com.{{ site_ns }}.system-state-backup"
 site_agents_system_state_script: "{{ site_agents_bin_dir }}/system-state-backup.sh"
