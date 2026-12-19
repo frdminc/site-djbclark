@@ -159,9 +159,13 @@ launchctl bootout "gui/$uid/com.djbclark.cswap-auto"
 launchctl bootout "gui/$uid/com.djbclark.aiuse"
 ```
 
-s1-ingest is rolled back through its flag, not by hand: set
-`site_agents_s1_ingest_enabled: false` and apply (`just site-agents-apply --tags
-s1-ingest`), which boots the job out and removes its plist.
+s1-ingest is rolled back through its flags, not by hand: set
+`site_agents_s1_ingest_enabled: false` to disable and remove the plist, or
+switch `site_agents_s1_ingest_hermes_source_mode` between `local` (default,
+with empty `site_agents_s1_ingest_hermes_source_host`) and `remote` (with
+`site_agents_s1_ingest_hermes_source_host: vps-hub`, routing ONLY the
+`hermes-sink` step to `s1_hermes.py sink --remote-ssh vps-hub` with zero
+local fallback on failure) and apply (`just site-agents-apply --tags s1-ingest`).
 
 To restore pre-F1 hand-managed copies after apply replaced them:
 

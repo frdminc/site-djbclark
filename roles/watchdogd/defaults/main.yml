@@ -72,6 +72,11 @@ watchdogd_log_backups: 3
 watchdogd_hermes_host: "{{ site_hermes_host | default('bigmac') }}"
 watchdogd_is_hermes_host: >-
   {{ (ansible_facts['hostname'] | lower) == (watchdogd_hermes_host | lower) }}
+# Mac Tailscale Funnel host for saner-mcp / claude-mcp / beeper-10000 stays on bigmac
+# independently of site_hermes_host so migrating Hermes to vps-hub never drops bigmac's heal.
+watchdogd_mac_funnel_host: "{{ site_mac_funnel_host | default('bigmac') }}"
+watchdogd_is_mac_funnel_host: >-
+  {{ (ansible_facts['hostname'] | lower) == (watchdogd_mac_funnel_host | lower) }}
 watchdogd_hermes_services:
   - hermes-gateway
   - hermes-quota

@@ -374,6 +374,23 @@
   when: site_agents_s1_ingest_enabled | bool
   tags: [s1-ingest]
 
+- name: Validate S1 Hermes source mode and host
+  ansible.builtin.assert:
+    that:
+      - site_agents_s1_ingest_hermes_source_mode in ['local', 'remote']
+      - >-
+        site_agents_s1_ingest_hermes_source_mode != 'remote'
+        or (site_agents_s1_ingest_hermes_source_host | default('') | trim | length > 0)
+      - >-
+        site_agents_s1_ingest_hermes_source_mode != 'local'
+        or (site_agents_s1_ingest_hermes_source_host | default('') | trim | length == 0)
+    fail_msg: >-
+      Invalid S1 Hermes source config: site_agents_s1_ingest_hermes_source_mode must be
+      'local' (with empty site_agents_s1_ingest_hermes_source_host) or 'remote' (with a
+      non-empty host such as vps-hub).
+  when: site_agents_s1_ingest_enabled | bool
+  tags: [s1-ingest]
+
 - name: Render s1-ingest LaunchAgent
   ansible.builtin.template:
     src: s1-ingest.plist.j2

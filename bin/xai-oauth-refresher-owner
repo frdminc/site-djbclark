@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Read-only THREE-HOST xAI OAuth single-refresher ownership gate (bigmac, mac, vps-hub).
+
+Hardened for three-host ownership, staging isolation, and fail-closed scan/probe:
+  - Requires ALL THREE hosts (`bigmac`, `mac`, `vps-hub`); any missing/unverifiable host -> exit 2.
+  - `_scan_xai_capable()` returns structured `(scan_ok, processes, error)` — NEVER collapses `ps`
+    failure/timeout/nonzero into `[]`! `launchctl`/`systemctl` probe errors likewise set
+    `service_probe_ok=False` -> exit 2 (hold), NEVER 'cleanly inactive'.
+  - When `--require-vps-units-loaded` is set, `vps-hub` `xai-oauth-bridge.service` with
+    `LoadState != 'loaded'` exits 2 (unverifiable) (B4).
+  - Pre-cutover (`--expect bigmac`): `bigmac` sole functional HTTP 200 owner; `mac` broken HTTP 502
+    bridge recorded without false split-brain; `vps-hub` zero bridge/xAI-capable processes.
+  - Post-cutover (`--expect vps-hub`): `vps-hub` sole functional HTTP 200 owner; BOTH `bigmac` and
+    `mac` MUST have `scan_ok == True`, `service_probe_ok == True`, and ZERO bridge or xAI-capable
+    processes!
+
+Sets umask 077. Exit codes: 0 valid single owner, 1 violation/split-brain, 2 unverifiable/probe error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+def _probe_models_http() -> int | None:
+    req = urllib.request.Request("http://127.0.0.1:14011/v1/models", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            return int(getattr(resp, "status", resp.getcode()))
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except Exception:
+        return None
+
+
+def _scan_xai_capable() -> tuple[bool, list[dict[str, Any]], str | None]:
+    """Fail-closed process scan: returns (scan_ok, processes, error); never silently returns []."""
+    try:
+        proc = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, [], f"ps failed: {type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return False, [], f"ps exited {proc.returncode}"
+    me = os.getpid()
+    found: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == me:
+            continue
+        cmd = parts[1]
+        if any(s in cmd for s in ("xai-oauth-refresher-owner", "hermes-migrate-", "litellm-gate-check")):
+            continue
+        if "xai_oauth_bridge" in cmd:
+            found.append({"pid": pid, "kind": "xai_oauth_bridge"})
+        elif "hermes gateway" in cmd or "hermes_cli.gateway" in cmd:
+            found.append({"pid": pid, "kind": "hermes_gateway"})
+        elif "hermes dashboard" in cmd:
+            found.append({"pid": pid, "kind": "hermes_dashboard"})
+        elif "hermes mcp" in cmd or "hermes_mcp_plus.py" in cmd:
+            found.append({"pid": pid, "kind": "hermes_mcp"})
+        elif "hermes chat" in cmd or "hermes run" in cmd or "hermes_cli" in cmd:
+            found.append({"pid": pid, "kind": "hermes_cli"})
+        elif "com.nousresearch.hermes.runtime" in cmd:
+            found.append({"pid": pid, "kind": "unmanaged_paseo_hermes_runtime"})
+    return True, found, None
+
+
+def probe_local_refresher(hermes_home: Path | None = None) -> dict[str, Any]:
+    h_home = (hermes_home or (Path.home() / ".hermes")).expanduser()
+    host = "macos" if sys.platform == "darwin" else "nixos"
+    active = False
+    mechanism: str | None = None
+    pid: int | None = None
+    unit_load_state: str | None = None
+    service_probe_ok = False
+    service_probe_error: str | None = None
+
+    if host == "macos":
+        try:
+            proc = subprocess.run(
+                ["launchctl", "print", f"gui/{os.getuid()}/com.djbclark.xai-oauth-bridge"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if proc.returncode == 0:
+                service_probe_ok = True
+                st = re.search(r"^\s*state\s*=\s*(\S+)", proc.stdout, re.MULTILINE)
+                pm = re.search(r"^\s*pid\s*=\s*(\d+)", proc.stdout, re.MULTILINE)
+                if st and st.group(1) == "running" and pm and int(pm.group(1)) > 0:
+                    active, mechanism, pid = True, "launchd", int(pm.group(1))
+            elif proc.returncode == 113 or "Could not find service" in ((proc.stderr or "") + (proc.stdout or "")):
+                service_probe_ok = True
+            else:
+                service_probe_error = f"launchctl print rc={proc.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            service_probe_error = f"launchctl failed: {type(exc).__name__}: {exc}"
+    else:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "show", "xai-oauth-bridge.service", "--property=LoadState", "--property=ActiveState", "--property=SubState", "--property=MainPID"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if proc.returncode == 0:
+                service_probe_ok = True
+                vals = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+                unit_load_state = vals.get("LoadState")
+                if vals.get("ActiveState") == "active" and vals.get("SubState") == "running" and int(vals.get("MainPID", "0") or "0") > 0:
+                    active, mechanism, pid = True, "systemd", int(vals["MainPID"])
+            else:
+                service_probe_error = f"systemctl show rc={proc.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            service_probe_error = f"systemctl failed: {type(exc).__name__}: {exc}"
+
+    scan_ok, capable, scan_err = _scan_xai_capable()
+    if not active and scan_ok:
+        for item in capable:
+            if item["kind"] == "xai_oauth_bridge":
+                active, mechanism, pid = True, "ps", item["pid"]
+                break
+
+    auth_present = (h_home / "auth.json").is_file()
+    http_status = _probe_models_http()
+    functional = bool(active and auth_present and http_status == 200)
+    broken_running = bool(active and not functional)
+    return {
+        "probe_ok": bool(service_probe_ok and scan_ok),
+        "service_probe_ok": service_probe_ok,
+        "service_probe_error": service_probe_error,
+        "scan_ok": scan_ok,
+        "scan_error": scan_err,
+        "active": active,
+        "process_active": active,
+        "mechanism": mechanism,
+        "pid": pid,
+        "unit_load_state": unit_load_state,
+        "auth_json_present": auth_present,
+        "models_http_status": http_status,
+        "functional": functional,
+        "broken_running": broken_running,
+        "xai_capable_processes": capable,
+    }
+
+
+def _load_from_baseline(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("xai_refresher"), dict):
+        return None
+    info = dict(data["xai_refresher"])
+    proc_active = bool(info.get("process_active", info.get("active", False)))
+    info["process_active"] = proc_active
+    info["active"] = proc_active
+    if "functional" not in info:
+        auth_ok = bool(info.get("auth_json_present", True))
+        http_st = info.get("models_http_status")
+        info["functional"] = bool(proc_active and auth_ok and (http_st in (None, 200)))
+    if "broken_running" not in info:
+        info["broken_running"] = bool(proc_active and not info["functional"])
+    info["source"] = str(path)
+    return info
+
+
+def _probe_remote_ssh(ssh_target: str, remote_script: str) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", ssh_target, remote_script, "--local-only"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict):
+            return None
+        data["source"] = f"ssh:{ssh_target}"
+        return data
+    except ValueError:
+        return None
+
+
+def evaluate_ownership(
+    bigmac: dict[str, Any] | None,
+    mac: dict[str, Any] | None,
+    vps_hub: dict[str, Any] | None,
+    expect: str | None = None,
+    require_vps_units_loaded: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    hosts = {"bigmac": bigmac, "mac": mac, "vps-hub": vps_hub}
+    missing = [h for h, v in hosts.items() if v is None]
+    if missing:
+        return 2, {"ok": False, "unverifiable": True, "reason": f"missing baseline/probe for host(s): {', '.join(missing)}", "hosts": hosts}
+
+    assert bigmac is not None and mac is not None and vps_hub is not None
+
+    # Require structured scan_ok and service_probe_ok true on ALL 3 hosts (never collapse failure to clean!)
+    for hname, hinfo in hosts.items():
+        if hinfo.get("scan_ok") is not True:
+            return 2, {
+                "ok": False, "unverifiable": True,
+                "reason": f"{hname} process scan failed/unverified (scan_ok={hinfo.get('scan_ok')!r}, err={hinfo.get('scan_error')!r})",
+                "hosts": hosts,
+            }
+        if hinfo.get("service_probe_ok", hinfo.get("probe_ok")) is not True:
+            return 2, {
+                "ok": False, "unverifiable": True,
+                "reason": f"{hname} service probe failed/unverified (service_probe_ok={hinfo.get('service_probe_ok')!r}, err={hinfo.get('service_probe_error')!r})",
+                "hosts": hosts,
+            }
+
+    if require_vps_units_loaded and vps_hub.get("unit_load_state") != "loaded":
+        return 2, {
+            "ok": False, "unverifiable": True,
+            "reason": f"vps-hub xai-oauth-bridge.service LoadState={vps_hub.get('unit_load_state')!r} (expected 'loaded')",
+            "hosts": hosts,
+        }
+
+    functional_owners = [h for h, info in hosts.items() if info and info.get("functional")]
+    process_active_hosts = [h for h, info in hosts.items() if info and info.get("process_active")]
+    broken_running_hosts = [h for h, info in hosts.items() if info and info.get("broken_running")]
+    warnings: list[str] = []
+
+    if len(functional_owners) > 1:
+        return 1, {
+            "ok": False, "reason": f"SPLIT-BRAIN: multiple functional (HTTP 200) xAI refreshers active: {functional_owners}",
+            "functional_owners": functional_owners, "process_active_hosts": process_active_hosts,
+            "broken_running_hosts": broken_running_hosts, "hosts": hosts,
+        }
+    if len(functional_owners) == 0:
+        return 1, {
+            "ok": False, "reason": "no functional (HTTP 200) xAI OAuth refresher active on bigmac, mac, or vps-hub",
+            "functional_owners": [], "process_active_hosts": process_active_hosts,
+            "broken_running_hosts": broken_running_hosts, "hosts": hosts,
+        }
+
+    owner = functional_owners[0]
+    if expect and owner != expect:
+        return 1, {
+            "ok": False, "reason": f"expected functional xAI refresher owner {expect}, observed {owner}",
+            "owner": owner, "functional_owners": functional_owners, "process_active_hosts": process_active_hosts,
+            "broken_running_hosts": broken_running_hosts, "hosts": hosts,
+        }
+
+    if expect == "bigmac" or (expect is None and owner == "bigmac"):
+        if vps_hub.get("process_active"):
+            return 1, {"ok": False, "reason": "vps-hub xai-oauth-bridge process MUST NOT be active during pre-cutover staging", "owner": owner, "hosts": hosts}
+        vps_cap = vps_hub.get("xai_capable_processes") or []
+        if vps_cap:
+            return 1, {"ok": False, "reason": f"vps-hub has xAI-capable process(es) active during staging: {vps_cap}", "owner": owner, "hosts": hosts}
+        if mac.get("broken_running"):
+            warnings.append(
+                f"mac has a live broken xai-oauth-bridge process (HTTP {mac.get('models_http_status')}, "
+                f"auth_json_present={mac.get('auth_json_present')}); must be stopped at cutover"
+            )
+    elif expect == "vps-hub" or (expect is None and owner == "vps-hub"):
+        for mac_host, minfo in (("bigmac", bigmac), ("mac", mac)):
+            if minfo.get("process_active") or minfo.get("broken_running"):
+                return 1, {
+                    "ok": False, "reason": f"post-cutover violation: {mac_host} still has an active/broken xai-oauth-bridge process",
+                    "owner": owner, "process_active_hosts": process_active_hosts, "hosts": hosts,
+                }
+            mcap = minfo.get("xai_capable_processes") or []
+            if mcap:
+                return 1, {
+                    "ok": False, "reason": f"post-cutover violation: {mac_host} still has xAI-capable process(es): {mcap}",
+                    "owner": owner, "hosts": hosts,
+                }
+
+    return 0, {
+        "ok": True,
+        "owner": owner,
+        "functional_owners": functional_owners,
+        "process_active_hosts": process_active_hosts,
+        "broken_running_hosts": broken_running_hosts,
+        "warnings": warnings,
+        "hosts": hosts,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Verify three-host xAI OAuth single-refresher ownership")
+    parser.add_argument("--local-only", action="store_true")
+    parser.add_argument("--bigmac-baseline", type=Path, default=None)
+    parser.add_argument("--mac-baseline", type=Path, default=None)
+    parser.add_argument("--vps-hub-baseline", type=Path, default=None)
+    parser.add_argument("--ssh-vps", default=None)
+    parser.add_argument("--ssh-mac", default=None)
+    parser.add_argument("--remote-script", default="/home/djbclark/ops/site-public-djbclark/bin/xai-oauth-refresher-owner")
+    parser.add_argument("--expect", choices=["bigmac", "vps-hub"], default=None)
+    parser.add_argument("--require-vps-units-loaded", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.local_only:
+        res = probe_local_refresher()
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res.get("probe_ok") else 2
+
+    bigmac = _load_from_baseline(args.bigmac_baseline) if args.bigmac_baseline else None
+    mac = _load_from_baseline(args.mac_baseline) if args.mac_baseline else (
+        _probe_remote_ssh(args.ssh_mac, args.remote_script) if args.ssh_mac else None
+    )
+    vps_hub = _load_from_baseline(args.vps_hub_baseline) if args.vps_hub_baseline else (
+        _probe_remote_ssh(args.ssh_vps, args.remote_script) if args.ssh_vps else None
+    )
+
+    rc, result = evaluate_ownership(bigmac, mac, vps_hub, args.expect, args.require_vps_units_loaded)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

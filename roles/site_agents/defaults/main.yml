@@ -101,6 +101,12 @@ site_agents_s1_ingest_interval_seconds: 900
 site_agents_s1_ingest_calendar_minutes: [7, 22, 37, 52]
 site_agents_s1_ingest_deadline_seconds: 3000
 site_agents_s1_ingest_nice: 10
+# Explicit reversible Hermes S1 source mode for the scheduled cycle:
+#   local  — default pre-cutover & rollback: s1_hermes.py reads local ~/.hermes/state.db
+#   remote — post-cutover: ONLY hermes-sink runs s1_hermes.py sink --remote-ssh <host>,
+#            preserving the literal logical source_uri with zero local fallback on failure.
+site_agents_s1_ingest_hermes_source_mode: "local"
+site_agents_s1_ingest_hermes_source_host: ""
 
 # --- jobber / host-updates (formerly brew-fast-upgrade) ----------------------
 site_agents_jobber_label: "homebrew.mxcl.jobber"

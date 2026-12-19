@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Read-only endpoint verification helper for Hermes migration (.ade/rollout.toml).
+
+Hardened for dashboard signing-secret semantics, /api/status auth_providers/auth_flows,
+and pre-cutover MCP safety (initialize + tools/list ONLY):
+  1. Hermes MCP Funnel route (https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp):
+     - No-redirect HTTP handler (never leaks Bearer token across redirects, B12).
+     - Unauthenticated POST MUST return 401/403.
+     - Authenticated JSON-RPC `initialize` + `tools/list` ONLY (NEVER `ask_hermes` during staging
+       because default-provider calls could trigger xai-oauth refresh before ownership flip!).
+  2. Hermes Dashboard (http://100.82.208.87:9119):
+     - Unauthenticated GET /api/status parsed and asserted against live production contract:
+       `auth_required == True`, `auth_providers == ["basic", "nous"]`, `auth_flows` contains
+       `cookie` and `native_pkce`, `nous_session_valid` present (`"terminal"` or valid status).
+     - Protected endpoint (GET /api/sessions) without cookie/auth MUST return 401/403.
+     - Validates HERMES_DASHBOARD_BASIC_AUTH_SECRET (session-cookie signing key, NOT the basic-auth
+       password!) is present in broker env and decodes as valid base64 of >= 48 bytes (never printed).
+     - Checks Nous OAuth initiation (/api/auth/oauth/login, no-redirect) redirect_uri targets
+       http://100.82.208.87:9119 (never stale bigmac IP).
+     - Explicitly records `manual_login_receipt_required: true` (honest scope: real basic-auth
+       password login using dashboard.basic_auth.username + scrypt password_hash & interactive
+       Nous OAuth callback require an operator manual UI smoke receipt).
+  3. `bin/change-hermes`: checks executable, sudo-secretspec availability, refuses silent
+     HERMES_HOST override unless `--allow-env-override`, and verifies inventory when not skipped.
+  4. Transient network errors return exit 2 (unverifiable/hold), never exit 1 (rollback) (B12).
+
+Sets umask 077. Never prints or logs any secret or token.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_MCP_URL = "https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp"
+DEFAULT_DASHBOARD_BASE = "http://100.82.208.87:9119"
+EXPECTED_AUTH_PROVIDERS = ["basic", "nous"]
+EXPECTED_AUTH_FLOWS = {"cookie", "native_pkce"}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _http_request(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout_s: float = 15.0,
+) -> tuple[int | None, dict[str, str], bytes, str | None]:
+    """Always uses _NoRedirectHandler so Authorization headers are never leaked across redirects (B12)."""
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read(262144), None
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        data = b""
+        try:
+            data = exc.read(65536)
+        except Exception:
+            pass
+        return exc.code, hdrs, data, None
+    except Exception as exc:
+        return None, {}, b"", f"{type(exc).__name__}: {exc}"
+
+
+def _parse_mcp_json_body(raw: bytes) -> dict[str, Any] | None:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                try:
+                    obj = json.loads(candidate)
+                    if isinstance(obj, dict):
+                        return obj
+                except ValueError:
+                    continue
+    return None
+
+
+def check_mcp_endpoint(url: str, bearer: str | None, timeout_s: float = 15.0) -> dict[str, Any]:
+    init_payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "hermes-migrate-endpoints", "version": "1.0"},
+        },
+    }).encode("utf-8")
+    base_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+    unauth_code, _, _, unauth_err = _http_request(url, "POST", base_headers, init_payload, timeout_s)
+    if unauth_code is None and unauth_err:
+        return {"ok": False, "unverifiable": True, "url": url, "unauth_error": unauth_err}
+    unauth_ok = unauth_code in (401, 403)
+
+    if not bearer:
+        return {
+            "ok": False, "unverifiable": True, "url": url,
+            "unauth_status": unauth_code, "unauth_ok": unauth_ok,
+            "error": "HERMES_MCP_TOKEN not present in environment (run via sudo-secretspec)",
+        }
+
+    auth_headers = {**base_headers, "Authorization": f"Bearer {bearer}"}
+    init_code, _, init_body, init_err = _http_request(url, "POST", auth_headers, init_payload, timeout_s)
+    if init_code is None and init_err:
+        return {"ok": False, "unverifiable": True, "url": url, "init_error": init_err}
+    init_obj = _parse_mcp_json_body(init_body) if init_code == 200 else None
+    init_ok = init_code == 200 and isinstance(init_obj, dict) and "result" in init_obj
+
+    tools_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode("utf-8")
+    tools_code, _, tools_body, tools_err = _http_request(url, "POST", auth_headers, tools_payload, timeout_s)
+    if tools_code is None and tools_err:
+        return {"ok": False, "unverifiable": True, "url": url, "tools_error": tools_err}
+    tools_obj = _parse_mcp_json_body(tools_body) if tools_code == 200 else None
+    tools_list = (
+        tools_obj.get("result", {}).get("tools")
+        if isinstance(tools_obj, dict) and isinstance(tools_obj.get("result"), dict)
+        else None
+    )
+    tools_ok = tools_code == 200 and isinstance(tools_list, list) and len(tools_list) > 0
+
+    return {
+        "ok": bool(unauth_ok and init_ok and tools_ok),
+        "url": url,
+        "scope": "initialize_and_tools_list_only_no_ask_hermes",
+        "unauth_status": unauth_code,
+        "unauth_ok": unauth_ok,
+        "init_status": init_code,
+        "init_ok": init_ok,
+        "tools_status": tools_code,
+        "tools_count": len(tools_list) if isinstance(tools_list, list) else 0,
+        "tools_ok": tools_ok,
+    }
+
+
+def _check_signing_secret_quality(secret: str | None) -> tuple[bool, int | None, str | None]:
+    """Verify HERMES_DASHBOARD_BASIC_AUTH_SECRET is valid base64 with >= 48 decoded bytes (never prints value)."""
+    if not secret:
+        return False, None, "HERMES_DASHBOARD_BASIC_AUTH_SECRET absent"
+    try:
+        decoded = base64.b64decode(secret, validate=True)
+    except Exception:
+        return False, None, "HERMES_DASHBOARD_BASIC_AUTH_SECRET is not valid base64"
+    if len(decoded) < 48:
+        return False, len(decoded), f"decoded length {len(decoded)} < 48 bytes"
+    return True, len(decoded), None
+
+
+APPROVED_OAUTH_CALLBACK_PATHS = ("/api/auth/oauth/callback", "/auth/callback", "/callback")
+
+
+def _exact_redirect_uri_matches(redirect_uri: str, expected_public_url: str) -> bool:
+    """Exact parsed scheme/host/port/callback-path check; rejects userinfo, suffix hosts & fragments."""
+    try:
+        u = urllib.parse.urlsplit(redirect_uri)
+        e = urllib.parse.urlsplit(expected_public_url)
+    except ValueError:
+        return False
+    if u.username is not None or u.password is not None:
+        return False
+    if u.fragment:
+        return False
+    if not u.scheme or u.scheme.lower() != e.scheme.lower():
+        return False
+    if not u.hostname or not e.hostname or u.hostname.lower() != e.hostname.lower():
+        return False
+    try:
+        u_port = u.port or (443 if u.scheme.lower() == "https" else 80)
+        e_port = e.port or (443 if e.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    if u_port != e_port:
+        return False
+    path = u.path or "/"
+    return path in APPROVED_OAUTH_CALLBACK_PATHS
+
+
+def check_dashboard_endpoint(
+    base_url: str,
+    signing_secret: str | None,
+    expected_public_url: str = DEFAULT_DASHBOARD_BASE,
+    protected_path: str = "/api/sessions",
+    oauth_login_path: str = "/api/auth/oauth/login",
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    base = base_url.rstrip("/")
+    exp_pub = expected_public_url.rstrip("/")
+
+    # 1. Signing-secret presence & base64 48-byte quality check (session-cookie signing key, NOT login password!)
+    if not signing_secret:
+        return {
+            "ok": False, "unverifiable": True, "url": base,
+            "error": "HERMES_DASHBOARD_BASIC_AUTH_SECRET not present in environment (run via sudo-secretspec)",
+        }
+    sig_ok, sig_bytes, sig_err = _check_signing_secret_quality(signing_secret)
+
+    # 2. Unauthenticated GET /api/status contract
+    st_code, _, st_body, st_err = _http_request(f"{base}/api/status", "GET", {}, None, timeout_s)
+    if st_code is None and st_err:
+        return {"ok": False, "unverifiable": True, "url": base, "status_error": st_err}
+    st_obj: dict[str, Any] | None = None
+    if st_code == 200:
+        try:
+            parsed = json.loads(st_body.decode("utf-8", errors="replace"))
+            st_obj = parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            st_obj = None
+
+    auth_required = bool(st_obj.get("auth_required")) if st_obj else False
+    providers = st_obj.get("auth_providers") if st_obj and isinstance(st_obj.get("auth_providers"), list) else []
+    flows = set(st_obj.get("auth_flows") or []) if st_obj and isinstance(st_obj.get("auth_flows"), list) else set()
+    nous_session = st_obj.get("nous_session_valid") if st_obj else None
+    status_contract_ok = (
+        st_code == 200
+        and auth_required is True
+        and sorted(str(p) for p in providers) == EXPECTED_AUTH_PROVIDERS
+        and EXPECTED_AUTH_FLOWS.issubset({str(f) for f in flows})
+        and nous_session is not None
+    )
+
+    # 3. Protected endpoint MUST reject unauthenticated requests (401/403)
+    prot_code, _, _, prot_err = _http_request(f"{base}{protected_path}", "GET", {}, None, timeout_s)
+    if prot_code is None and prot_err:
+        return {"ok": False, "unverifiable": True, "url": base, "protected_error": prot_err}
+    unauth_rejected = prot_code in (401, 403)
+
+    # 4. Nous OAuth initiation redirect_uri MUST match exact scheme/host/port/callback-path (single unambiguous value)
+    login_code, login_hdrs, _, login_err = _http_request(f"{base}{oauth_login_path}", "GET", {}, None, timeout_s)
+    if login_code is None and login_err:
+        return {"ok": False, "unverifiable": True, "url": base, "oauth_login_error": login_err}
+    location = login_hdrs.get("location", "")
+    try:
+        parsed_loc = urllib.parse.urlparse(location) if location else None
+        qs = urllib.parse.parse_qs(parsed_loc.query, keep_blank_values=True) if parsed_loc else {}
+    except ValueError:
+        parsed_loc = None
+        qs = {}
+    redirect_uris = qs.get("redirect_uri", [])
+    oauth_redirect_ok = (
+        login_code in (302, 303, 307)
+        and len(redirect_uris) == 1
+        and _exact_redirect_uri_matches(redirect_uris[0], exp_pub)
+    )
+
+    ok = bool(sig_ok and status_contract_ok and unauth_rejected and oauth_redirect_ok)
+    return {
+        "ok": ok,
+        "url": base,
+        "expected_public_url": exp_pub,
+        "signing_secret_ok": sig_ok,
+        "signing_secret_decoded_bytes": sig_bytes,
+        "signing_secret_error": sig_err,
+        "status_code": st_code,
+        "auth_required": auth_required,
+        "auth_providers": providers,
+        "auth_flows": sorted(flows),
+        "nous_session_valid": nous_session,
+        "status_contract_ok": status_contract_ok,
+        "protected_path": protected_path,
+        "protected_unauth_status": prot_code,
+        "unauth_rejected": unauth_rejected,
+        "oauth_login_status": login_code,
+        "oauth_redirect_ok": oauth_redirect_ok,
+        "manual_login_receipt_required": True,
+        "manual_login_note": (
+            "HERMES_DASHBOARD_BASIC_AUTH_SECRET is the session-cookie signing key, not the login password. "
+            "Record an operator manual UI smoke receipt proving basic-auth login (username + scrypt hash) "
+            "and interactive Nous OAuth callback completion on http://100.82.208.87:9119."
+        ),
+    }
+
+
+def check_change_hermes_target(
+    repo_dir: Path,
+    expect_host: str,
+    skip_host_match: bool,
+    allow_env_override: bool = False,
+) -> dict[str, Any]:
+    script = repo_dir / "bin" / "change-hermes"
+    if not script.is_file() or not os.access(script, os.X_OK):
+        return {"ok": False, "error": f"missing or non-executable {script}"}
+    inv = repo_dir / "inventory" / "group_vars" / "all.yml"
+    inv_host = ""
+    if inv.is_file():
+        for line in inv.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().startswith("site_hermes_host:"):
+                inv_host = line.split(":", 1)[1].strip().strip("'\"").lower()
+                break
+    env_host = os.environ.get("HERMES_HOST", "").strip().lower()
+    if env_host and not allow_env_override:
+        return {
+            "ok": False,
+            "error": f"HERMES_HOST={env_host!r} overrides inventory without --allow-env-override (B12)",
+            "inventory_host": inv_host or None,
+        }
+    effective = env_host if (env_host and allow_env_override) else inv_host
+    broker_ok = shutil.which("sudo-secretspec") is not None
+    if skip_host_match:
+        # Non-trivial staging check (B12): script executable + inventory readable + broker present
+        ok = bool(inv_host and broker_ok)
+    else:
+        ok = bool(effective == expect_host.lower() and broker_ok)
+    return {
+        "ok": ok,
+        "script_executable": True,
+        "broker_in_path": broker_ok,
+        "inventory_host": inv_host or None,
+        "effective_host": effective or None,
+        "expected_host": expect_host.lower(),
+        "skipped_host_match": skip_host_match,
+    }
+
+
+def _reexec_with_secretspec(argv: list[str]) -> int | None:
+    if os.environ.get("HERMES_MCP_TOKEN", "").strip() and os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_SECRET", "").strip():
+        return None
+    if os.environ.get("HERMES_ENDPOINTS_NO_SECRETSPEC") == "1":
+        return None
+    broker = shutil.which("sudo-secretspec")
+    if not broker:
+        return None
+    env = dict(os.environ, HERMES_ENDPOINTS_NO_SECRETSPEC="1")
+    proc = subprocess.run([broker, "run", "--reason", "hermes-migrate-endpoints", "--", sys.executable, __file__, *argv], env=env, check=False)
+    return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="Verify Hermes target endpoints on vps-hub (read-only)")
+    parser.add_argument("--mcp-url", default=DEFAULT_MCP_URL)
+    parser.add_argument("--dashboard-url", default=DEFAULT_DASHBOARD_BASE)
+    parser.add_argument("--expected-public-url", default=DEFAULT_DASHBOARD_BASE)
+    parser.add_argument("--expect-host", default="vps-hub")
+    parser.add_argument("--skip-host-match", action="store_true")
+    parser.add_argument("--allow-env-override", action="store_true")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--timeout-s", type=float, default=15.0)
+    args = parser.parse_args(raw_argv)
+
+    reexec_rc = _reexec_with_secretspec(raw_argv)
+    if reexec_rc is not None:
+        return reexec_rc
+
+    bearer = os.environ.get("HERMES_MCP_TOKEN", "").strip() or None
+    signing_secret = os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_SECRET", "").strip() or None
+    mcp = check_mcp_endpoint(args.mcp_url, bearer, args.timeout_s)
+    dash = check_dashboard_endpoint(args.dashboard_url, signing_secret, args.expected_public_url, timeout_s=args.timeout_s)
+    ch = check_change_hermes_target(args.repo, args.expect_host, args.skip_host_match, args.allow_env_override)
+
+    unverifiable = bool(mcp.get("unverifiable") or dash.get("unverifiable"))
+    ok = bool(mcp["ok"] and dash["ok"] and ch["ok"])
+    print(json.dumps({"ok": ok, "mcp": mcp, "dashboard": dash, "change_hermes": ch}, indent=2, sort_keys=True))
+    if unverifiable:
+        return 2
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

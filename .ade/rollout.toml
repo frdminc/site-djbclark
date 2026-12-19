@@ -1,0 +1,373 @@
+# .ade/rollout.toml for frdminc/site-djbclark: Hermes migration bigmac -> vps-hub (2026-12-19).
+# Owned by site-djbclark lead; validated with:
+#   ~/src/djbclark-ade/bin/ade-rollout-check --repo /path/to/site-djbclark --json
+#
+# Environment variables referenced by `run` strings (never `<placeholder>` syntax):
+#   $RUN               private mode-0700 sibling run directory directly under [run].base
+#   $RUN_ID            unique run identifier shared across all baseline/target/receipt captures
+#   $PG_DUMP_SHA256    SHA-256 of the exported LiteLLM custom-format pg_dump snapshot
+#   $GIT_BUNDLE_PATH   path to the Layer-1 immutable ~/.hermes git bundle (digested directly)
+#   $GIT_SNAPSHOT_TAR  path to the Layer-1 immutable ~/.hermes/.git snapshot tarball
+#   $CUTOVER_STARTED_AT_UTC ISO-8601 UTC activation timestamp recorded when target holds are released
+#   $BIGMAC_BASELINE   path to the day-of bigmac baseline JSON copied into $RUN
+#   $MAC_BASELINE      path to the day-of mac baseline JSON copied into $RUN
+#   $VPS_BASELINE      path to the day-of vps-hub baseline JSON in $RUN
+#
+# Target contract summary:
+#   - Three first-class hosts: vps-hub (order 1, remote, nixos), bigmac (order 2, local, macos),
+#     mac (order 3, local, macos — Mac LiteLLM grok-sub consumer + xAI single-refresher guard).
+#   - NixOS system units (User=djbclark, Group=users, HOME=/home/djbclark,
+#     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/agent-session-bus/bus, TZ=America/New_York on
+#     gateway/dashboard/mcp/cron/helper units while keeping vps-hub system UTC, HELD until cutover):
+#     hermes-gateway.service, hermes-dashboard.service, hermes-mcp-bridge.service
+#     (ADE MCP owner contract: systemd:hermes-mcp-bridge.service), hermes-mcp-auth.service,
+#     xai-oauth-bridge.service, xai-oauth-auth.service, signal-cli-hermes.service,
+#     hermes-memory-journal.service + .timer (OnActiveSec=1s, OnUnitActiveSec=5min; sole journal owner),
+#     hermes-gateway-fork-invariants.service + .timer (6h oneshot replacing ac5b83ee2df8),
+#     litellm.service, litellm-postgres.service (127.0.0.1:5433 DB litellm),
+#     basic-memory-mcp.service, arxiv-mcp.service, paper-search-mcp.service,
+#     firecrawl-router-open.service, sipb-llms-proxy.service, hermes-bot-screen.service.
+#   - G1 Two-Layer Rule: Layer 1 preserves an immutable exact source-state snapshot/bundle of
+#     bigmac ~/.hermes (.git, porcelain, content digests, ignored files); Layer 2 derives the
+#     active vps-hub tree through an enumerated platform_transforms manifest (Bailian symlinks,
+#     config/cron/.env, and named Linux script ports). Nested hermes-agent handled separately.
+#   - Pre-existing vps-hub Tailscale Serve routes (:443 -> 127.0.0.1:8642, :7263 -> 127.0.0.1:7263)
+#     preserved untouched; Hermes Funnel uses permanent :8443 /hermes-mcp/mcp only.
+#   - HERMES_MCP_TOKEN transferred mac broker -> vps-hub broker over operator-initiated Mac->vps
+#     SSH non-printing pipe with in-child digest equality check (bigmac Keychain untouched).
+#   - HERMES_DASHBOARD_BASIC_AUTH_SECRET is the base64 48-byte session-cookie signing key (not the
+#     login password); config.yaml preserves dashboard.basic_auth.username + exact scrypt hash.
+
+schema = 1
+project = "hermes-migration"
+repo = "frdminc/site-djbclark"
+runbook = "docs/hermes-migration-runbook.md"
+lessons = "docs/hermes-migration-lessons.md"
+
+[hold]
+auto_lift = false
+
+[[hold.conditions]]
+id = "reviewed"
+describe = "This hook, docs/hermes-migration-runbook.md, and all seven bin/ helpers pass ade-rollout-check (exit 0) and receive independent adversary APPROVE on the exact site-djbclark commit SHA."
+
+[[hold.conditions]]
+id = "pushed-head"
+describe = "The preparatory NixOS configuration staging Hermes, LiteLLM PostgreSQL :5433, host-local dependencies, Linux Bot Screen, and packaged Nix interpreters on vps-hub (gateway, xAI refresher, and Signal daemon HELD) is merged on master and promoted to origin/deploy-vps-hub; deploy uses that pushed head only (never a local nixos-rebuild)."
+
+[[hold.conditions]]
+id = "fork15-sequenced"
+describe = "Sequenced with the Paseo Fork 15 rollout so no vps-hub, bigmac, or mac Paseo daemon restart overlaps this migration window; Paseo provider toggles never restart the Paseo daemon."
+
+[[hold.conditions]]
+id = "djbclark-ade-pins"
+describe = "The djbclark-ade PR flipping [lead_launch].hosts, mcp-registry hermes hosts, and Codex modify_merge.py non-transport key preservation (keeping default_tools_approval_mode) is reviewed and ready to merge at the cutover hard flip."
+
+[[hold.conditions]]
+id = "xai-single-refresher-ready"
+describe = "Both bigmac and mac ~/.litellm/config.yaml grok-sub routes targeting http://100.82.208.87:14012/v1 (Bearer XAI_OAUTH_BRIDGE_TOKEN) are reviewed and staged, and HERMES_MCP_TOKEN / HERMES_DASHBOARD_BASIC_AUTH_SECRET / XAI_OAUTH_BRIDGE_TOKEN declarations + adopted-vault broker adds are ready."
+
+[[hold.conditions]]
+id = "site-private-memory-reconciled"
+describe = "HOLD OPEN for target copy/integration/reindex: Bound strictly to cleared site-private-djbclark union commit 58cffb982051ade6a56172d3f244b6cf49cf6d57 (tree 88829d69ef5fd0b5556ab685bb181182c9e5f74a) verified by basic-memory-58cffb9-independent-verification.json (sha256:610fff57ae6c23ff2fc3ba4c8010c7d4eb41652647a4dc6fc4822bba48858d06). Superseded candidates 033dfd42c21dc6f85caa36ff3d435d368f808575 and fb89db9 are REJECTED. Receipt MUST carry commit, tree, and per-artifact digests matching the 11-artifact sealed set stored in durable migration state (rejecting BOTH archived AND live worktree paths). Target Basic Memory copy, integration, and reindex stay strictly HELD until external-state staging is explicitly opened."
+
+[[hold.conditions]]
+id = "s1-adapter-ready"
+describe = "The held S1 Hermes source adapter migration (bigmac com.djbclark.s1-ingest as single S1 store/writer, roles/site_agents site_agents_s1_ingest_hermes_source_mode=remote + site_agents_s1_ingest_hermes_source_host=vps-hub rendered into s1-ingest.plist ProgramArguments for bin/s1_cycle.py -> s1_hermes.py sink --remote-ssh vps-hub preserving literal source_uri file:///Users/djbclark/.hermes/state.db with zero SQLite-over-network, zero local fallback on failure, and owner-gated rollback to local) and bin/change-hermes forced-command gate on vps-hub are reviewed and ready."
+
+[[hold.conditions]]
+id = "mac-side-schedules-provisioned"
+describe = "Standalone Mac launchd schedules for Mac-side monitoring/bridge jobs (d57379d219a6, 32b6ee6385da, 55e1cc2744a4, 27f41da1b93a, 9d3c911fc0c5 Shortwave bridge, a5a1d18b8389, aba7fec8f5f8, 686a1823ce6d, 9af9aeff6a7f, 7815f71831f5) are provisioned and verified outside the retired bigmac Hermes gateway before Phase 6 retirement."
+
+[run]
+base = "~/.local/state/hermes-migration-rollout"
+
+[quiet]
+max_age_minutes = 15
+listing = ["paseo", "ls", "-g", "--background", "--json"]
+pass_line = "QUIET PASS"
+override_line = "QUIET OVERRIDE"
+override = "dialog"
+
+[approvals]
+apply = "fresh-dialog"
+console_confirmation = "all"
+operator_channels = ["question-card"]
+secrets = [
+  "HERMES_MCP_TOKEN",
+  "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+  "XAI_OAUTH_BRIDGE_TOKEN",
+  "LITELLM_MASTER_KEY",
+  "LITELLM_SALT_KEY",
+  "CLINE_PASS_KEY_2_TE",
+  "CLINE_API_KEY",
+  "TELEGRAM_BOT_TOKEN",
+  "DISCORD_BOT_TOKEN",
+  "SPOTIFY_CLIENT_ID",
+  "SPOTIFY_CLIENT_SECRET",
+  "CLOUDFLARE_HERMES_OPERATOR_TOKEN",
+  "DEEPSEEK_API_KEY",
+  "GROQ_HERMES_API_KEY",
+  "OPENROUTER_API_KEY",
+  "JINA_API_KEY",
+  "MCP_BEZALEL_API_KEY",
+]
+
+[[hosts]]
+name = "vps-hub"
+platform = "nixos"
+role = "remote"
+order = 1
+access = "Paseo remote daemon on vps-hub; root apply via ssh vps-hub-root systemctl start nixos-upgrade"
+service_account = "djbclark"
+data_root = "/home/djbclark/.hermes"
+install_paths = [
+  "origin/deploy-vps-hub branch of frdminc/site-djbclark",
+  "/home/djbclark/.hermes/hermes-agent",
+]
+rollback_copy = "recorded previous deploy-vps-hub promotion SHA, atomically renamed pre-cutover /home/djbclark/.hermes backup, immutable Layer-1 source snapshot/bundle, preserved LiteLLM PostgreSQL :5433 clone, and pre-existing Tailscale Serve :443/:7263"
+service = "hermes-gateway.service"
+kill_mode = "control-group"
+quiet_override = "operator-message"
+# Phase 3 apply keeps hermes-gateway, xai-oauth-bridge/auth, and signal-cli-hermes HELD.
+# Cutover (post) runs an explicit two-phase gateway-ready wait with --expect-tz America/New_York.
+readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --capture --allow-stopped > "$RUN/ready-before.json"', run = 'bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --mode held-staged --hold-file /var/lib/hermes-migration/gateway.hold --xai-hold-file /var/lib/hermes-migration/xai-refresher.hold --require-unit hermes-dashboard.service --require-unit hermes-mcp-bridge.service --require-unit hermes-mcp-auth.service --require-unit litellm.service --require-unit litellm-postgres.service --require-stopped-unit xai-oauth-bridge.service --require-stopped-unit xai-oauth-auth.service --require-stopped-unit signal-cli-hermes.service --before "$RUN/ready-before.json" > "$RUN/ready-after.json"', rollback_capture = 'bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --capture --allow-stopped > "$RUN/ready-rollback-before.json"', rollback_run = 'bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --mode held-staged --hold-file /var/lib/hermes-migration/gateway.hold --xai-hold-file /var/lib/hermes-migration/xai-refresher.hold --require-stopped-unit xai-oauth-bridge.service --require-stopped-unit xai-oauth-auth.service --require-stopped-unit signal-cli-hermes.service --before "$RUN/ready-rollback-before.json" > "$RUN/ready-rollback-after.json"' }
+
+[[hosts]]
+name = "bigmac"
+platform = "macos"
+role = "local"
+order = 2
+access = "Physical Terminal / tmux console on bigmac (no vps-hub->Mac SSH by design)"
+service_account = "djbclark"
+data_root = "~/.hermes"
+install_paths = [
+  "~/Library/LaunchAgents/com.stayturgid.hermes-gateway.plist",
+  "~/Library/LaunchAgents/com.djbclark.hermes-dashboard.plist",
+  "~/Library/LaunchAgents/com.djbclark.hermes-mcp-bridge.plist",
+  "~/Library/LaunchAgents/com.djbclark.hermes-mcp-auth.plist",
+  "~/Library/LaunchAgents/com.djbclark.hermes-memory-journal.plist",
+  "~/Library/LaunchAgents/ai.hermes.signal-cli.plist",
+  "~/Library/LaunchAgents/com.djbclark.xai-oauth-bridge.plist",
+  "~/.litellm/config.yaml",
+]
+rollback_copy = "bigmac launchd plists booted out and launchctl-disabled at cutover-stop-source for reboot safety (reversible via launchctl enable + bootstrap), parked as *.plist.disabled only post-soak (never deleted); ~/.hermes + bigmac LiteLLM PostgreSQL :5433 + bigmac Basic Memory + bigmac Keychain hermes-mcp-bearer preserved intact; saner-mcp and claude-mcp never stopped"
+readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'bin/hermes-wait-ready --platform launchd --label com.stayturgid.hermes-gateway --capture > "$RUN/ready-before.json"', run = 'bin/hermes-wait-ready --platform launchd --label com.stayturgid.hermes-gateway --before "$RUN/ready-before.json" > "$RUN/ready-after.json"', rollback_capture = 'bin/hermes-wait-ready --platform launchd --label com.stayturgid.hermes-gateway --capture --allow-stopped > "$RUN/ready-rollback-before.json"', rollback_run = 'bin/hermes-wait-ready --platform launchd --label com.stayturgid.hermes-gateway --before "$RUN/ready-rollback-before.json" > "$RUN/ready-rollback-after.json"' }
+
+[[hosts]]
+name = "mac"
+platform = "macos"
+role = "local"
+order = 3
+access = "Physical Terminal / tmux console on mac (no vps-hub->Mac SSH by design)"
+service_account = "djbclark"
+data_root = "~/.litellm"
+install_paths = [
+  "~/.litellm/config.yaml",
+  "~/Library/LaunchAgents/com.djbclark.litellm.plist",
+  "~/Library/LaunchAgents/com.djbclark.xai-oauth-bridge.plist",
+]
+rollback_copy = "pre-cutover ~/.litellm/config.yaml snapshot and preserved xai-oauth-bridge plist; Hermes itself already retired on mac"
+readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'bin/hermes-wait-ready --platform launchd --label com.djbclark.litellm --capture --allow-stopped > "$RUN/ready-mac-before.json"', run = 'bin/hermes-wait-ready --platform launchd --label com.djbclark.litellm --mode litellm-ready --before "$RUN/ready-mac-before.json" > "$RUN/ready-mac-after.json"', rollback_capture = 'bin/hermes-wait-ready --platform launchd --label com.djbclark.litellm --capture --allow-stopped > "$RUN/ready-mac-rollback-before.json"', rollback_run = 'bin/hermes-wait-ready --platform launchd --label com.djbclark.litellm --mode litellm-ready --before "$RUN/ready-mac-rollback-before.json" > "$RUN/ready-mac-rollback-after.json"' }
+
+[[checks]]
+id = "baseline"
+phase = "baseline"
+platforms = ["nixos", "macos"]
+run = 'bin/hermes-migrate-baseline --json --run-id "$RUN_ID" --pg-dump-sha256 "$PG_DUMP_SHA256" --git-bundle-path "$GIT_BUNDLE_PATH" --git-snapshot-tar "$GIT_SNAPSHOT_TAR" > "$RUN/baseline.json"'
+describe = "Read-only day-of schema-v4 baseline on vps-hub, bigmac, and mac bound to $RUN_ID, $PG_DUMP_SHA256, $GIT_BUNDLE_PATH, and $GIT_SNAPSHOT_TAR: whole-tree ~/.hermes manifest with closed top-level exclusion allowlist, top-level ~/.hermes/.git worktree (HEAD/remote/porcelain/index/refs/fsck + recursive .git internal manifest covering index, ALL loose/packed/unreachable objects, ALL reflogs, refs, redacted config, and immutable snapshot tar receipt), deep auth.json (including credential_pool & suppressed_sources), full allowlist-sanitized config.yaml (including scrypt password_hash SHA-256), all 36 cron jobs + interpreter/tool dependencies, live sudo-secretspec broker presence booleans, recursive sensitive-file mode scan (~/.hermes, Signal, Basic Memory DB/WAL/SHM, Bailian), ALL SQLite DBs, LiteLLM PostgreSQL :5433 (102 tables + all-table & selected non-secret row counts + dump_sha256), Basic Memory + ~/kb/md + ~/hermes-memory, arXiv papers, skill-everywhere resolving skills, Bailian + bl CLI, Paseo Hermes provider + unmanaged com.nousresearch.hermes.runtime.*, xAI refresher (200 vs 502 + all xAI-capable processes), /proc/<MainPID>/environ TZ + host_timezone, listeners_probe_ok, and Tailscale Serve :443/:7263."
+on_fail = "hold"
+
+[[checks]]
+id = "refresher-owner"
+phase = "baseline"
+platforms = ["nixos", "macos"]
+run = 'bin/xai-oauth-refresher-owner --bigmac-baseline "$BIGMAC_BASELINE" --mac-baseline "$MAC_BASELINE" --vps-hub-baseline "$VPS_BASELINE" --expect bigmac'
+describe = "Read-only THREE-HOST single-refresher check across bigmac, mac, and vps-hub: proves bigmac is the sole functional (HTTP 200 + auth.json) xAI owner, explicitly records mac's broken running HTTP 502 bridge (neither ignored nor falsely called split-brain), and confirms zero xAI bridge or xAI-capable processes on vps-hub (exit 0 pass, 1 conflict, 2 unverifiable)."
+on_fail = "hold"
+
+[[checks]]
+id = "drain"
+phase = "drain"
+hosts = ["vps-hub", "bigmac"]
+run = "bin/hermes-migrate-drain"
+describe = "Read-only drain check on vps-hub and bigmac: fails closed (exit 2) if hermes_home missing; checks change-hermes lock, pending restart request, mtime across all *.db / *.db-wal / *.db-shm files, active SQLite rows, and active CLI/python Hermes turns."
+on_fail = "hold"
+
+[[checks]]
+id = "drain-mac"
+phase = "drain"
+hosts = ["mac"]
+run = "bin/hermes-migrate-drain --allow-absent"
+describe = "Read-only drain check on mac (LiteLLM consumer host where ~/.hermes is retired/absent)."
+on_fail = "hold"
+
+[[checks]]
+id = "deploy-vps-hub"
+phase = "apply"
+hosts = ["vps-hub"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Stage vps-hub with gateway, xAI refresher, and signal-cli-hermes HELD and vps-hub Paseo Hermes provider explicitly enabled=false: (1) preserve Layer-1 immutable exact source-state snapshot/bundle of bigmac ~/.hermes; derive Layer-2 active staging tree via enumerated platform_transforms manifest (Bailian symlinks, config.yaml with HERMES_DASHBOARD_PUBLIC_URL=http://100.82.208.87:9119 & exact scrypt password_hash, non-secret .env omitting stale CLINE_PASS_KEY_2_TE, adapted 36-job cron/jobs.json, rewritten Linux scripts with packaged Nix interpreters); harden sensitive files/backups to 0600; (2) perform BOTH SecretSpec steps: tracked manifest declarations + approved broker `add` into adopted vps-hub vault (`HERMES_MCP_TOKEN` transferred mac broker -> vps-hub broker over operator-initiated Mac->vps SSH non-printing pipe with in-child SHA-256 check; `HERMES_DASHBOARD_BASIC_AUTH_SECRET` 48B signing key; `XAI_OAUTH_BRIDGE_TOKEN`; `LITELLM_MASTER_KEY` & unchanged `LITELLM_SALT_KEY`); (3) provision NixOS LiteLLM PostgreSQL :5433 and restore protected 0600 custom-format pg_dump in a single transaction into verified empty DB before starting vps-hub LiteLLM; (4) verify site-private-djbclark owner has completed union reconciliation of ~/ops/site-private-djbclark/memory, then clone ~/.basic-memory via SQLite backup API (0700 dir, 0600 memory.db/WAL/SHM), move all 11 project paths via Basic Memory's supported move/reconcile path, copy ~/kb/md + ~/hermes-memory + agent-memory dirs + ~/.local/share/arxiv-papers, reindex/doctor/lookup; (5) sync owning skill repos and run supported ADE `skill-everywhere` relink (retiring/repairing 18 broken source links); transfer ~/.bailian (0700 dir, 0600 config.json) + install compatible `bl` CLI; (6) deploy pushed deploy-vps-hub head via ssh vps-hub-root systemctl start nixos-upgrade and verify held-staged readiness."
+on_fail = "rollback"
+
+[[checks]]
+id = "restore-tool-compatibility"
+phase = "verify"
+hosts = ["vps-hub"]
+run = '''python3 -c 'import re, subprocess, sys; version = subprocess.check_output(["pg_restore", "--version"], text=True).strip(); print(version); sys.exit(0 if re.fullmatch(r"pg_restore \(PostgreSQL\) 18(?:\.[0-9]+)+(?: .*)?", version) else 1)' '''
+describe = "Before the first PostgreSQL restore, verify that the pg_restore on the vps-hub restore account PATH is compatible with the source pg_dump 18 archive."
+on_fail = "hold"
+
+[[checks]]
+id = "parity"
+phase = "verify"
+hosts = ["vps-hub"]
+run = 'bin/hermes-migrate-parity --baseline "$BIGMAC_BASELINE" --target "$RUN/vps-post-apply-baseline.json" --platform-transforms "$RUN/platform-transforms.json" --external-inventory "$RUN/external-state-pre.json" --post-external-inventory "$RUN/external-state-post.json" --stage staged --expect-tz America/New_York --expect-cron-count 36 --require-bot-screen --mcp-test-output "$RUN/vps-mcp-test.txt"'
+describe = "Read-only fail-closed schema-v4 parity check on staged vps-hub: required-source-surface preflight (refuses empty tree_manifest or vacuous all-absent source), whole-tree manifest (missing AND unenumerated extra target files fail; top-level anchored exclusions + exclusion_allowlist equality), G1 two-layer .git (HEAD/remote/refs/index_sha256/objects/fsck/bundle + nested hermes-agent clean & remote) + machine-checked platform_transforms (before_sha256/after_sha256/kind; never arbitrary bytes), recursive 0600/0700 hardening, live broker presence booleans (B5), allowlist-sanitized config.yaml + deep auth.json + 36/36 4-axis cron classification (1ccb235e9d50 disabled) + NixOS interpreters/plocate, ALL 19 declarative NixOS units LoadState==loaded + User=djbclark, /proc/<MainPID>/environ TZ, non-vacuous listeners (9119 tailnet-only; 5433/4000/8890/18790/18791/18796/18800/18802/18805 loopback-only; 14011/14012/18765 HELD; staging MCP ask_hermes disabled/unexposed until cutover), pre-existing Tailscale Serve :443/:7263 preserved, vps-hub Paseo Hermes provider explicit enabled=false + zero unmanaged runtime jobs, zero split-brain S1 scheduler, exact snapshot parity for ALL ~/.hermes SQLite DBs + Basic Memory memory.db tables/rows/backups/input-tree manifests + LiteLLM PG :5433 dump_sha256 & all-table/selected row counts, external-state.json v2 pre/post diff, arXiv + skill-everywhere + Bailian/bl, Path (a) Bot Screen, hermes mcp test tool counts, and host/freshness/run_id evidence binding. Exit 1: rollback; exit 2: hold."
+on_fail = "rollback"
+
+[[checks]]
+id = "endpoints"
+phase = "verify"
+hosts = ["vps-hub"]
+run = "bin/hermes-migrate-endpoints --skip-host-match"
+describe = "Read-only staged endpoint verification (no-redirect HTTP, transient errors exit 2): Hermes MCP at https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp refuses unauth (401/403) and passes authenticated initialize + tools/list ONLY (NEVER ask_hermes pre-cutover to prevent premature xai-oauth refresh); dashboard http://100.82.208.87:9119 /api/status proves auth_required=true, auth_providers=[basic,nous], auth_flows=[cookie,native_pkce], nous_session_valid, /api/sessions rejects unauth (401/403), HERMES_DASHBOARD_BASIC_AUTH_SECRET validates as base64 >=48B signing key, Nous OAuth redirect_uri targets http://100.82.208.87:9119 (manual UI login/callback receipt recorded separately); change-hermes executable + broker ready. Exit 1: rollback; exit 2: hold."
+on_fail = "rollback"
+
+[[checks]]
+id = "out-of-scope-stay"
+phase = "verify"
+hosts = ["bigmac"]
+run = 'bin/hermes-migrate-baseline --json --only saner-mcp,claude-mcp --compare "$RUN/baseline.json"'
+describe = "Read-only non-vacuous check (B9): out-of-scope saner-mcp and claude-mcp launchd labels exist, probe_ok==true, running==true, and PID unchanged on bigmac; they are never stopped by this migration."
+on_fail = "hold"
+
+[[checks]]
+id = "bigmac-untouched"
+phase = "verify"
+hosts = ["bigmac", "mac"]
+run = 'bin/hermes-migrate-baseline --json --compare "$RUN/baseline.json"'
+describe = "Read-only proof that bigmac and mac remained untouched through vps-hub apply and staging verification."
+on_fail = "hold"
+
+[[checks]]
+id = "cutover-stop-source"
+phase = "post"
+hosts = ["bigmac", "mac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Cutover step A (MUST run before final-drain): (1) re-scan all 4 hosts for Hermes MCP URL holders and pinned HERMES_HOST/CHANGE_HERMES_SSH/HERMES_HOME overrides; (2) disable bigmac Paseo Hermes provider explicitly (no Paseo daemon restart) and bootout+disable every com.nousresearch.hermes.runtime.* job; (3) `launchctl bootout` AND `launchctl disable` (reversible; keep .plist files on disk for rollback so a reboot during soak cannot resurrect them!) EVERY old Hermes/S1/Signal/xAI writer on bigmac (gateway including cron 1ccb235e9d50, xai-oauth-bridge, hermes-mcp-bridge, hermes-mcp-auth, hermes-dashboard, com.djbclark.hermes-memory-journal, ai.hermes.signal-cli, com.djbclark.s1-ingest; leave saner-mcp, claude-mcp & unrelated S1 producers running) AND bootout+disable com.djbclark.xai-oauth-bridge on mac."
+on_fail = "rollback"
+
+[[checks]]
+id = "final-drain"
+phase = "post"
+hosts = ["bigmac"]
+run = "bin/hermes-migrate-drain --mode final-cutover"
+describe = "Cutover step B (mandatory read-only gate AFTER cutover-stop-source and BEFORE any WAL checkpoint or copy): rejects any --skip-*/--allow-absent flags; proves every bigmac writer label is booted out (loaded-idle fails!), bigmac Paseo provider is explicit enabled=false, zero com.nousresearch.hermes.runtime.* jobs exist, zero Hermes/writer processes or listeners (9119/14011/18765/18790/18791) remain, both memory-journal schedulers (cron 1ccb235e9d50 + launchd) are stopped, and DB/WAL/SHM are quiet. Probe error -> exit 2 hold."
+on_fail = "hold"
+
+[[checks]]
+id = "cutover-final-copy"
+phase = "post"
+hosts = ["vps-hub", "bigmac", "mac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Cutover step C1 (runs ONLY after cutover-stop-source + final-drain pass; holds remain ON): (1) capture fresh post-stop `$RUN/bigmac-final-baseline.json`, `$RUN/mac-after.json` (all bound to `$RUN_ID`), and vps-hub pre-cutover readiness (`bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --capture --allow-stopped > \"$RUN/ready-cutover-before.json\"`), transporting Mac snapshots to vps-hub via operator-initiated Mac->vps SSH (mode 0600); (2) run SQLite WAL checkpoint + `.backup` on ALL authoritative SQLite DBs AND Phase-5 final-delta refresh for ALL external stores (fresh consistent PG :5433 dump/restore with matching dump_sha256, fresh Basic Memory SQLite backup + backup-*/input-tree manifests, Bailian/arXiv/skill-everywhere, ~/.local/share/signal-cli 0700/0600, and ~/.local/state/hermes-context-watch/alerted.json), refresh Layer-1 immutable .git tar+bundle snapshot + Layer-2 machine-checked platform_transforms (disabling duplicate cron 1ccb235e9d50 and keeping vps-hub Paseo Hermes provider explicitly enabled=false at ALL stages), atomically rename pre-existing stale vps-hub ~/.hermes, harden sensitive modes (0600/0700), and capture sealed `$RUN/vps-pre-release-baseline.json` + `$RUN/external-state-pre-release.json`."
+on_fail = "rollback"
+
+[[checks]]
+id = "parity-pre-release"
+phase = "post"
+hosts = ["vps-hub"]
+run = 'bin/hermes-migrate-parity --baseline "$RUN/bigmac-final-baseline.json" --target "$RUN/vps-pre-release-baseline.json" --platform-transforms "$RUN/platform-transforms.json" --external-inventory "$RUN/external-state-pre.json" --post-external-inventory "$RUN/external-state-pre-release.json" --stage pre-release --expect-tz America/New_York --expect-cron-count 36'
+describe = "Cutover step C2 (mandatory read-only executable pre-release gate AFTER cutover-final-copy and BEFORE releasing holds; rejects any --skip-*/--allow-* bypass flag with exit 2): verifies exact pre-release SQLite/Basic Memory/PG snapshot parity, recursive .git internal manifest, machine-checked transforms, canonical sealed external-state v2, 36/36 classified cron jobs, and all 6 held units stopped."
+on_fail = "rollback"
+
+[[checks]]
+id = "cutover-copy-start"
+phase = "post"
+hosts = ["vps-hub", "bigmac", "mac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Cutover step C3 (runs ONLY after parity-pre-release passes): (1) flip `site_hermes_host: vps-hub` in inventory/group_vars/all.yml BEFORE target activation (keeping bigmac Ansible retirement HELD until Phase 6); (2) release vps-hub holds and start hermes-gateway.service, xai-oauth-bridge.service, xai-oauth-auth.service, signal-cli-hermes.service (127.0.0.1:18765; Signal platform disabled), hermes-memory-journal.timer (OnActiveSec=1s, OnUnitActiveSec=5min; sole journal owner), and hermes-gateway-fork-invariants.timer; (3) run explicit two-phase gateway-ready wait (`bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --mode gateway-ready --expect-tz America/New_York --run-id \"$RUN_ID\" --before \"$RUN/ready-cutover-before.json\" > \"$RUN/ready-cutover-after.json\"`), derive CUTOVER_STARTED_AT_UTC from the sealed result, verify deployed-path `bin/change-hermes --check` locally on vps-hub AND remotely from both Macs through forced-command gate (WITHOUT --skip-host-match), run first post-ownership-flip default-provider ask_hermes smoke; (4) repoint BOTH bigmac and mac ~/.litellm/config.yaml grok-sub routes from 127.0.0.1:14011/v1 to http://100.82.208.87:14012/v1 (Bearer XAI_OAUTH_BRIDGE_TOKEN) and restart/reload both LiteLLM proxies; (5) keep com.djbclark.s1-ingest stopped, derive DRAINED_S1_CHECKPOINT from the sealed bigmac final baseline, and on bigmac run bin/s1_hermes.py sink --remote-ssh vps-hub --include-boundary --emit-receipt \"$RUN/s1-boundary-receipt.json\" --run-id \"$RUN_ID\" --drained-checkpoint-id \"$DRAINED_S1_CHECKPOINT\" --cutover-started-at-utc \"$CUTOVER_STARTED_AT_UTC\" after a real post-readiness event; transfer the sealed receipt to vps-hub; (6) verify per-route Funnel probes independently (`bin/funnel_probe.sh hermes-mcp`, `saner-mcp`, `claude-mcp`), atomically update all 4-host B11 MCP clients (mac Claude headersHelper, mac Codex http_headers_helper, bigmac Codex adding http_headers_helper while preserving default_tools_approval_mode, site-djbclark callers, merge djbclark-ade host-pin PR), verify zero remaining bigmac URLs/env pins + authenticated bigmac Codex MCP initialize/tools/list; (7) capture fresh `$RUN/vps-after.json`, `$RUN/bigmac-after.json`, `$RUN/mac-after.json`, canonically sealed `$RUN/external-state-post.json`, `$RUN/vps-doctor.json`, `$RUN/vps-mcp-test.txt`, and canonically sealed `$RUN/cron-receipts.json` (keyed by job@execution_host), plus exact Shortwave receiver delivery-set evidence from two authenticated recurring transfers, with the final target capture taken after all receipts. Record operator manual dashboard UI login + Nous OAuth callback receipt (vps-hub Paseo Hermes provider stays explicitly enabled=false)."
+on_fail = "rollback"
+
+[[checks]]
+id = "parity-post-cutover"
+phase = "post"
+hosts = ["vps-hub"]
+run = 'bin/hermes-migrate-parity --baseline "$RUN/bigmac-final-baseline.json" --target "$RUN/vps-after.json" --platform-transforms "$RUN/platform-transforms.json" --external-inventory "$RUN/external-state-pre.json" --post-external-inventory "$RUN/external-state-post.json" --doctor-json "$RUN/vps-doctor.json" --mcp-test-output "$RUN/vps-mcp-test.txt" --shortwave-delivery-receipts "$RUN/shortwave/delivery-set.json" --activation-evidence "$RUN/ready-cutover-after.json" --pre-release-target "$RUN/vps-pre-release-baseline.json" --s1-receipt "$RUN/s1-boundary-receipt.json" --cron-receipts "$RUN/cron-receipts.json" --cutover-started-at-utc "$CUTOVER_STARTED_AT_UTC" --stage post-cutover --expect-tz America/New_York --expect-cron-count 36'
+describe = "Cutover step C4 (mandatory read-only executable post-cutover gate; rejects any --skip-*/--allow-* bypass flag with exit 2): verifies active gateway + replacement timers, target host_timezone==UTC, Paseo provider disabled, doctor green/red split, MCP tool counts, two distinct verified Shortwave receiver activations with baseline-red source collection, canonically sealed external-state v2 + S1 boundary receipt + typed (job, execution_host) cron receipts."
+on_fail = "rollback"
+
+[[checks]]
+id = "resume-s1-ingest"
+phase = "post"
+hosts = ["bigmac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "After parity-post-cutover passes, render and apply roles/site_agents with remote Hermes mode and vps-hub as source, then re-enable and resume the sole S1 scheduler on bigmac."
+on_fail = "hold"
+
+[[checks]]
+id = "litellm-gate"
+phase = "post"
+hosts = ["bigmac", "mac"]
+run = 'bin/litellm-gate-check --litellm-config ~/.litellm/config.yaml --bigmac-baseline "$RUN/bigmac-after.json" --mac-baseline "$RUN/mac-after.json" --vps-hub-baseline "$RUN/vps-after.json"'
+describe = "Read-only, run on BOTH bigmac and mac after cutover: verifies local xai-oauth-bridge is stopped, structurally parsed grok-sub route targets http://100.82.208.87:14012/v1 with zero remaining 127.0.0.1:14011 grok-sub routes, unauth refused (401/403), Bearer XAI_OAUTH_BRIDGE_TOKEN succeeds on /v1/models AND one real tiny authenticated inference passes from both Macs, and 3-host refresher-owner names vps-hub only with zero non-vps bridge or xAI-capable processes."
+on_fail = "rollback"
+
+[[checks]]
+id = "disable-bigmac"
+phase = "post"
+hosts = ["bigmac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Only after cutover, litellm-gate on BOTH bigmac and mac, B11 client proof, deployed-path change-hermes proof, manual dashboard login receipt, and agreed soak pass: coordinate with Mac ops lead to re-apply roles/site_agents and roles/watchdogd on bigmac and mac (with site_hermes_host already flipped to vps-hub at cutover) so bigmac Hermes launchd jobs (including ai.hermes.signal-cli and com.djbclark.hermes-memory-journal) are disabled and parked as *.plist.disabled while retaining Mac-side monitoring schedules (d57379d219a6, 32b6ee6385da, 55e1cc2744a4, 27f41da1b93a, Orca/agent-stats/session-watch, and Shortwave bridge 9d3c911fc0c5) and bigmac Tailscale heal via watchdogd_is_mac_funnel_host. Keep ~/.hermes, bigmac LiteLLM PG :5433, bigmac Basic Memory, and bigmac Keychain intact as rollback copy and leave saner-mcp and claude-mcp running untouched."
+on_fail = "stop"
+
+[[checks]]
+id = "rollback-stop-vps"
+phase = "rollback"
+hosts = ["vps-hub"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Rollback step A (MUST run before rollback-vps-drain): keep vps-hub Paseo Hermes provider explicitly enabled=false (no daemon restart); re-create gateway.hold and xai-refresher.hold; stop hermes-gateway.service, hermes-dashboard.service, hermes-mcp-bridge.service, hermes-mcp-auth.service, xai-oauth-bridge.service, xai-oauth-auth.service, signal-cli-hermes.service, hermes-memory-journal.timer, and hermes-gateway-fork-invariants.timer (stop VPS LiteLLM writes while preserving the PostgreSQL :5433 clone)."
+on_fail = "stop"
+
+[[checks]]
+id = "rollback-vps-drain"
+phase = "rollback"
+hosts = ["vps-hub"]
+run = "bin/hermes-migrate-drain --mode rollback-vps"
+describe = "Rollback step B (mandatory read-only gate AFTER rollback-stop-vps and BEFORE any bigmac restart): rejects --skip-*/--allow-absent; proves all vps-hub Hermes/dashboard/MCP/xAI/Signal/journal/invariants units, Paseo provider, processes, and listeners (9119/14011/14012/18765/18790/18791) are stopped/inactive."
+on_fail = "stop"
+
+[[checks]]
+id = "rollback-vps-hub"
+phase = "rollback"
+hosts = ["vps-hub"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Rollback step C (after rollback-vps-drain passes): capture rollback readiness state; restore recorded previous deploy-vps-hub SHA (or known-good NixOS generation path per docs/nixos-in-git.md); run ssh vps-hub-root systemctl start nixos-upgrade; wait via rollback_run (--mode held-staged); verify pre-existing Tailscale Serve :443/:7263 intact."
+on_fail = "stop"
+
+[[checks]]
+id = "rollback-restart-bigmac"
+phase = "rollback"
+hosts = ["bigmac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Only after rollback-vps-drain + rollback-vps-hub confirm zero Hermes writers, Signal daemon, or xAI refreshers on vps-hub: validate bigmac PostgreSQL :5433 and ~/.hermes rollback health; restore site_hermes_host: bigmac and revert roles/site_agents s1-ingest to `site_agents_s1_ingest_hermes_source_mode: local` / empty host; capture bigmac rollback readiness (--allow-stopped); `launchctl enable` AND `launchctl bootstrap` bigmac Hermes launchd jobs in reverse stop order (xai-oauth-bridge, signal-cli, mcp-bridge/auth, dashboard, gateway, memory-journal, s1-ingest); restore bigmac ~/.litellm/config.yaml grok-sub to local 127.0.0.1:14011/v1 and B11 client configs; run bigmac rollback_run (new PID + loop-tick socket returns 1); and verify 3-host bin/xai-oauth-refresher-owner --expect bigmac."
+on_fail = "stop"
+
+[[checks]]
+id = "rollback-mac"
+phase = "rollback"
+hosts = ["mac"]
+mutates = true
+approval = "fresh-dialog"
+describe = "Capture mac LiteLLM rollback readiness (--allow-stopped), restore pre-cutover mac ~/.litellm/config.yaml and mac Claude/Codex MCP client configs, wait via mac rollback_run (--mode litellm-ready), keep mac xai-oauth-bridge stopped, and verify 3-host bin/xai-oauth-refresher-owner --expect bigmac."
+on_fail = "stop"

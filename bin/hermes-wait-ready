@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Two-phase Hermes & LiteLLM readiness helper for .ade/rollout.toml (systemd + launchd).
+
+Hardened against B4, B8, B13, and C5:
+  - LoadState != 'loaded' for any expected systemd unit is exit 2 (unverifiable), NEVER 'cleanly inactive'.
+  - `--mode held-staged` checks BOTH gateway hold AND `--xai-hold-file` (default
+    /var/lib/hermes-migration/xai-refresher.hold), requires gateway and every `--require-stopped-unit`
+    (xai-oauth-bridge.service, xai-oauth-auth.service, signal-cli-hermes.service) to be loaded & NOT
+    running, and requires every `--require-unit` to be loaded, running, and NRestarts == 0.
+  - `--mode gateway-ready` reads effective process TZ from `/proc/<MainPID>/environ` (last TZ= wins;
+    never trusts unit Environment alone), requires new supervisor + zero restarts + Hermes's own
+    loop-tick UNIX socket answering b"1".
+  - `--mode litellm-ready` checks new supervisor + zero restarts + LiteLLM's published /health/liveliness
+    response body (never a bare TCP port probe).
+  - Launchd crash-loop detection checks BOTH `runs > before_runs + 1` AND non-zero `last_exit_code`
+    after a run increment (catches crash loops that completed before the first poll).
+  - Any unexpected subprocess/OS exception returns exit 2 (hold), never a traceback exit 1.
+
+Sets umask 077. Read-only.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import datetime as dt
+import json
+import os
+import socket
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA = 1
+DEFAULT_UNIT = "hermes-gateway.service"
+DEFAULT_LABEL = "com.stayturgid.hermes-gateway"
+DEFAULT_HOLD_FILE = "/var/lib/hermes-migration/gateway.hold"
+DEFAULT_XAI_HOLD_FILE = "/var/lib/hermes-migration/xai-refresher.hold"
+DEFAULT_LITELLM_HEALTH_URL = "http://127.0.0.1:4000/health/liveliness"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def detect_platform(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    return "launchd" if sys.platform == "darwin" else "systemd"
+
+
+def _run_argv(argv: list[str], timeout_s: float = 15.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _read_proc_environ_last_tz(pid: int) -> str | None:
+    """Read ONLY TZ= from /proc/<pid>/environ (last assignment wins; discard everything else)."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    tz: str | None = None
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(b"TZ="):
+            tz = entry[3:].decode("utf-8", errors="replace")
+    return tz
+
+
+def probe_loop_tick(hermes_home: Path, pid: int | None, timeout_s: float = 2.0) -> tuple[str | None, bool, str | None]:
+    if not pid or pid <= 0:
+        return None, False, "no-pid"
+    sock_path = hermes_home / "state" / f"gateway.loop-tick.{pid}.sock"
+    if not sock_path.exists():
+        return str(sock_path), False, "socket-missing"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            s.connect(str(sock_path))
+            data = s.recv(16)
+        if data == b"1":
+            return str(sock_path), True, None
+        return str(sock_path), False, f"unexpected-reply:{len(data)}B"
+    except OSError as exc:
+        return str(sock_path), False, f"socket-error:{type(exc).__name__}"
+
+
+def probe_litellm_liveliness(url: str, timeout_s: float = 2.0) -> tuple[bool, str | None]:
+    """Check LiteLLM's published readiness body without following redirects."""
+    req = urllib.request.Request(url, method="GET")
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            body = resp.read(256).decode("utf-8", errors="replace").strip()
+            if status == 200 and ("alive" in body.lower() or "healthy" in body.lower() or "ok" in body.lower()):
+                return True, None
+            return False, f"unexpected-http-{status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"http-{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, f"url-error:{type(exc).__name__}"
+
+
+def inspect_systemd_unit(unit: str) -> dict[str, Any]:
+    props = [
+        "LoadState", "ActiveState", "SubState", "Result",
+        "MainPID", "ExecMainStartTimestampMonotonic", "NRestarts", "Environment",
+    ]
+    proc = _run_argv(["systemctl", "show", unit, *[f"--property={p}" for p in props]])
+    if proc is None or proc.returncode != 0:
+        return {"error": f"systemctl show failed for {unit}", "running": False, "load_state": "unknown"}
+    vals: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    pid = int(vals.get("MainPID", "0") or "0")
+    restarts = int(vals.get("NRestarts", "0") or "0")
+    active = vals.get("ActiveState", "")
+    sub = vals.get("SubState", "")
+    running = active == "active" and sub == "running" and pid > 0
+    start_mono = vals.get("ExecMainStartTimestampMonotonic", "0")
+
+    tz: str | None = None
+    tz_source: str | None = None
+    if running and pid > 0:
+        proc_tz = _read_proc_environ_last_tz(pid)
+        if proc_tz is not None:
+            tz = proc_tz
+            tz_source = "proc_environ"
+    if tz is None:
+        for tok in vals.get("Environment", "").split():
+            if tok.startswith("TZ="):
+                tz = tok.split("=", 1)[1]
+                tz_source = "unit_config"
+    return {
+        "load_state": vals.get("LoadState", ""),
+        "active_state": active,
+        "sub_state": sub,
+        "result": vals.get("Result", ""),
+        "running": running,
+        "pid": pid if running else None,
+        "start_token": f"mono:{start_mono}" if running and start_mono != "0" else None,
+        "restarts": restarts,
+        "tz": tz,
+        "tz_source": tz_source,
+    }
+
+
+def _ps_start_token(pid: int) -> str | None:
+    proc = _run_argv(["ps", "-o", "lstart=", "-p", str(pid)])
+    if proc is None or proc.returncode != 0:
+        return None
+    text = " ".join(proc.stdout.strip().split())
+    return f"lstart:{text}" if text else None
+
+
+def inspect_launchd_job(label: str, uid: int | None = None) -> dict[str, Any]:
+    target_uid = os.getuid() if uid is None else uid
+    proc = _run_argv(["launchctl", "print", f"gui/{target_uid}/{label}"])
+    if proc is None:
+        return {"error": "launchctl failed to execute", "loaded": False, "running": False}
+    if proc.returncode != 0:
+        err_txt = (proc.stderr or "") + (proc.stdout or "")
+        if proc.returncode == 113 or "Could not find service" in err_txt:
+            return {
+                "loaded": False, "state": "unloaded", "running": False,
+                "pid": None, "start_token": None, "restarts": 0, "runs": 0, "last_exit_code": None,
+            }
+        return {"error": f"launchctl print failed (rc={proc.returncode})", "loaded": False, "running": False}
+    out = proc.stdout
+    state_m = re.search(r"^\s*state\s*=\s*(\S+)", out, re.MULTILINE)
+    pid_m = re.search(r"^\s*pid\s*=\s*(\d+)", out, re.MULTILINE)
+    runs_m = re.search(r"^\s*runs\s*=\s*(\d+)", out, re.MULTILINE)
+    exit_m = re.search(r"^\s*last exit code\s*=\s*(-?\d+)", out, re.MULTILINE)
+    state = state_m.group(1) if state_m else "unknown"
+    pid = int(pid_m.group(1)) if pid_m else 0
+    runs = int(runs_m.group(1)) if runs_m else 0
+    last_exit = int(exit_m.group(1)) if exit_m else None
+    running = state == "running" and pid > 0
+    start_token = _ps_start_token(pid) if running else None
+    return {
+        "loaded": True, "state": state, "running": running,
+        "pid": pid if running else None, "start_token": start_token,
+        "restarts": 0, "runs": runs, "last_exit_code": last_exit,
+    }
+
+
+def capture_snapshot(platform: str, target: str, hermes_home: Path, hold_file: Path) -> dict[str, Any]:
+    info = inspect_systemd_unit(target) if platform == "systemd" else inspect_launchd_job(target)
+    sock_path, tick_ok, tick_err = probe_loop_tick(hermes_home, info.get("pid"))
+    return {
+        "schema": SCHEMA,
+        "platform": platform,
+        "target": target,
+        "captured_at_utc": now_utc(),
+        "held": hold_file.exists(),
+        "load_state": info.get("load_state"),
+        "running": bool(info.get("running")),
+        "pid": info.get("pid"),
+        "start_token": info.get("start_token"),
+        "restarts": int(info.get("restarts", 0)),
+        "runs": info.get("runs"),
+        "last_exit_code": info.get("last_exit_code"),
+        "active_state": info.get("active_state") or info.get("state"),
+        "sub_state": info.get("sub_state"),
+        "result": info.get("result"),
+        "tz": info.get("tz"),
+        "tz_source": info.get("tz_source"),
+        "loop_tick_socket": sock_path,
+        "loop_tick_ready": tick_ok,
+        "loop_tick_error": tick_err,
+        "error": info.get("error"),
+    }
+
+
+def _check_nixos_revision(expect_rev: str | None) -> tuple[bool, str | None]:
+    if not expect_rev:
+        return True, None
+    proc = _run_argv(["nixos-version", "--configuration-revision"])
+    if proc is None or proc.returncode != 0:
+        return False, "nixos-version failed"
+    actual = proc.stdout.strip()
+    if actual != expect_rev:
+        return False, f"revision mismatch: got {actual}, expected {expect_rev}"
+    return True, actual
+
+
+def wait_held_staged(
+    before: dict[str, Any],
+    platform: str,
+    target: str,
+    hermes_home: Path,
+    hold_file: Path,
+    xai_hold_file: Path | None,
+    require_units: list[str],
+    require_stopped_units: list[str],
+    expect_rev: str | None,
+    timeout_s: int,
+    poll_s: int,
+    warn_s: int,
+) -> tuple[int, dict[str, Any]]:
+    started = time.monotonic()
+    deadline = started + timeout_s
+    last: dict[str, Any] = {}
+    while True:
+        snap = capture_snapshot(platform, target, hermes_home, hold_file)
+        if snap.get("error"):
+            return 2, {"ok": False, "mode": "held-staged", "reason": snap["error"], "snapshot": snap}
+        # B4/B13: Missing/unloaded unit MUST exit 2 (unverifiable), NEVER pass held-staged!
+        if platform == "systemd" and snap.get("load_state") != "loaded":
+            return 2, {
+                "ok": False,
+                "mode": "held-staged",
+                "reason": f"gateway unit {target} LoadState={snap.get('load_state')!r} (expected 'loaded')",
+                "snapshot": snap,
+            }
+        if not snap["held"]:
+            return 1, {"ok": False, "mode": "held-staged", "reason": f"gateway hold file missing: {hold_file}", "snapshot": snap}
+        if xai_hold_file is not None and not xai_hold_file.exists():
+            return 1, {"ok": False, "mode": "held-staged", "reason": f"xAI refresher hold file missing: {xai_hold_file}", "snapshot": snap}
+        if snap["running"]:
+            return 1, {"ok": False, "mode": "held-staged", "reason": "gateway is running while hold file expects it HELD", "snapshot": snap}
+
+        rev_ok, rev_detail = _check_nixos_revision(expect_rev)
+        aux_bad: list[dict[str, Any]] = []
+        aux_states: dict[str, Any] = {}
+        stopped_states: dict[str, Any] = {}
+        if platform == "systemd":
+            for u in require_units:
+                st = inspect_systemd_unit(u)
+                aux_states[u] = st
+                if st.get("error") or st.get("load_state") != "loaded":
+                    return 2, {"ok": False, "mode": "held-staged", "reason": f"required unit {u} not loaded ({st.get('load_state')!r})", "unit_state": st}
+                if not st.get("running") or int(st.get("restarts", 0)) > 0:
+                    aux_bad.append({"unit": u, "state": st})
+            for u in require_stopped_units:
+                st = inspect_systemd_unit(u)
+                stopped_states[u] = st
+                if st.get("error") or st.get("load_state") != "loaded":
+                    return 2, {"ok": False, "mode": "held-staged", "reason": f"held unit {u} not loaded ({st.get('load_state')!r})", "unit_state": st}
+                if st.get("running"):
+                    return 1, {"ok": False, "mode": "held-staged", "reason": f"held unit {u} MUST NOT be running during staging", "unit_state": st}
+
+        last = {"snapshot": snap, "revision": rev_detail, "aux_units": aux_states, "stopped_units": stopped_states}
+        elapsed = round(time.monotonic() - started, 2)
+        if rev_ok and not aux_bad:
+            out: dict[str, Any] = {"ok": True, "mode": "held-staged", "elapsed_s": elapsed, "before": before, "after": last}
+            if elapsed > warn_s:
+                out["warning"] = f"elapsed {elapsed}s exceeded warn_s={warn_s}s"
+            return 0, out
+        if time.monotonic() >= deadline:
+            return 1, {"ok": False, "mode": "held-staged", "reason": "timeout waiting for held-staged readiness", "elapsed_s": elapsed, "before": before, "last": last}
+        time.sleep(min(poll_s, max(0.1, deadline - time.monotonic())))
+
+
+def _check_launchd_crash_loop(before: dict[str, Any], snap: dict[str, Any]) -> str | None:
+    before_runs = before.get("runs")
+    cur_runs = snap.get("runs")
+    if isinstance(before_runs, int) and isinstance(cur_runs, int):
+        if cur_runs > before_runs + 1:
+            return f"launchd job restarted multiple times (runs jumped {before_runs} -> {cur_runs})"
+        # B13: Catch a crash loop that finished before first poll (non-zero last exit code after new run)
+        last_exit = snap.get("last_exit_code")
+        if cur_runs > before_runs and last_exit is not None and last_exit != 0 and not snap.get("running"):
+            return f"launchd job exited non-zero ({last_exit}) after activation"
+    return None
+
+
+def wait_gateway_ready(
+    before: dict[str, Any],
+    platform: str,
+    target: str,
+    hermes_home: Path,
+    hold_file: Path,
+    require_units: list[str],
+    timeout_s: int,
+    poll_s: int,
+    warn_s: int,
+    expect_tz: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    started = time.monotonic()
+    deadline = started + timeout_s
+    before_running = bool(before.get("running"))
+    before_pid = before.get("pid")
+    before_start = before.get("start_token")
+
+    first_new_pid: int | None = None
+    first_new_start: str | None = None
+    first_new_runs: int | None = None
+    last: dict[str, Any] = {}
+
+    while True:
+        snap = capture_snapshot(platform, target, hermes_home, hold_file)
+        last = snap
+        elapsed = round(time.monotonic() - started, 2)
+
+        if snap.get("error"):
+            return 2, {"ok": False, "mode": "gateway-ready", "reason": snap["error"], "elapsed_s": elapsed, "snapshot": snap}
+        if platform == "systemd" and snap.get("load_state") != "loaded":
+            return 2, {"ok": False, "mode": "gateway-ready", "reason": f"unit {target} LoadState={snap.get('load_state')!r}", "elapsed_s": elapsed, "snapshot": snap}
+        if platform == "systemd" and snap["restarts"] > 0:
+            return 1, {"ok": False, "mode": "gateway-ready", "reason": f"supervisor restarted during wait (NRestarts={snap['restarts']})", "elapsed_s": elapsed, "before": before, "snapshot": snap}
+        if platform == "launchd":
+            crash_msg = _check_launchd_crash_loop(before, snap)
+            if crash_msg:
+                return 1, {"ok": False, "mode": "gateway-ready", "reason": crash_msg, "elapsed_s": elapsed, "before": before, "snapshot": snap}
+
+        cur_pid = snap.get("pid")
+        cur_start = snap.get("start_token")
+        cur_runs = snap.get("runs")
+        is_new = snap["running"] and cur_pid is not None and (
+            (not before_running) or (cur_pid != before_pid and cur_start != before_start)
+        )
+
+        if first_new_pid is not None:
+            if not snap["running"] or cur_pid != first_new_pid or cur_start != first_new_start or (
+                first_new_runs is not None and cur_runs != first_new_runs
+            ):
+                return 1, {
+                    "ok": False, "mode": "gateway-ready", "reason": "new supervisor changed or exited during readiness wait",
+                    "elapsed_s": elapsed, "first_observed": {"pid": first_new_pid, "start_token": first_new_start, "runs": first_new_runs}, "snapshot": snap,
+                }
+        elif is_new:
+            first_new_pid, first_new_start, first_new_runs = cur_pid, cur_start, cur_runs
+
+        aux_ok = True
+        aux_states: dict[str, Any] = {}
+        if platform == "systemd" and require_units:
+            for u in require_units:
+                st = inspect_systemd_unit(u)
+                aux_states[u] = st
+                if st.get("error") or st.get("load_state") != "loaded":
+                    return 2, {"ok": False, "mode": "gateway-ready", "reason": f"aux unit {u} not loaded", "unit_state": st}
+                if not st.get("running") or int(st.get("restarts", 0)) > 0:
+                    aux_ok = False
+
+        if is_new and snap["loop_tick_ready"] and aux_ok:
+            if expect_tz:
+                if snap.get("tz") != expect_tz:
+                    return 1, {"ok": False, "mode": "gateway-ready", "reason": f"effective TZ mismatch: got {snap.get('tz')!r}, expected {expect_tz!r}", "elapsed_s": elapsed, "before": before, "snapshot": snap}
+                if platform == "systemd" and snap.get("tz_source") != "proc_environ":
+                    return 1, {"ok": False, "mode": "gateway-ready", "reason": f"TZ not confirmed from /proc/<MainPID>/environ (source={snap.get('tz_source')!r})", "elapsed_s": elapsed, "before": before, "snapshot": snap}
+            out: dict[str, Any] = {"ok": True, "mode": "gateway-ready", "elapsed_s": elapsed, "before": before, "after": snap, "aux_units": aux_states}
+            if elapsed > warn_s:
+                out["warning"] = f"elapsed {elapsed}s exceeded warn_s={warn_s}s"
+            return 0, out
+
+        if time.monotonic() >= deadline:
+            reason = "old supervisor never restarted (PID unchanged from pre-activation capture)" if (before_running and snap["running"] and cur_pid == before_pid) else "timeout waiting for new supervisor + Hermes loop-tick readiness"
+            return 1, {"ok": False, "mode": "gateway-ready", "reason": reason, "elapsed_s": elapsed, "before": before, "last": last}
+        time.sleep(min(poll_s, max(0.1, deadline - time.monotonic())))
+
+
+def wait_litellm_ready(
+    before: dict[str, Any],
+    platform: str,
+    target: str,
+    hermes_home: Path,
+    hold_file: Path,
+    litellm_url: str,
+    timeout_s: int,
+    poll_s: int,
+    warn_s: int,
+) -> tuple[int, dict[str, Any]]:
+    started = time.monotonic()
+    deadline = started + timeout_s
+    before_running = bool(before.get("running"))
+    before_pid = before.get("pid")
+    before_start = before.get("start_token")
+
+    first_new_pid: int | None = None
+    first_new_start: str | None = None
+    first_new_runs: int | None = None
+    last: dict[str, Any] = {}
+
+    while True:
+        snap = capture_snapshot(platform, target, hermes_home, hold_file)
+        last = snap
+        elapsed = round(time.monotonic() - started, 2)
+
+        if snap.get("error"):
+            return 2, {"ok": False, "mode": "litellm-ready", "reason": snap["error"], "elapsed_s": elapsed, "snapshot": snap}
+        if platform == "systemd" and snap["restarts"] > 0:
+            return 1, {"ok": False, "mode": "litellm-ready", "reason": f"supervisor restarted (NRestarts={snap['restarts']})", "elapsed_s": elapsed, "before": before, "snapshot": snap}
+        if platform == "launchd":
+            crash_msg = _check_launchd_crash_loop(before, snap)
+            if crash_msg:
+                return 1, {"ok": False, "mode": "litellm-ready", "reason": crash_msg, "elapsed_s": elapsed, "before": before, "snapshot": snap}
+
+        cur_pid, cur_start, cur_runs = snap.get("pid"), snap.get("start_token"), snap.get("runs")
+        is_new = snap["running"] and cur_pid is not None and (
+            (not before_running) or (cur_pid != before_pid and cur_start != before_start)
+        )
+        if first_new_pid is not None:
+            if not snap["running"] or cur_pid != first_new_pid or cur_start != first_new_start or (
+                first_new_runs is not None and cur_runs != first_new_runs
+            ):
+                return 1, {"ok": False, "mode": "litellm-ready", "reason": "new supervisor changed or exited during readiness wait", "elapsed_s": elapsed, "snapshot": snap}
+        elif is_new:
+            first_new_pid, first_new_start, first_new_runs = cur_pid, cur_start, cur_runs
+
+        live_ok, live_err = probe_litellm_liveliness(litellm_url) if is_new else (False, "not-new-supervisor")
+        if is_new and live_ok:
+            out: dict[str, Any] = {"ok": True, "mode": "litellm-ready", "elapsed_s": elapsed, "before": before, "after": snap, "litellm_health_url": litellm_url}
+            if elapsed > warn_s:
+                out["warning"] = f"elapsed {elapsed}s exceeded warn_s={warn_s}s"
+            return 0, out
+
+        if time.monotonic() >= deadline:
+            reason = "old supervisor never restarted (PID unchanged from pre-activation capture)" if (before_running and snap["running"] and cur_pid == before_pid) else f"timeout waiting for new LiteLLM supervisor + liveliness ({live_err})"
+            return 1, {"ok": False, "mode": "litellm-ready", "reason": reason, "elapsed_s": elapsed, "before": before, "last": last}
+        time.sleep(min(poll_s, max(0.1, deadline - time.monotonic())))
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    try:
+        parser = argparse.ArgumentParser(description="Two-phase Hermes/LiteLLM readiness helper")
+        group = parser.add_mutually_exclusive_group(required=True)
+        group.add_argument("--capture", action="store_true")
+        group.add_argument("--before", type=Path)
+        parser.add_argument("--allow-stopped", action="store_true")
+        parser.add_argument("--platform", choices=["auto", "systemd", "launchd"], default="auto")
+        parser.add_argument("--unit", default=DEFAULT_UNIT)
+        parser.add_argument("--label", default=DEFAULT_LABEL)
+        parser.add_argument("--hermes-home", type=Path, default=Path.home() / ".hermes")
+        parser.add_argument("--hold-file", type=Path, default=Path(DEFAULT_HOLD_FILE))
+        parser.add_argument("--xai-hold-file", type=Path, default=Path(DEFAULT_XAI_HOLD_FILE))
+        parser.add_argument("--mode", choices=["gateway-ready", "held-staged", "litellm-ready"], default="gateway-ready")
+        parser.add_argument("--require-unit", action="append", default=[])
+        parser.add_argument("--require-stopped-unit", action="append", default=[])
+        parser.add_argument("--expect-revision", default=None)
+        parser.add_argument("--expect-tz", default=None)
+        parser.add_argument("--run-id", help="Bind successful gateway readiness to a rollout run")
+        parser.add_argument("--litellm-url", default=DEFAULT_LITELLM_HEALTH_URL)
+        parser.add_argument("--timeout-s", type=int, default=300)
+        parser.add_argument("--poll-s", type=int, default=5)
+        parser.add_argument("--warn-s", type=int, default=120)
+        args = parser.parse_args(argv)
+        if args.run_id is not None and (
+            not args.run_id.strip() or args.capture or args.mode != "gateway-ready"
+        ):
+            parser.error("--run-id requires a non-empty ID and a gateway-ready wait")
+
+        platform = detect_platform(args.platform)
+        target = args.unit if platform == "systemd" else args.label
+        hermes_home = args.hermes_home.expanduser()
+
+        if args.capture:
+            snap = capture_snapshot(platform, target, hermes_home, args.hold_file)
+            print(json.dumps(snap, indent=2, sort_keys=True))
+            if snap.get("error"):
+                return 2
+            if not snap["running"] and not args.allow_stopped:
+                sys.stderr.write(f"hermes-wait-ready: {target} is not running (pass --allow-stopped if expected)\n")
+                return 1
+            return 0
+
+        try:
+            before = json.loads(args.before.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "reason": f"could not read --before file: {exc}"}))
+            return 2
+        if not isinstance(before, dict) or before.get("schema") != SCHEMA:
+            print(json.dumps({"ok": False, "reason": "invalid --before capture schema"}))
+            return 2
+        if before.get("platform") != platform or before.get("target") != target:
+            print(json.dumps({"ok": False, "reason": f"capture mismatch: {before.get('platform')}/{before.get('target')} vs {platform}/{target}"}))
+            return 2
+
+        if args.mode == "held-staged":
+            rc, result = wait_held_staged(
+                before, platform, target, hermes_home, args.hold_file, args.xai_hold_file,
+                args.require_unit, args.require_stopped_unit, args.expect_revision,
+                args.timeout_s, args.poll_s, args.warn_s,
+            )
+        elif args.mode == "litellm-ready":
+            rc, result = wait_litellm_ready(
+                before, platform, target, hermes_home, args.hold_file,
+                args.litellm_url, args.timeout_s, args.poll_s, args.warn_s,
+            )
+        else:
+            rc, result = wait_gateway_ready(
+                before, platform, target, hermes_home, args.hold_file,
+                args.require_unit, args.timeout_s, args.poll_s, args.warn_s,
+                expect_tz=args.expect_tz,
+            )
+        if rc == 0 and args.run_id:
+            result["run_id"] = args.run_id.strip()
+            result["hostname"] = socket.gethostname().split(".")[0].lower()
+            canonical = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+            result["receipt_sha256"] = hashlib.sha256(canonical).hexdigest()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return rc
+    except Exception as exc:
+        print(json.dumps({"ok": False, "unverifiable": True, "reason": f"internal error: {type(exc).__name__}: {exc}"}))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

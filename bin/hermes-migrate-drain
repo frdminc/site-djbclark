@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Read-only Hermes drain & final-quiescence check for .ade/rollout.toml.
+
+Modes:
+  - `--mode active-turn` (default, Phase 2 staging precheck): checks change-hermes lock,
+    pending restart request, SQLite/WAL/SHM recent writes, active DB rows, and active
+    interactive/python Hermes CLI turns (allows long-running daemons during staging prep).
+  - `--mode final-cutover` (Phase 5 post-stop, pre-WAL-checkpoint/copy gate on bigmac):
+    does NOT broad-ignore daemon command classes; proves EVERY old writer is stopped:
+      * all expected bigmac Hermes + S1 launchd labels NOT running (probe error -> exit 2)
+      * bigmac Paseo Hermes provider explicit_enabled == False
+      * zero com.nousresearch.hermes.runtime.* jobs
+      * zero running gateway, dashboard, MCP raw/auth, xAI, Signal, memory-journal, or S1
+        Hermes processes
+      * zero listeners on Hermes ports (9119, 14011, 18765, 18790, 18791)
+      * DB/WAL/SHM mtime quiet.
+  - `--mode rollback-vps` (inverse proof on vps-hub before restarting bigmac):
+    proves all vps-hub Hermes gateway/xAI/Signal/memory-journal/invariants units, Paseo
+    provider, processes, and listeners (14011, 14012, 18765) are stopped/inactive.
+
+Exit codes: 0 quiescent/idle, 1 active writer/work detected (hold), 2 unverifiable (hold).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+ACTIVE_STATUSES = ("running", "in_progress", "pending", "queued", "streaming")
+DAEMON_IGNORE_SUBSTRINGS = (
+    "hermes-migrate-",
+    "hermes-wait-ready",
+    "xai-oauth-refresher-owner",
+    "litellm-gate-check",
+    "hermes_mcp_plus.py",
+    "xai_oauth_bridge.py",
+    "watchdogd.py",
+)
+DAEMON_COMMAND_RE = re.compile(r"\bhermes\s+(gateway|dashboard|mcp)\b")
+CLI_PYTHON_RE = re.compile(r"\b(hermes_cli|hermes\.cli|change-hermes)\b")
+
+# Strict final-cutover writer detection (never broad-ignores daemons!)
+FINAL_WRITER_PATTERNS = (
+    re.compile(r"\bhermes\s+(gateway|dashboard|mcp)\b"),
+    re.compile(r"\b(hermes_cli|hermes\.cli|change-hermes|hermes_mcp_plus\.py|xai_oauth_bridge\.py|memory_journal_consumer|signal-cli|s1_hermes\.py|s1_cycle\.py|com\.nousresearch\.hermes\.runtime)\b"),
+)
+
+BIGMAC_FINAL_STOP_LABELS = (
+    "com.stayturgid.hermes-gateway",
+    "com.djbclark.hermes-dashboard",
+    "com.djbclark.hermes-mcp-bridge",
+    "com.djbclark.hermes-mcp-auth",
+    "com.djbclark.hermes-memory-journal",
+    "ai.hermes.signal-cli",
+    "com.djbclark.xai-oauth-bridge",
+    "com.djbclark.s1-ingest",
+)
+BIGMAC_FINAL_STOP_PORTS = {9119, 14011, 18765, 18790, 18791}
+
+VPS_ROLLBACK_STOP_UNITS = (
+    "hermes-gateway.service",
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-mcp-auth.service",
+    "xai-oauth-bridge.service",
+    "xai-oauth-auth.service",
+    "signal-cli-hermes.service",
+    "hermes-memory-journal.service",
+    "hermes-memory-journal.timer",
+    "hermes-gateway-fork-invariants.service",
+    "hermes-gateway-fork-invariants.timer",
+)
+VPS_ROLLBACK_STOP_PORTS = {9119, 14011, 14012, 18765, 18790, 18791}
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _run_argv(argv: list[str], timeout_s: float = 10.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def check_locks(hermes_home: Path) -> list[str]:
+    blockers: list[str] = []
+    ch_lock = hermes_home / "state" / "change-hermes.lock"
+    if ch_lock.exists():
+        owner_file = ch_lock / "owner.json"
+        if owner_file.is_file():
+            try:
+                owner = json.loads(owner_file.read_text(encoding="utf-8"))
+                pid = int(owner.get("pid", 0))
+                if _pid_alive(pid):
+                    blockers.append(f"change-hermes.lock held by live pid {pid}")
+            except (OSError, ValueError):
+                blockers.append("change-hermes.lock present with unreadable owner.json")
+        else:
+            blockers.append("change-hermes.lock present")
+
+    restart_req = hermes_home / "state" / "gateway_restart_request.json"
+    if restart_req.is_file():
+        blockers.append("pending gateway_restart_request.json present")
+
+    return blockers
+
+
+def check_sqlite_active(hermes_home: Path, recent_write_s: int) -> tuple[list[str], str | None]:
+    blockers: list[str] = []
+    now = time.time()
+    db_files = sorted(
+        p for p in hermes_home.rglob("*")
+        if p.is_file() and (
+            p.name.endswith(".db")
+            or p.name.endswith(".db-wal")
+            or p.name.endswith(".db-shm")
+            or p.name.endswith(".sqlite")
+            or p.name.endswith(".sqlite-wal")
+        )
+        and "tools" not in p.parts
+        and "node_modules" not in p.parts
+        and ".git" not in p.parts
+    )
+    for p in db_files:
+        try:
+            age = now - p.stat().st_mtime
+        except OSError as exc:
+            return [], f"cannot stat {p.name}: {exc}"
+        if recent_write_s > 0 and age < recent_write_s:
+            rel = str(p.relative_to(hermes_home))
+            blockers.append(f"{rel} modified {round(age, 1)}s ago (< {recent_write_s}s quiet window)")
+
+    state_db = hermes_home / "state.db"
+    if not state_db.is_file():
+        return blockers, None
+
+    try:
+        conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=5.0)
+        try:
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            ]
+            placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+            for tbl in tables:
+                safe_tbl = tbl.replace('"', '""')
+                cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{safe_tbl}")').fetchall()]
+                if "status" in cols:
+                    cnt = int(
+                        conn.execute(
+                            f'SELECT COUNT(*) FROM "{safe_tbl}" WHERE LOWER(CAST(status AS TEXT)) IN ({placeholders})',
+                            ACTIVE_STATUSES,
+                        ).fetchone()[0]
+                    )
+                    if cnt > 0:
+                        blockers.append(f"table {tbl} has {cnt} active/queued row(s)")
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return [], f"state.db unreadable: {type(exc).__name__}: {exc}"
+    return blockers, None
+
+
+def _is_active_hermes_cli_cmd(cmd: str) -> bool:
+    if any(tok in cmd for tok in DAEMON_IGNORE_SUBSTRINGS):
+        return False
+    if DAEMON_COMMAND_RE.search(cmd):
+        return False
+    if CLI_PYTHON_RE.search(cmd):
+        return True
+    tokens = cmd.split()
+    for tok in tokens[:4]:
+        if os.path.basename(tok) == "hermes":
+            return True
+    return False
+
+
+def _is_final_writer_cmd(cmd: str) -> bool:
+    if "hermes-migrate-" in cmd or "hermes-wait-ready" in cmd:
+        return False
+    return any(pat.search(cmd) for pat in FINAL_WRITER_PATTERNS)
+
+
+def check_processes(final_mode: bool) -> tuple[list[str], str | None]:
+    proc = _run_argv(["ps", "-eo", "pid=,args="])
+    if proc is None or proc.returncode != 0:
+        return [], "ps probe failed"
+    me = os.getpid()
+    blockers: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == me:
+            continue
+        cmd = parts[1]
+        if final_mode:
+            if _is_final_writer_cmd(cmd):
+                blockers.append(f"active Hermes/writer process pid {pid}")
+        else:
+            if _is_active_hermes_cli_cmd(cmd):
+                blockers.append(f"active hermes CLI/mutation process pid {pid}")
+    return blockers, None
+
+
+def check_paseo_disabled(paseo_config: Path) -> tuple[list[str], str | None]:
+    if not paseo_config.is_file():
+        return [], f"Paseo config not found: {paseo_config}"
+    try:
+        cfg = json.loads(paseo_config.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"cannot parse Paseo config: {exc}"
+    h_cfg = ((cfg.get("agents") or {}).get("providers") or {}).get("hermes")
+    if not isinstance(h_cfg, dict) or h_cfg.get("enabled") is not False:
+        return ["Paseo agents.providers.hermes.enabled is NOT explicitly false"], None
+    return [], None
+
+
+def check_launchd_final_stopped() -> tuple[list[str], str | None]:
+    """Require every named bigmac writer label to be booted out / unloaded (never loaded-idle!)."""
+    uid = os.getuid()
+    blockers: list[str] = []
+    for lbl in BIGMAC_FINAL_STOP_LABELS:
+        proc = _run_argv(["launchctl", "print", f"gui/{uid}/{lbl}"])
+        if proc is None:
+            return [], f"launchctl print failed for {lbl}"
+        if proc.returncode == 0:
+            # Loaded StartInterval/KeepAlive jobs can fire and race WAL checkpoint/copy even if idle!
+            state_m = re.search(r"^\s*state\s*=\s*(\S+)", proc.stdout, re.MULTILINE)
+            st = state_m.group(1) if state_m else "loaded"
+            blockers.append(f"launchd job {lbl} is still loaded (state={st}); must be booted out and disabled before final snapshot")
+        elif proc.returncode != 113 and "Could not find service" not in ((proc.stderr or "") + (proc.stdout or "")):
+            return [], f"launchctl print returned unexpected rc={proc.returncode} for {lbl}"
+
+    lp = _run_argv(["launchctl", "list"])
+    if lp is None or lp.returncode != 0:
+        return [], "launchctl list probe failed"
+    for line in lp.stdout.splitlines():
+        if "com.nousresearch.hermes.runtime." in line:
+            blockers.append(f"unmanaged Paseo Hermes runtime job still loaded: {line.split()[-1]}")
+    return blockers, None
+
+
+def check_systemd_rollback_stopped() -> tuple[list[str], str | None]:
+    blockers: list[str] = []
+    for u in VPS_ROLLBACK_STOP_UNITS:
+        proc = _run_argv(["systemctl", "show", u, "--property=LoadState", "--property=ActiveState", "--property=SubState"])
+        if proc is None or proc.returncode != 0:
+            return [], f"systemctl show failed for {u}"
+        vals = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        if vals.get("ActiveState") in ("active", "activating", "reloading"):
+            blockers.append(f"vps-hub unit {u} is still {vals.get('ActiveState')} ({vals.get('SubState')})")
+    return blockers, None
+
+
+def check_ports_closed(ports: set[int], platform: str) -> tuple[list[str], str | None]:
+    blockers: list[str] = []
+    if platform == "macos":
+        proc = _run_argv(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"])
+        if proc is None or proc.returncode not in (0, 1):
+            return [], "lsof listener probe failed"
+        for line in proc.stdout.splitlines():
+            m = re.search(r":(\d+)\s+\(LISTEN\)", line)
+            if m and int(m.group(1)) in ports:
+                blockers.append(f"port {m.group(1)} still listening on macOS")
+    else:
+        proc = _run_argv(["ss", "-ltnH"])
+        if proc is None or proc.returncode != 0:
+            return [], "ss -ltnH listener probe failed"
+        for line in proc.stdout.splitlines():
+            cols = line.split()
+            if len(cols) >= 4 and ":" in cols[3]:
+                p_s = cols[3].rsplit(":", 1)[-1]
+                if p_s.isdigit() and int(p_s) in ports:
+                    blockers.append(f"port {p_s} still listening on Linux")
+    return blockers, None
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    canonical_paseo = Path.home() / ".paseo" / "config.json"
+    canonical_hermes = Path.home() / ".hermes"
+    parser = argparse.ArgumentParser(description="Read-only Hermes drain & final-quiescence gate")
+    parser.add_argument("--mode", choices=["active-turn", "final-cutover", "rollback-vps"], default="active-turn")
+    parser.add_argument("--hermes-home", type=Path, default=canonical_hermes)
+    parser.add_argument("--paseo-config", type=Path, default=canonical_paseo)
+    parser.add_argument("--recent-write-s", type=int, default=60)
+    parser.add_argument("--allow-absent", action="store_true")
+    parser.add_argument("--skip-process-check", action="store_true")
+    parser.add_argument("--skip-service-check", action="store_true")
+    parser.add_argument("--skip-port-check", action="store_true")
+    args = parser.parse_args(argv)
+
+    final_mode = args.mode in ("final-cutover", "rollback-vps")
+    if final_mode and (args.skip_process_check or args.skip_service_check or args.skip_port_check or args.allow_absent):
+        print(json.dumps({
+            "ok": False, "unverifiable": True, "mode": args.mode,
+            "error": "--skip-*-check and --allow-absent are forbidden in final-cutover/rollback-vps modes",
+            "blockers": [],
+        }))
+        return 2
+    if final_mode and (
+        args.recent_write_s < 60
+        or args.paseo_config.expanduser() != canonical_paseo
+        or args.hermes_home.expanduser() != canonical_hermes
+    ):
+        print(json.dumps({
+            "ok": False, "unverifiable": True, "mode": args.mode,
+            "error": "final drain requires the canonical Hermes home and Paseo config and a quiet window of at least 60 seconds",
+            "blockers": [],
+        }))
+        return 2
+
+    hermes_home = args.hermes_home.expanduser()
+    if not hermes_home.is_dir():
+        if args.allow_absent:
+            print(json.dumps({"ok": True, "idle": True, "mode": args.mode, "note": "hermes_home absent (allowed)", "blockers": []}))
+            return 0
+        print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": f"hermes_home missing: {hermes_home}", "blockers": []}))
+        return 2
+
+    blockers = check_locks(hermes_home)
+    db_blockers, db_err = check_sqlite_active(hermes_home, args.recent_write_s)
+    if db_err:
+        print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": db_err, "blockers": blockers}))
+        return 2
+    blockers.extend(db_blockers)
+
+    final_mode = args.mode in ("final-cutover", "rollback-vps")
+    if not args.skip_process_check:
+        ps_blockers, ps_err = check_processes(final_mode=final_mode)
+        if ps_err:
+            print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": ps_err, "blockers": blockers}))
+            return 2
+        blockers.extend(ps_blockers)
+
+    if final_mode and not args.skip_service_check:
+        p_blk, p_err = check_paseo_disabled(args.paseo_config.expanduser())
+        if p_err:
+            print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": p_err, "blockers": blockers}))
+            return 2
+        blockers.extend(p_blk)
+
+        s_blk, s_err = check_launchd_final_stopped() if args.mode == "final-cutover" else check_systemd_rollback_stopped()
+        if s_err:
+            print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": s_err, "blockers": blockers}))
+            return 2
+        blockers.extend(s_blk)
+
+    if final_mode and not args.skip_port_check:
+        plat = "macos" if args.mode == "final-cutover" else "linux"
+        ports = BIGMAC_FINAL_STOP_PORTS if args.mode == "final-cutover" else VPS_ROLLBACK_STOP_PORTS
+        pt_blk, pt_err = check_ports_closed(ports, plat)
+        if pt_err:
+            print(json.dumps({"ok": False, "unverifiable": True, "mode": args.mode, "error": pt_err, "blockers": blockers}))
+            return 2
+        blockers.extend(pt_blk)
+
+    result: dict[str, Any] = {"ok": len(blockers) == 0, "idle": len(blockers) == 0, "mode": args.mode, "blockers": blockers}
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if not blockers else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

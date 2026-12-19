@@ -12,9 +12,11 @@ on:
       - "tests/test_change_hermes_*.py"
       - "tests/test_fleet_watch*.py"
       - "tests/test_gradle_cache_repin.py"
+      - "tests/test_hermes_migration_rollout.py"
       - "tests/test_hibernate_disk_check.py"
       - "tests/test_local_lsp_entries.py"
       - "tests/test_paseo_desktop_auth.py"
+      - "tests/test_s1_*.py"
       - "tests/test_tmpdir_media_clean.py"
       - "roles/site_agents/**"
       - "bin/gradle-cache-repin"
@@ -25,6 +27,12 @@ on:
       - "skills/diskfree/**"
       - "bin/change-hermes*"
       - "bin/fleet*"
+      - "bin/hermes-migrate-*"
+      - "bin/hermes-wait-ready"
+      - "bin/hermes_*evidence.py"
+      - "bin/hermes_shortwave_bridge.py"
+      - "bin/s1_*.py"
+      - ".ade/rollout.toml"
       - "prompts/upstream-pr-review.md"
       - ".github/workflows/moved-tests.yml"
   pull_request:
@@ -47,3 +55,9 @@ jobs:
             tests/test_hibernate_disk_check.py tests/test_local_lsp_entries.py tests/test_paseo_desktop_auth.py \
             tests/test_tmpdir_media_clean.py \
             tests/test_fleet_watch*.py
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify the Hermes rollout and S1 evidence
+        run: >
+          PYTHONPATH=. uv run --python 3.14 --with pytest --with pyyaml --with bcrypt pytest -q
+          tests/test_hermes_migration_rollout.py tests/test_s1_hermes_remote.py
+          tests/test_s1_cycle.py tests/test_change_hermes_host.py

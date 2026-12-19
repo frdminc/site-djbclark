@@ -17,6 +17,12 @@
         <string>run</string>
         <string>--deadline</string>
         <string>{{ site_agents_s1_ingest_deadline_seconds }}</string>
+        <string>--hermes-source-mode</string>
+        <string>{{ site_agents_s1_ingest_hermes_source_mode }}</string>
+{% if site_agents_s1_ingest_hermes_source_host | default('') | trim | length > 0 %}
+        <string>--hermes-source-host</string>
+        <string>{{ site_agents_s1_ingest_hermes_source_host | trim }}</string>
+{% endif %}
     </array>
 
     <!-- Clock-aligned every 15 minutes, phase starting at 00:07 (then :22,

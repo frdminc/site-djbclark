@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# change-hermes-ssh-gate: forced command for the box's key in the Hermes host's (bigmac) authorized_keys.
+# change-hermes-ssh-gate: forced command for remote callers' key in the Hermes host's authorized_keys.
 # Allows only: --check | --list | --auto [--dry-run]. Anything else is refused (exit 2).
-#   from="100.106.43.66",restrict,command="/Users/djbclark/ops/site-public-djbclark/bin/change-hermes-ssh-gate" ssh-ed25519 ...
-export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+#   from="<tailnet-ip>",restrict,command="/home/djbclark/ops/site-public-djbclark/bin/change-hermes-ssh-gate" ssh-ed25519 ...
+export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 set -u
 SELF="$(greadlink -f "${BASH_SOURCE[0]}" 2>/dev/null || readlink -f "${BASH_SOURCE[0]}")"
 CH="$(dirname "$SELF")/change-hermes"

@@ -37,7 +37,8 @@ Usage: change-hermes [--list] [--dry-run] [N] [--no-probe] [--config PATH]
   --skip-window HHMM-HHMM  exit 75 (skip) when the local time is inside the window (watchdogs:
               0458-0510, the home network's nightly reboot).
 
-Concurrency (every run, the box's included, executes on the Hermes host, `bigmac`): --auto and any config-writing
+Concurrency (every run, remote boxes included, executes on the Hermes host configured by
+`site_hermes_host` in `inventory/group_vars/all.yml`): --auto and any config-writing
 run take an exclusive lock, the directory ~/.hermes/state/change-hermes.lock (mkdir is atomic on
 every filesystem; flock(1) is not on macOS). owner.json inside records pid, host and start time;
 the lock is stale, and is broken, when that pid is gone or the lock is older than 20 min (longer
@@ -136,17 +137,21 @@ AUTO_STAMP = HERMES / "state" / "change-hermes-auto.json"
 
 
 def hermes_host() -> str:
-    """Short name of the Mac that runs Hermes: $HERMES_HOST, else site_hermes_host in the
-    site inventory (found relative to this script's real path), else `bigmac`."""
+    """Short name of the Hermes host: $HERMES_HOST, else site_hermes_host in the
+    site inventory (found relative to this script's real path). Fails closed if the
+    inventory cannot be read or lacks site_hermes_host (never silently falls back)."""
     env = os.environ.get("HERMES_HOST", "").strip().lower()
     if env:
         return env
+    inv_path = Path(__file__).resolve().parents[1] / "inventory" / "group_vars" / "all.yml"
     try:
-        text = (Path(__file__).resolve().parents[1] / "inventory" / "group_vars" / "all.yml").read_text()
-    except OSError:
-        return "bigmac"
+        text = inv_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"cannot read site_hermes_host from {inv_path}: {exc}") from exc
     m = re.search(r"^site_hermes_host:\s*[\"']?([A-Za-z0-9_-]+)", text, re.MULTILINE)
-    return m.group(1).lower() if m else "bigmac"
+    if not m:
+        raise RuntimeError(f"site_hermes_host not defined in {inv_path}")
+    return m.group(1).lower()
 
 
 def is_hermes_host() -> bool:
@@ -427,7 +432,7 @@ def remote(argv: list[str]) -> int:
     """Run on the Hermes host over ssh (forced-command gate there). 75 = unreachable."""
     host = os.environ.get("CHANGE_HERMES_SSH", hermes_host())
     try:
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "--", *argv],
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", host, "--", *argv],
                            timeout=900)
     except subprocess.TimeoutExpired:
         print("change-hermes: remote run timed out", file=sys.stderr)
@@ -573,11 +578,18 @@ def main() -> int:
     ap.add_argument("--skip-window", metavar="HHMM-HHMM", help="exit 75 (skip) inside this local-time window")
     args = ap.parse_args()
 
-    # Hermes lives on one Mac (site_hermes_host): anywhere else, without an explicit --config/HERMES_HOME, run there.
-    local = is_hermes_host() or "HERMES_HOME" in os.environ or "--config" in sys.argv
-    if args.remote or not local:
-        fwd = [a for a in sys.argv[1:] if a != "--remote"]
-        return remote(fwd)
+    # Hermes lives on the single host configured by site_hermes_host (inventory/group_vars/all.yml):
+    # anywhere else, without an explicit --config/HERMES_HOME, run there over ssh.
+    explicit_local = "HERMES_HOME" in os.environ or "--config" in sys.argv
+    if args.remote or not explicit_local:
+        try:
+            on_hermes_host = is_hermes_host()
+        except RuntimeError as exc:
+            print(f"change-hermes: {exc}", file=sys.stderr)
+            return 2
+        if args.remote or not on_hermes_host:
+            fwd = [a for a in sys.argv[1:] if a != "--remote"]
+            return remote(fwd)
 
     if args.skip_window and in_window(args.skip_window):
         print(f"skip: inside window {args.skip_window}")

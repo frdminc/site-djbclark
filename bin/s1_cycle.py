@@ -61,6 +61,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -105,6 +106,71 @@ def in_quiet_hours(
     if start < end:
         return start <= current.hour < end
     return current.hour >= start or current.hour < end
+
+VALID_HERMES_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def hermes_sink_args(
+    env: dict[str, str] | None = None,
+    *,
+    source_mode: str | None = None,
+    source_host: str | None = None,
+) -> list[str]:
+    """Build s1_hermes.py arguments for the scheduled cycle.
+
+    Explicit CLI `--hermes-source-mode {local,remote}` + `--hermes-source-host <host>`
+    takes precedence over `S1_HERMES_REMOTE_SSH`. Fails closed (ValueError) on invalid
+    mode, missing/invalid host in remote mode, or contradictory host in local mode.
+    Never falls back to local state.db when remote mode is configured.
+    """
+    src = os.environ if env is None else env
+    env_remote = src.get("S1_HERMES_REMOTE_SSH", "").strip()
+    mode = (source_mode or "").strip().lower()
+    host = (source_host or "").strip()
+
+    if not mode:
+        if host:
+            raise ValueError("--hermes-source-host requires --hermes-source-mode remote")
+        if env_remote:
+            mode = "remote"
+            host = env_remote
+        else:
+            mode = "local"
+
+    if mode not in ("local", "remote"):
+        raise ValueError(f"invalid --hermes-source-mode {mode!r} (must be 'local' or 'remote')")
+    if mode == "local":
+        if host:
+            raise ValueError(f"contradictory config: --hermes-source-mode local with non-empty host {host!r}")
+        return ["sink"]
+
+    # mode == "remote"
+    if not host:
+        host = env_remote
+    if not host or not VALID_HERMES_HOST_RE.match(host):
+        raise ValueError(f"remote Hermes source mode requires a valid --hermes-source-host (got {host!r})")
+    args = ["sink", "--remote-ssh", host]
+    remote_cmd = src.get("S1_HERMES_REMOTE_CMD", "").strip()
+    if remote_cmd:
+        args.extend(["--remote-cmd", remote_cmd])
+    source_uri = src.get("S1_HERMES_SOURCE_URI", "").strip()
+    if source_uri:
+        args.extend(["--source-uri", source_uri])
+    return args
+
+
+def build_steps(
+    env: dict[str, str] | None = None,
+    *,
+    source_mode: str | None = None,
+    source_host: str | None = None,
+) -> list[tuple[str, str, list[str]]]:
+    hermes_args = hermes_sink_args(env, source_mode=source_mode, source_host=source_host)
+    return [
+        (name, script, hermes_args if name == "hermes-sink" else list(args))
+        for name, script, args in STEPS
+    ]
+
 
 STEPS: list[tuple[str, str, list[str]]] = [
     ("claude-scan", "s1_claude.py", ["scan", "--quiet"]),
@@ -249,6 +315,8 @@ class Cycle:
         self.quiet_hours = getattr(args, "quiet_hours", True)
         self.quiet_hours_start = getattr(args, "quiet_hours_start", QUIET_HOURS_START)
         self.quiet_hours_end = getattr(args, "quiet_hours_end", QUIET_HOURS_END)
+        self.hermes_source_mode = getattr(args, "hermes_source_mode", None)
+        self.hermes_source_host = getattr(args, "hermes_source_host", None)
 
     # -- process control --------------------------------------------------
 
@@ -348,7 +416,11 @@ class Cycle:
         self.log.line("cycle start")
         statuses: dict[str, str] = {}
         with tempfile.TemporaryDirectory(prefix="s1-cycle-") as tmp:
-            for name, script, argv in STEPS:
+            steps = build_steps(
+                source_mode=self.hermes_source_mode,
+                source_host=self.hermes_source_host,
+            )
+            for name, script, argv in steps:
                 if self.terminated:
                     statuses[name] = "skipped"
                     self.log.line(f"step={name} status=skipped reason=terminated")
@@ -455,9 +527,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--timeout", type=int, default=DEADLINE_S + 60,
                         help="wait-idle: seconds to wait")
+    parser.add_argument(
+        "--hermes-source-mode",
+        default=None,
+        help="Hermes S1 source mode: local (default) or remote (requires --hermes-source-host)",
+    )
+    parser.add_argument(
+        "--hermes-source-host",
+        default=None,
+        help="SSH host alias for remote Hermes S1 source (e.g. vps-hub); valid only with --hermes-source-mode remote",
+    )
     args = parser.parse_args(argv)
     if args.command == "wait-idle":
         return wait_idle(args)
+    try:
+        hermes_sink_args(source_mode=args.hermes_source_mode, source_host=args.hermes_source_host)
+    except ValueError as exc:
+        print(f"s1_cycle: invalid Hermes source configuration: {exc}", file=sys.stderr)
+        return 2
     return Cycle(args).run()
 
 

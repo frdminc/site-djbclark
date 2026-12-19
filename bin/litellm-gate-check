@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Read-only Mac (bigmac AND mac) LiteLLM -> vps-hub xAI gate verification helper.
+
+Hardened for dual-Mac LiteLLM routing (both Macs use ~/.litellm/config.yaml):
+  - Structurally parses LiteLLM YAML `model_list` (no substring matching); requires
+    `grok-sub` `api_base == http://100.82.208.87:14012/v1` and ZERO `127.0.0.1:14011` routes.
+  - Uses a no-redirect HTTP handler so Bearer XAI_OAUTH_BRIDGE_TOKEN is never leaked across redirects.
+  - Verifies unauth `/v1/models` returns 401/403, Bearer `/v1/models` returns 200, AND runs one
+    real tiny authenticated `/v1/chat/completions` inference smoke (`max_tokens: 1`).
+  - Transient network errors return exit 2 (unverifiable/hold); definite failures return exit 1.
+  - Calls three-host `bin/xai-oauth-refresher-owner --expect vps-hub` (zero non-vps bridges).
+
+Sets umask 077. Never prints or logs XAI_OAUTH_BRIDGE_TOKEN.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None
+
+
+DEFAULT_GATE_URL = "http://100.82.208.87:14012/v1"
+DEFAULT_INFERENCE_MODEL = "grok-4-fast"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _default_litellm_config() -> Path:
+    live = Path.home() / ".litellm" / "config.yaml"
+    if live.is_file():
+        return live
+    return Path.home() / ".config" / "litellm" / "config.yaml"
+
+
+def _http_req(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout_s: float = 20.0,
+) -> tuple[int | None, bytes, str | None]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return resp.status, resp.read(131072), None
+    except urllib.error.HTTPError as exc:
+        return exc.code, b"", None
+    except Exception as exc:
+        return None, b"", f"{type(exc).__name__}: {exc}"
+
+
+def check_litellm_config(cfg_path: Path, expected_gate_url: str) -> dict[str, Any]:
+    if not cfg_path.is_file():
+        return {"ok": False, "unverifiable": True, "error": f"LiteLLM config not found: {cfg_path}"}
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "unverifiable": True, "error": str(exc)}
+    if yaml is None:
+        return {"ok": False, "unverifiable": True, "error": "PyYAML required for structural LiteLLM route parsing"}
+    try:
+        loaded = yaml.safe_load(text)
+    except Exception as exc:
+        return {"ok": False, "unverifiable": True, "error": f"YAML parse error: {exc}"}
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("model_list"), list):
+        return {"ok": False, "error": "LiteLLM config missing model_list"}
+
+    norm_expected = expected_gate_url.rstrip("/")
+    grok_routes: list[dict[str, Any]] = []
+    local_14011: list[str] = []
+    for entry in loaded["model_list"]:
+        if not isinstance(entry, dict):
+            continue
+        mname = str(entry.get("model_name", ""))
+        params = entry.get("litellm_params") if isinstance(entry.get("litellm_params"), dict) else {}
+        api_base = str(params.get("api_base", "")).rstrip("/")
+        if "127.0.0.1:14011" in api_base or "localhost:14011" in api_base:
+            local_14011.append(mname)
+        if "grok-sub" in mname or "grok_sub" in mname:
+            grok_routes.append({
+                "model_name": mname,
+                "api_base": api_base,
+                "matches_gate": api_base == norm_expected,
+            })
+
+    ok = bool(grok_routes) and all(r["matches_gate"] for r in grok_routes) and len(local_14011) == 0
+    return {
+        "ok": ok,
+        "config_path": str(cfg_path),
+        "expected_gate_url": norm_expected,
+        "grok_sub_routes": grok_routes,
+        "remaining_local_14011_models": local_14011,
+    }
+
+
+def check_gate_auth(
+    gate_url: str,
+    token: str | None,
+    inference_smoke: bool = True,
+    inference_model: str = DEFAULT_INFERENCE_MODEL,
+    timeout_s: float = 25.0,
+) -> dict[str, Any]:
+    base = gate_url.rstrip("/")
+    models_url = f"{base}/models"
+    unauth_code, _, unauth_err = _http_req(models_url, "GET", {}, None, timeout_s)
+    if unauth_code is None and unauth_err:
+        return {"ok": False, "unverifiable": True, "gate_url": base, "unauth_error": unauth_err}
+    unauth_ok = unauth_code in (401, 403)
+
+    if not token:
+        return {
+            "ok": False, "unverifiable": True, "gate_url": base,
+            "unauth_status": unauth_code, "unauth_ok": unauth_ok,
+            "error": "XAI_OAUTH_BRIDGE_TOKEN not present in environment (run via sudo-secretspec)",
+        }
+
+    auth_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    auth_code, _, auth_err = _http_req(models_url, "GET", auth_headers, None, timeout_s)
+    if auth_code is None and auth_err:
+        return {"ok": False, "unverifiable": True, "gate_url": base, "auth_error": auth_err}
+    auth_ok = auth_code == 200
+
+    inf_code: int | None = None
+    inf_ok = True
+    inf_err: str | None = None
+    if inference_smoke:
+        payload = json.dumps({
+            "model": inference_model,
+            "messages": [{"role": "user", "content": "Reply with one word: ok"}],
+            "max_tokens": 1,
+        }).encode("utf-8")
+        inf_code, inf_body, inf_err = _http_req(f"{base}/chat/completions", "POST", auth_headers, payload, timeout_s)
+        if inf_code is None and inf_err:
+            return {"ok": False, "unverifiable": True, "gate_url": base, "inference_error": inf_err}
+        try:
+            obj = json.loads(inf_body.decode("utf-8", errors="replace")) if inf_code == 200 else None
+        except ValueError:
+            obj = None
+        inf_ok = inf_code == 200 and isinstance(obj, dict) and bool(obj.get("choices"))
+
+    return {
+        "ok": bool(unauth_ok and auth_ok and inf_ok),
+        "gate_url": base,
+        "unauth_status": unauth_code,
+        "unauth_ok": unauth_ok,
+        "auth_status": auth_code,
+        "auth_ok": auth_ok,
+        "inference_smoke": inference_smoke,
+        "inference_status": inf_code,
+        "inference_ok": inf_ok,
+        "inference_error": inf_err,
+    }
+
+
+def _reexec_with_secretspec(argv: list[str]) -> int | None:
+    if os.environ.get("XAI_OAUTH_BRIDGE_TOKEN", "").strip() or os.environ.get("LITELLM_GATE_NO_SECRETSPEC") == "1":
+        return None
+    broker = shutil.which("sudo-secretspec")
+    if not broker:
+        return None
+    env = dict(os.environ, LITELLM_GATE_NO_SECRETSPEC="1")
+    proc = subprocess.run([broker, "run", "--reason", "litellm-gate-check", "--", sys.executable, __file__, *argv], env=env, check=False)
+    return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="Verify Mac LiteLLM -> vps-hub xAI gate + 3-host single-refresher ownership")
+    parser.add_argument("--litellm-config", type=Path, default=_default_litellm_config())
+    parser.add_argument("--gate-url", default=DEFAULT_GATE_URL)
+    parser.add_argument("--inference-model", default=DEFAULT_INFERENCE_MODEL)
+    parser.add_argument("--skip-inference", action="store_true")
+    parser.add_argument("--bigmac-baseline", type=Path, required=True)
+    parser.add_argument("--mac-baseline", type=Path, required=True)
+    parser.add_argument("--vps-hub-baseline", type=Path, required=True)
+    args = parser.parse_args(raw_argv)
+
+    reexec_rc = _reexec_with_secretspec(raw_argv)
+    if reexec_rc is not None:
+        return reexec_rc
+
+    cfg = check_litellm_config(args.litellm_config.expanduser(), args.gate_url)
+    tok = os.environ.get("XAI_OAUTH_BRIDGE_TOKEN", "").strip() or None
+    gate = check_gate_auth(args.gate_url, tok, inference_smoke=not args.skip_inference, inference_model=args.inference_model)
+
+    owner_helper = Path(__file__).resolve().parent / "xai-oauth-refresher-owner"
+    try:
+        op = subprocess.run(
+            [
+                sys.executable, str(owner_helper),
+                "--bigmac-baseline", str(args.bigmac_baseline),
+                "--mac-baseline", str(args.mac_baseline),
+                "--vps-hub-baseline", str(args.vps_hub_baseline),
+                "--expect", "vps-hub",
+                "--require-vps-units-loaded",
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        owner_res = json.loads(op.stdout) if op.stdout.strip() else {"ok": False, "unverifiable": True}
+        owner_rc = op.returncode
+    except Exception as exc:
+        owner_res = {"ok": False, "unverifiable": True, "error": str(exc)}
+        owner_rc = 2
+
+    unverifiable = bool(cfg.get("unverifiable") or gate.get("unverifiable") or owner_rc == 2)
+    ok = bool(cfg["ok"] and gate["ok"] and owner_rc == 0)
+    print(json.dumps({"ok": ok, "litellm_config": cfg, "gate_auth": gate, "refresher_owner": owner_res}, indent=2, sort_keys=True))
+    if unverifiable:
+        return 2
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

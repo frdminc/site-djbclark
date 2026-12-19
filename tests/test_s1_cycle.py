@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -17,6 +18,8 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+
+import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 CYCLE = REPO / "bin" / "s1_cycle.py"
@@ -238,6 +241,107 @@ class TestWaitIdle(CycleTestCase):
         free = subprocess.run(self.argv("wait-idle", "--timeout", "1"),
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(free.returncode, 0)
+
+
+class TestLaunchdRenderedS1HermesRemote(CycleTestCase):
+    """Prove roles/site_agents s1-ingest plist renders ProgramArguments cleanly into s1_cycle.py."""
+
+    def _render_plist_program_args(self, mode: str, host: str) -> list[str]:
+        defaults = yaml.safe_load((REPO / "roles" / "site_agents" / "defaults" / "main.yml").read_text(encoding="utf-8"))
+        self.assertEqual(defaults["site_agents_s1_ingest_hermes_source_mode"], "local")
+        self.assertEqual(defaults["site_agents_s1_ingest_hermes_source_host"], "")
+
+        tmpl = (REPO / "roles" / "site_agents" / "templates" / "s1-ingest.plist.j2").read_text(encoding="utf-8")
+        # Render Jinja2 template deterministically with real role variables.
+        try:
+            from jinja2 import Template
+            rendered = Template(tmpl).render(
+                site_agents_s1_ingest_label="com.djbclark.s1-ingest",
+                site_agents_s1_ingest_python=sys.executable,
+                site_agents_s1_ingest_bin_dir=str(REPO / "bin"),
+                site_agents_s1_ingest_deadline_seconds=3000,
+                site_agents_s1_ingest_hermes_source_mode=mode,
+                site_agents_s1_ingest_hermes_source_host=host,
+                site_agents_s1_ingest_calendar_minutes=[7, 22, 37, 52],
+                site_agents_s1_ingest_log=str(self.data / "s1.log"),
+                site_agents_s1_ingest_error_log=str(self.data / "s1.err.log"),
+                site_agents_home=str(self.data),
+                site_agents_homebrew_prefix="/opt/homebrew",
+                site_agents_s1_ingest_nice=10,
+            )
+        except ImportError:
+            rendered = (
+                tmpl.replace("{{ site_agents_s1_ingest_label }}", "com.djbclark.s1-ingest")
+                .replace("{{ site_agents_s1_ingest_python }}", sys.executable)
+                .replace("{{ site_agents_s1_ingest_bin_dir }}", str(REPO / "bin"))
+                .replace("{{ site_agents_s1_ingest_deadline_seconds }}", "3000")
+                .replace("{{ site_agents_s1_ingest_hermes_source_mode }}", mode)
+                .replace("{{ site_agents_s1_ingest_log }}", str(self.data / "s1.log"))
+                .replace("{{ site_agents_s1_ingest_error_log }}", str(self.data / "s1.err.log"))
+                .replace("{{ site_agents_home }}", str(self.data))
+                .replace("{{ site_agents_homebrew_prefix }}", "/opt/homebrew")
+                .replace("{{ site_agents_s1_ingest_nice }}", "10")
+            )
+            import re as _re
+            if host.strip():
+                rendered = _re.sub(
+                    r"\{% if site_agents_s1_ingest_hermes_source_host.*?%\}(.*?)\{% endif %\}",
+                    rf"        <string>--hermes-source-host</string>\n        <string>{host.strip()}</string>",
+                    rendered,
+                    flags=_re.DOTALL,
+                )
+            else:
+                rendered = _re.sub(
+                    r"\{% if site_agents_s1_ingest_hermes_source_host.*?%\}.*?\{% endif %\}",
+                    "",
+                    rendered,
+                    flags=_re.DOTALL,
+                )
+            rendered = _re.sub(
+                r"\{% for minute in site_agents_s1_ingest_calendar_minutes %\}.*?\{% endfor %\}",
+                "<dict><key>Minute</key><integer>7</integer></dict>",
+                rendered,
+                flags=_re.DOTALL,
+            )
+        plist = plistlib.loads(rendered.encode("utf-8"))
+        return list(plist["ProgramArguments"])
+
+    def test_rendered_remote_dispatch_failure_no_fallback_and_rollback_to_local(self) -> None:
+        # 1. Remote mode (vps-hub): ONLY hermes-sink gets --remote-ssh vps-hub
+        remote_prog = self._render_plist_program_args("remote", "vps-hub")
+        cmd = [*remote_prog, "--no-quiet-hours", "--data-dir", str(self.data), "--bin-dir", str(self.bin), "--db", "/nonexistent/s1.sqlite3"]
+        res = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.stubs / "s1_hermes.ran").read_text(), "--db /nonexistent/s1.sqlite3 sink --remote-ssh vps-hub")
+        self.assertEqual((self.stubs / "s1_claude.ran").read_text(), "--db /nonexistent/s1.sqlite3 scan --quiet")
+
+        # 2. Remote failure MUST fail cycle (rc=1), keep NO local fallback, and run other producers
+        (self.stubs / "s1_hermes.ran").unlink()
+        fail_env = dict(self.env, STUB_S1_HERMES="fail")
+        res_fail = subprocess.run(cmd, env=fail_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertEqual((self.stubs / "s1_hermes.ran").read_text(), "--db /nonexistent/s1.sqlite3 sink --remote-ssh vps-hub")
+        self.assertTrue(self.ran("s1_search"))
+        self.assertIn("step=hermes-sink status=failed rc=3", self.log())
+
+        # 3. Rollback to local (empty host) restores local `sink`
+        local_prog = self._render_plist_program_args("local", "")
+        self.assertNotIn("--hermes-source-host", local_prog)
+        cmd_local = [*local_prog, "--no-quiet-hours", "--data-dir", str(self.data), "--bin-dir", str(self.bin), "--db", "/nonexistent/s1.sqlite3"]
+        res_local = subprocess.run(cmd_local, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(res_local.returncode, 0, res_local.stderr)
+        self.assertEqual((self.stubs / "s1_hermes.ran").read_text(), "--db /nonexistent/s1.sqlite3 sink")
+
+    def test_invalid_missing_contradictory_remote_config_fails_closed(self) -> None:
+        for bad_args in (
+            ["--hermes-source-mode", "remote"],
+            ["--hermes-source-mode", "remote", "--hermes-source-host", "-bad"],
+            ["--hermes-source-mode", "local", "--hermes-source-host", "vps-hub"],
+            ["--hermes-source-mode", "bogus"],
+            ["--hermes-source-host", "vps-hub"],
+        ):
+            r = self.run_cycle(*bad_args)
+            self.assertEqual(r.returncode, 2, f"expected exit 2 for {bad_args}, got {r.returncode}: {r.stderr}")
 
 
 if __name__ == "__main__":

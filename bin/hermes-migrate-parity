@@ -1,0 +1,2026 @@
+#!/usr/bin/env python3
+"""Fail-closed Hermes migration parity checker (schema v4, D8/D9-hardened).
+
+Eliminates every false-green bypass and enforces strict stage-gated machine evidence:
+  - Whole-tree ~/.hermes manifest: fails closed on missing entries AND unenumerated extra target entries.
+  - Machine-checked Layer-2 platform_transforms (before_sha256, after_sha256, kind/semantic rule;
+    path-only sets NEVER authorize arbitrary changed bytes).
+  - G1 Two-Layer .git parity: HEAD, remote, refs, index_sha256, object counts, fsck_ok, Layer-1
+    bundle_sha256, and enumerated porcelain deltas; nested hermes-agent clean (dirty_count==0) + remote.
+  - Exact snapshot parity during staged/pre-release (and >= growth post-cutover) for:
+      * ALL ~/.hermes SQLite DBs (exact table sets + exact per-table row counts)
+      * Basic Memory memory.db tables/rows, backup DBs/modes, and whole-file kb/md + hermes-memory manifests
+      * LiteLLM PostgreSQL :5433 same-snapshot dump_sha256 + exact selected & all-table row counts.
+  - Full declarative NixOS unit coverage (Hermes, LiteLLM, PG, Basic Memory, arXiv, Paper Search,
+    Firecrawl, SIPB proxy, Bot Screen/VNC) with LoadState==loaded + User check + /proc/<pid>/environ TZ.
+  - Mandatory post-cutover evidence: Paseo provider disabled,
+    doctor green/red map, MCP tool counts, Shortwave >= 2 deliveries, Bot Screen, recaptured
+    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt.
+  - Closed ALLOWED_RETIRED_COMMANDS manifest (no arbitrary --retire-command bypass).
+  - Full 4-axis cron classification across 100% of jobs + duplicate memory-journal cron 1ccb235e9d50
+    fail-closed check + baseline_health (exit-10 alert vs drift vs gating transport/interpreter errors).
+  - Evidence binding: asserts source/target hostnames (bigmac -> vps-hub), run_id, capture ordering,
+    and freshness window (exit 2 on stale/wrong-host captures).
+
+Sets umask 077. Never prints secret values.
+Exit codes: 0 full parity, 1 gap(s) (rollback), 2 unverifiable (hold).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hermes_shortwave_bridge as shortwave_bridge  # noqa: E402
+from hermes_external_inventory_evidence import validate_hosts  # noqa: E402
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def compute_receipt_sha256(obj: dict[str, Any]) -> str:
+    """Canonical SHA-256 over a receipt object excluding its own `receipt_sha256` field."""
+    body = {k: v for k, v in obj.items() if k != "receipt_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def seal_receipt(obj: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of `obj` stamped with its canonical `receipt_sha256`."""
+    out = dict(obj)
+    out["receipt_sha256"] = compute_receipt_sha256(out)
+    return out
+
+
+REQUIRED_SCHEMA = 4
+MANIFEST_KEY_RE = re.compile(r'^\s*([A-Z][A-Z0-9_]+)\s*=\s*\{')
+
+NON_GATING_ENV_KEYS = {"OMLX_API_KEY", "OPENCODE_GO_API_KEY"}
+ENV_KEY_ALIASES = {"HERMES_CLINE_API_KEY": "CLINE_API_KEY"}
+REQUIRED_VPS_BROKER_KEYS = {
+    "HERMES_MCP_TOKEN",
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+    "XAI_OAUTH_BRIDGE_TOKEN",
+    "CLINE_PASS_KEY_2_TE",
+    "LITELLM_MASTER_KEY",
+    "LITELLM_SALT_KEY",
+}
+
+# Closed set of commands reviewed for explicit retirement on Linux (no arbitrary CLI bypass!)
+ALLOWED_RETIRED_COMMANDS = {"mo"}
+
+# Structured default Layer-2 platform_transforms (two-layer worktree rule).
+# For non-canonical file/script transforms, runtime manifest entries MUST supply verified
+# `before_sha256` and `after_sha256` digests matching source & target; path names alone never pass!
+DEFAULT_PLATFORM_TRANSFORMS: dict[str, dict[str, Any]] = {
+    "skills/bailian-docs-llm-wiki": {"kind": "symlink_home_remap"},
+    "skills/bailian-model-recommend": {"kind": "symlink_home_remap"},
+    "skills/bailian-train-deploy": {"kind": "symlink_home_remap"},
+    "config.yaml": {"kind": "config_host_transform"},
+    "cron/jobs.json": {"kind": "cron_disposition_transform"},
+    ".env": {"kind": "dotenv_nonsecret_render"},
+    "cron/scripts/check-llm-backend-health.sh": {"kind": "script_linux_port"},
+    "cron/scripts/check-graft-wiring.sh": {"kind": "script_linux_port"},
+    "cron/scripts/check-gateway-fork-invariants.sh": {"kind": "script_linux_port"},
+}
+
+ALLOWED_HOST_CONFIG_PATHS = {
+    "dashboard.host",
+    "dashboard.public_url",
+    "dashboard.bind",
+}
+EXPECTED_VPS_DASHBOARD_URL = "http://100.82.208.87:9119"
+EXPECTED_S1_LEGACY_URI = "file:///Users/djbclark/.hermes/state.db"
+
+# Complete 4-axis cron job classification manifest (execution_hosts, external_state_paths,
+# commands, delivery_route, cadence, baseline_health).
+CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
+    "d57379d219a6": {
+        "name": "launchd crash-loop watchdog",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/Library/LaunchAgents"],
+        "commands": ["check-launchd-loops.sh", "launchctl"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "every 360m",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "32b6ee6385da": {
+        "name": "TCC Grant Watchdog",
+        "execution_hosts": ["bigmac", "mac"],
+        "external_state_paths": ["/Library/Application Support/com.apple.TCC"],
+        "commands": ["tcc-audit-watchdog.sh"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "every 60m",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "55e1cc2744a4": {
+        "name": "macOS daemon disables",
+        "execution_hosts": ["bigmac", "mac"],
+        "external_state_paths": ["/System/Library/LaunchDaemons"],
+        "commands": ["check-macos-daemon-disables.sh"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "every 60m",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "27f41da1b93a": {
+        "name": "Weekly mo cleanup reminder",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/Library/Logs/mole"],
+        "commands": ["mo"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "Sat 03:14",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "a5a1d18b8389": {
+        "name": "Orca upstream watch",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["/Applications/Orca.app"],
+        "commands": ["bin/orca_upstream_watch.py", "defaults"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "baseline_alert_exit_10",
+        "vps_enabled": False,
+    },
+    "aba7fec8f5f8": {
+        "name": "Orca cow watch",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["/Applications/Orca.app"],
+        "commands": ["bin/orca_upstream_watch.py", "defaults"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "686a1823ce6d": {
+        "name": "Agent fleet morning summary",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/.cache/aiuse", "~/.claude/projects", "~/.local/state/agent-stats/stats.sqlite3"],
+        "commands": ["agent_stats.py"],
+        "delivery_route": "mac_collector_remote_aggregate_disabled_on_vps",
+        "cadence": "daily",
+        "baseline_health": "baseline_alert_exit_10",
+        "vps_enabled": False,
+    },
+    "9af9aeff6a7f": {
+        "name": "Hermes pool burn alert",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/.cache/aiuse", "~/.claude/projects", "~/.local/state/agent-stats/stats.sqlite3"],
+        "commands": ["agent_stats.py"],
+        "delivery_route": "mac_collector_remote_aggregate_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "7815f71831f5": {
+        "name": "Session cache-expiry watch",
+        "execution_hosts": ["bigmac", "mac"],
+        "external_state_paths": ["~/.claude/projects", "~/.local/state/session-watch/alerted.json", "~/.local/state/agent-stats/stats.sqlite3"],
+        "commands": ["ps"],
+        "delivery_route": "mac_interactive_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "9d3c911fc0c5": {
+        "name": "Shortwave Todos Sync",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/Library/Application Support/Shortwave", "~/.hermes/inbox/shortwave-todos"],
+        "commands": ["shortwave-todos-sync"],
+        "delivery_route": "mac_atomic_push_bridge",
+        "cadence": "every 30m",
+        "baseline_health": "baseline_red_drift",
+        "vps_enabled": False,
+    },
+    "ac5b83ee2df8": {
+        "name": "Gateway Fork Invariants",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/hermes-agent"],
+        "commands": ["check-gateway-fork-invariants.sh", "systemctl"],
+        "delivery_route": "vps_systemd_timer",
+        "cadence": "every 360m",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "1ccb235e9d50": {
+        "name": "Memory Journal Consumer (duplicate of launchd/systemd timer)",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db"],
+        "commands": ["hermes --run-module cron.scripts.memory_journal_consumer"],
+        "delivery_route": "vps_systemd_timer_dedup",
+        "cadence": "every 5m",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "4620fcd9c175": {
+        "name": "Hermes context-size warning",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db", "~/.local/state/hermes-context-watch/alerted.json"],
+        "commands": ["hermes-context-watch"],
+        "delivery_route": "vps_portable_with_external_state_copy",
+        "cadence": "periodic",
+        "baseline_health": "green",
+        "vps_enabled": True,
+    },
+    "b75bca72f1cf": {
+        "name": "LLM Backend Health",
+        "execution_hosts": ["bigmac", "vps-hub"],
+        "external_state_paths": ["~/Library/Logs/litellm", "systemd:litellm.service"],
+        "commands": ["python3"],
+        "delivery_route": "dual_host_split_linux_port_plus_retained_mac",
+        "cadence": "periodic",
+        "baseline_health": "green",
+        "vps_enabled": True,
+    },
+    "39d3abfde579": {
+        "name": "Graft Wiring",
+        "execution_hosts": ["bigmac", "vps-hub"],
+        "external_state_paths": ["/opt/homebrew", "~/.config"],
+        "commands": ["graft", "python3"],
+        "delivery_route": "dual_host_split_linux_port_plus_retained_mac",
+        "cadence": "periodic",
+        "baseline_health": "baseline_red_drift",
+        "vps_enabled": True,
+    },
+    "062d7913eeb1": {
+        "name": "Plocate Reindex Watchdog",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["/var/lib/plocate"],
+        "commands": ["plocate"],
+        "delivery_route": "vps_portable_after_plocate_provisioned",
+        "cadence": "every 360m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "f821be766a47": {
+        "name": "Funnel Health (historical)",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["check-funnel-health.sh"],
+        "delivery_route": "historical_disabled",
+        "cadence": "every 5m",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "9e0629a2a54d": {
+        "name": "Gateway Process Health (historical)",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["check-gateway-process-health.sh"],
+        "delivery_route": "historical_disabled",
+        "cadence": "every 15m",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "38e26afc7395": {
+        "name": "watchdogd cleanup reminder (historical)",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["watchdogd-cleanup-reminder.sh"],
+        "delivery_route": "historical_disabled",
+        "cadence": "one-shot",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    # Remaining 17 source Hermes cron jobs (complete 36/36 static classification with boolean vps_enabled):
+    "011cbe513d21": {
+        "name": "Historical disabled cron 011cbe513d21",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["hermes-cron"],
+        "delivery_route": "historical_disabled",
+        "cadence": "disabled",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "0b6fed6d562b": {
+        "name": "Gmail index incremental sync",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/gmail/index.db", "~/.hermes/gmail/oauth.json"],
+        "commands": ["hermes-gmail-sync"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 5m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "0bc80a3e5570": {
+        "name": "Daily log warning digest",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/logs"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "14 3 * * *",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "17af0eeb3949": {
+        "name": "Memory architecture v2 and Link spike status",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["hermes-cron"],
+        "delivery_route": "historical_disabled",
+        "cadence": "every 5m",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "403aa97a79e3": {
+        "name": "memory-curator-decision-reminder",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/memories"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 1440m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "58601d6dc480": {
+        "name": "Memory Size Watchdog",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/memories"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 360m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "61817e4f5f4f": {
+        "name": "core#6332 simulate-json probe watch",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 720m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "620007b6e61b": {
+        "name": "memory-curator-metrics",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/memories"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 10080m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "8486ce778b40": {
+        "name": "Provider Health Watchdog",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["hermes-cron"],
+        "delivery_route": "historical_disabled",
+        "cadence": "every 720m",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "99ad3d7baac7": {
+        "name": "Memory architecture research status watchdog",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["hermes-cron"],
+        "delivery_route": "historical_disabled",
+        "cadence": "every 5m",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "a8a064848597": {
+        "name": "Historical disabled cron a8a064848597",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["hermes-cron"],
+        "delivery_route": "historical_disabled",
+        "cadence": "disabled",
+        "baseline_health": "disabled",
+        "vps_enabled": False,
+        "receipt_required": False,
+    },
+    "aba012d57227": {
+        "name": "Session Audit Summary",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/sessions", "~/.hermes/state.db"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 1440m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "d3a72deec191": {
+        "name": "DNS migration watchdog",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "0 9 * * *",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "e437ac81ee56": {
+        "name": "hermes-heartbeat",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 5m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "e849f838d025": {
+        "name": "Domain transfer watchdog",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "0 9 * * *",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "f335bd14471f": {
+        "name": "Memory patch watch",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/memories"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "0 9 * * 1",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+    "f6947bbe1aa1": {
+        "name": "Memory verbatim archive",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/memories"],
+        "commands": ["hermes-cron"],
+        "delivery_route": "vps_portable",
+        "cadence": "every 60m",
+        "baseline_health": "green",
+        "vps_enabled": True,
+        "receipt_required": True,
+    },
+}
+
+# Ensure every classified job explicitly declares receipt_required.
+for _jid, _spec in CRON_JOB_CLASSIFICATIONS.items():
+    _spec.setdefault("receipt_required", bool(_spec.get("vps_enabled") or (_spec.get("execution_hosts") and _spec.get("baseline_health") != "disabled")))
+
+
+def classify_cron_run_outcome(job_id: str, exit_code: int, *, transport_error: bool = False) -> str:
+    """Distinguish intentional exit-10/drift baseline alerts from gating transport/interpreter failures."""
+    if transport_error or exit_code in (126, 127, 255):
+        return "gating_transport_or_interpreter_failure"
+    spec = CRON_JOB_CLASSIFICATIONS.get(job_id, {})
+    bh = spec.get("baseline_health", "green")
+    if job_id in MAC_BRIDGED_CRONS:
+        return "baseline_red_drift_preserved" if exit_code == 2 else "gating_job_failure"
+    if exit_code == 0:
+        return "ok"
+    if exit_code == 10 and bh == "baseline_alert_exit_10":
+        return "baseline_alert_preserved"
+    if bh == "baseline_red_drift":
+        return "baseline_red_drift_preserved"
+    return "gating_job_failure"
+
+MAC_ONLY_DISABLED_CRONS = {
+    jid for jid, spec in CRON_JOB_CLASSIFICATIONS.items()
+    if spec["delivery_route"] in (
+        "mac_only_disabled_on_vps",
+        "mac_collector_remote_aggregate_disabled_on_vps",
+        "mac_interactive_disabled_on_vps",
+    )
+}
+MAC_BRIDGED_CRONS = {"9d3c911fc0c5"}
+SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8", "1ccb235e9d50"}
+LINUX_REWRITTEN_CRONS = {"b75bca72f1cf", "39d3abfde579"}
+HELD_DEP_CRONS = {"062d7913eeb1"}
+HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395"}
+
+# Full declarative NixOS unit set (Hermes + ALL host-local dependencies + Bot Screen)
+REQUIRED_LOADED_NIXOS_UNITS = (
+    "hermes-gateway.service",
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-mcp-auth.service",
+    "xai-oauth-bridge.service",
+    "xai-oauth-auth.service",
+    "signal-cli-hermes.service",
+    "hermes-memory-journal.service",
+    "hermes-memory-journal.timer",
+    "hermes-gateway-fork-invariants.service",
+    "hermes-gateway-fork-invariants.timer",
+    "litellm.service",
+    "litellm-postgres.service",
+    "basic-memory-mcp.service",
+    "arxiv-mcp.service",
+    "paper-search-mcp.service",
+    "firecrawl-router-open.service",
+    "sipb-llms-proxy.service",
+    "hermes-bot-screen.service",
+)
+NIXOS_TZ_REQUIRED_UNITS = (
+    "hermes-gateway.service",
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-memory-journal.service",
+    "hermes-gateway-fork-invariants.service",
+)
+# Units that MUST be explicitly stopped/inactive during staged & pre-release (dual-run prevention)
+STAGED_HELD_NIXOS_UNITS = (
+    "hermes-gateway.service",
+    "xai-oauth-bridge.service",
+    "xai-oauth-auth.service",
+    "signal-cli-hermes.service",
+    "hermes-memory-journal.service",
+    "hermes-memory-journal.timer",
+)
+# Units that MUST be active/running post-cutover (timers active, oneshot services may be idle between ticks)
+POST_CUTOVER_ACTIVE_NIXOS_UNITS = (
+    "hermes-gateway.service",
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-mcp-auth.service",
+    "xai-oauth-bridge.service",
+    "xai-oauth-auth.service",
+    "signal-cli-hermes.service",
+    "hermes-memory-journal.timer",
+    "hermes-gateway-fork-invariants.timer",
+)
+
+TAILNET_ONLY_PORTS = {
+    "9119": {"100.82.208.87"},
+    "14012": {"100.82.208.87"},
+}
+LOOPBACK_ONLY_PORTS = {
+    "4000", "5433", "8890", "14011",
+    "18765", "18790", "18791", "18796", "18800", "18802", "18805",
+}
+LOOPBACK_ADDRS = {"127.0.0.1", "::1"}
+STAGED_REQUIRED_PORTS = {"9119", "18790", "18791", "4000", "5433", "8890", "18796", "18800", "18802", "18805"}
+HELD_PRE_CUTOVER_PORTS = {"14011", "14012", "18765"}
+
+REQUIRED_PRESERVED_SERVE_ROUTES = {
+    "443": ("/", "127.0.0.1:8642"),
+    "7263": ("/", "127.0.0.1:7263"),
+}
+
+DEFAULT_MIN_MCP_TOOLS = {
+    "arxiv": 19,
+    "basic-memory": 16,
+    "bezalel": 80,
+    "paper-search": 57,
+    "siyuan": 31,
+}
+
+BASELINE_GREEN_PROVIDERS = {
+    "xai", "openai_codex", "openrouter", "github", "opencode_go",
+    "alibaba_coding_plan", "browser", "cline2_broker",
+}
+BASELINE_RED_NON_GATING_PROVIDERS = {
+    "alibaba_dashscope", "nous_portal", "minimax_oauth", "cline",
+    "cline2_dotenv", "goose_scout", "image_gen", "browser_cdp", "a2a",
+}
+
+
+def parse_secretspec_manifest_keys(path: Path | None) -> set[str]:
+    if path is None or not path.is_file():
+        return set()
+    keys: set[str] = set()
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = MANIFEST_KEY_RE.match(line)
+            if m:
+                keys.add(m.group(1))
+    return keys
+
+
+def parse_mcp_test_output(text: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    pat = re.compile(r"\b([a-z0-9][a-z0-9_-]*)\b[^\n]*?\b(\d+)\s+tools?\b", re.IGNORECASE)
+    for line in text.splitlines():
+        m = pat.search(line)
+        if m:
+            counts[m.group(1).lower()] = int(m.group(2))
+    return counts
+
+
+def _parse_iso_utc(val: Any) -> dt.datetime | None:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        return parsed if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _short_host(h: Any) -> str:
+    if not isinstance(h, str):
+        return ""
+    return h.strip().split(".")[0].lower()
+
+
+def _diff_recursive(b: Any, t: Any, path: str, gaps: list[str], allow_paths: set[str] | None = None) -> None:
+    if allow_paths and path in allow_paths:
+        return
+    if type(b) is not type(t):
+        gaps.append(f"{path}: type mismatch baseline={type(b).__name__} target={type(t).__name__}")
+        return
+    if isinstance(b, dict):
+        for k in sorted(set(b.keys()) | set(t.keys())):
+            sub = f"{path}.{k}" if path else str(k)
+            if allow_paths and sub in allow_paths:
+                continue
+            if k not in t:
+                gaps.append(f"{sub}: missing on target")
+            elif k not in b:
+                gaps.append(f"{sub}: unexpected extra key on target")
+            else:
+                _diff_recursive(b[k], t[k], sub, gaps, allow_paths)
+    elif isinstance(b, list):
+        if len(b) != len(t):
+            gaps.append(f"{path}: list length mismatch baseline={len(b)} target={len(t)}")
+            return
+        for idx, (bi, ti) in enumerate(zip(b, t)):
+            _diff_recursive(bi, ti, f"{path}[{idx}]", gaps, allow_paths)
+    elif b != t:
+        # M2: Never print raw string values in gap text (avoid leaking unrecognized config values).
+        if isinstance(b, str) or isinstance(t, str):
+            gaps.append(f"{path}: value mismatch (redacted)")
+        else:
+            gaps.append(f"{path}: value mismatch baseline={b!r} target={t!r}")
+
+
+def _validate_snapshot(snap: Any, label: str, unverifiable: list[str]) -> bool:
+    if not isinstance(snap, dict):
+        unverifiable.append(f"{label} snapshot is not a JSON object")
+        return False
+    if snap.get("schema") != REQUIRED_SCHEMA:
+        unverifiable.append(f"{label} snapshot schema={snap.get('schema')!r} (expected {REQUIRED_SCHEMA})")
+        return False
+    if not _short_host(snap.get("hostname")):
+        unverifiable.append(f"{label} snapshot missing valid hostname")
+        return False
+    if not isinstance(snap.get("tree_manifest"), dict) or len(snap["tree_manifest"]) == 0:
+        unverifiable.append(f"{label} snapshot has missing or empty tree_manifest (refusing vacuous parity)")
+        return False
+    for req in ("git_worktree", "auth", "config", "cron", "sqlite_dbs", "sensitive_file_modes"):
+        if not isinstance(snap.get(req), dict):
+            unverifiable.append(f"{label} snapshot missing required dict section '{req}'")
+            return False
+    if snap["auth"].get("parse_error"):
+        unverifiable.append(f"{label} auth.json parse_error: {snap['auth']['parse_error']}")
+        return False
+    if snap["config"].get("parse_error"):
+        unverifiable.append(f"{label} config.yaml parse_error: {snap['config']['parse_error']}")
+        return False
+    if snap["cron"].get("parse_error"):
+        unverifiable.append(f"{label} cron/jobs.json parse_error: {snap['cron']['parse_error']}")
+        return False
+    if snap["git_worktree"].get("error"):
+        unverifiable.append(f"{label} git_worktree error: {snap['git_worktree']['error']}")
+        return False
+    for db_name, db_info in snap["sqlite_dbs"].items():
+        if isinstance(db_info, dict) and db_info.get("error"):
+            unverifiable.append(f"{label} sqlite {db_name} error: {db_info['error']}")
+            return False
+    return True
+
+
+def _check_mode_hardened(mode_str: Any) -> bool:
+    if not isinstance(mode_str, str) or not re.match(r"^[0-7]{3,4}$", mode_str):
+        return False
+    return (int(mode_str, 8) & 0o077) == 0
+
+
+def _normalize_transforms(platform_transforms: dict[str, dict[str, Any]] | set[str] | list[str]) -> dict[str, dict[str, Any]]:
+    """Normalize transform manifest; bare path names have NO verified digests and will fail arbitrary byte changes."""
+    if isinstance(platform_transforms, dict):
+        return {str(k): (v if isinstance(v, dict) else {}) for k, v in platform_transforms.items()}
+    return {str(p): {"kind": "unverified_path_only"} for p in platform_transforms}
+
+
+def _verify_file_transform(rel: str, bent: dict[str, Any], tent: dict[str, Any], spec: dict[str, Any] | None) -> tuple[bool, str | None]:
+    """Verify a changed file against a machine-checked transform spec (never allow arbitrary bytes!)."""
+    if bent.get("sha256") == tent.get("sha256"):
+        return True, None
+    b_canon = bent.get("canonical_sha256")
+    t_canon = tent.get("canonical_sha256")
+    if spec is None:
+        # Even without a transform entry, pure /Users -> /home canonicalization on eligible metadata files is checked strictly
+        if b_canon and t_canon and b_canon == t_canon:
+            return True, None
+        return False, f"~/.hermes file digest mismatch on target: {rel}"
+
+    kind = spec.get("kind", "")
+    # Semantic config/cron/dotenv transforms are verified by their deep structured parity checks PLUS optional digests
+    if kind in ("config_host_transform", "cron_disposition_transform", "dotenv_nonsecret_render"):
+        if spec.get("before_sha256") and spec["before_sha256"] != bent.get("sha256"):
+            return False, f"transform {rel} before_sha256 mismatch"
+        if spec.get("after_sha256") and spec["after_sha256"] != tent.get("sha256"):
+            return False, f"transform {rel} after_sha256 mismatch"
+        return True, None
+
+    if kind == "canonical_home_remap":
+        if b_canon and t_canon and b_canon == t_canon:
+            return True, None
+        return False, f"transform {rel} (canonical_home_remap) failed canonical digest check"
+
+    # Script ports or any other file transform MUST carry explicit matching before_sha256 AND after_sha256!
+    if spec.get("before_sha256") and spec.get("after_sha256"):
+        if spec["before_sha256"] == bent.get("sha256") and spec["after_sha256"] == tent.get("sha256"):
+            return True, None
+        return False, f"transform {rel} before/after sha256 receipt mismatch"
+    return False, f"target file {rel} changed arbitrary bytes without verified before_sha256/after_sha256 transform receipt"
+
+
+def _validated_activation(
+    readiness: Any,
+    pre_release: Any,
+    baseline: dict[str, Any],
+    target: dict[str, Any],
+    expected_target: str,
+    gaps: list[str],
+) -> dt.datetime | None:
+    if not isinstance(readiness, dict) or not isinstance(pre_release, dict):
+        gaps.append("post-cutover parity requires readiness and pre-release target evidence")
+        return None
+    run_id = baseline.get("run_id")
+    for label, item in (("readiness", readiness), ("pre-release target", pre_release)):
+        if (
+            item.get("run_id") != run_id
+            or _short_host(item.get("hostname")) != expected_target
+            or item.get("receipt_sha256") != compute_receipt_sha256(item)
+        ):
+            gaps.append(f"{label} evidence has an invalid seal, host, or run ID")
+            return None
+    before = readiness.get("before")
+    after = readiness.get("after")
+    if (
+        readiness.get("ok") is not True
+        or readiness.get("mode") != "gateway-ready"
+        or pre_release.get("phase") != "pre-release"
+        or not isinstance(before, dict)
+        or not isinstance(after, dict)
+        or before.get("running") is not False
+        or before.get("held") is not True
+        or after.get("held") is not False
+        or after.get("running") is not True
+        or after.get("loop_tick_ready") is not True
+        or any(
+            snapshot.get("platform") != "systemd"
+            or snapshot.get("target") != "hermes-gateway.service"
+            for snapshot in (before, after)
+        )
+    ):
+        gaps.append("readiness evidence must observe the held gateway transition to ready")
+        return None
+    activation = _parse_iso_utc(after.get("captured_at_utc"))
+    held = _parse_iso_utc(before.get("captured_at_utc"))
+    captured_pre = _parse_iso_utc(pre_release.get("collected_at_utc"))
+    captured_post = _parse_iso_utc(target.get("collected_at_utc"))
+    source = _parse_iso_utc(baseline.get("collected_at_utc"))
+    if (
+        activation is None or held is None or captured_pre is None
+        or captured_post is None or source is None
+        or not source < captured_pre
+        or not held <= captured_pre < activation <= captured_post
+    ):
+        gaps.append("readiness evidence must follow the sealed pre-release capture and precede the final target capture")
+        return None
+    return activation
+
+
+def _complete_git_manifest(manifest: Any) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    if any(not isinstance(manifest.get(key), dict) for key in ("meta_files", "objects", "reflogs", "refs_files")):
+        return False
+    return (
+        {"HEAD", "index", "config"} <= manifest["meta_files"].keys()
+        and bool(manifest["objects"])
+        and bool(manifest["refs_files"] or "packed-refs" in manifest["meta_files"])
+    )
+
+
+def _validate_shortwave_receipts(
+    receipt: Any,
+    root: Path | None,
+    run_id: str,
+    activation: dt.datetime | None,
+    target_capture: dt.datetime | None,
+    gaps: list[str],
+    warnings: list[str],
+) -> None:
+    if root is None or not shortwave_bridge.valid_seal(receipt):
+        gaps.append("post-cutover parity requires a sealed run-bound Shortwave delivery artifact")
+        return
+    captured = _parse_iso_utc(receipt.get("captured_at_utc"))
+    if (
+        activation is None or target_capture is None or captured is None
+        or not activation <= captured <= target_capture
+    ):
+        gaps.append("Shortwave evidence capture must follow verified activation and precede the final target capture")
+        return
+    boundary = receipt.get("cutover_started_at_utc")
+    if _parse_iso_utc(boundary) != activation:
+        gaps.append("Shortwave evidence cutover boundary differs from verified activation")
+        return
+    try:
+        observed = shortwave_bridge.evidence(root, run_id, boundary, receipt["captured_at_utc"])
+    except (OSError, ValueError, TypeError) as exc:
+        gaps.append(f"Shortwave target evidence failed verification: {exc}")
+        return
+    if receipt != observed:
+        gaps.append("Shortwave envelope differs from the exact target receipt set")
+        return
+    warnings.append("Shortwave delivery proved; source collection remains baseline red")
+
+
+def check_parity(
+    baseline: dict[str, Any],
+    target: dict[str, Any],
+    manifest_keys: set[str],
+    platform_transforms: dict[str, dict[str, Any]] | set[str] | list[str],
+    stage: str = "staged",
+    expect_tz: str = "America/New_York",
+    expect_cron_count: int | None = None,
+    require_bot_screen: bool = False,
+    mcp_tool_counts: dict[str, int] | None = None,
+    doctor_green_map: dict[str, bool] | None = None,
+    shortwave_deliveries: int | None = None,
+    allow_non_nixos_target: bool = False,
+    require_pg_parity: bool = True,
+    require_external_parity: bool = True,
+    retired_commands: set[str] | None = None,
+    external_inventory: dict[str, Any] | None = None,
+    post_external_inventory: dict[str, Any] | None = None,
+    s1_post_checkpoint_id: int | None = None,
+    s1_min_checkpoint_id: int = 296825,
+    s1_boundary_receipt: dict[str, Any] | None = None,
+    expect_source_host: str | None = "bigmac",
+    expect_target_host: str | None = "vps-hub",
+    enforce_freshness: bool = False,
+    max_age_minutes: int = 240,
+    require_source_surfaces: set[str] | None = None,
+    require_external_inventory: bool = True,
+    cron_receipts: dict[str, Any] | None = None,
+    cutover_started_at_utc: str | None = None,
+    activation_evidence: dict[str, Any] | None = None,
+    pre_release_target: dict[str, Any] | None = None,
+    shortwave_receipts: dict[str, Any] | None = None,
+    shortwave_receipt_root: Path | None = None,
+) -> dict[str, Any]:
+    gaps: list[str] = []
+    unverifiable: list[str] = []
+    warnings: list[str] = []
+
+    if not _validate_snapshot(baseline, "baseline", unverifiable) or not _validate_snapshot(target, "target", unverifiable):
+        return {"ok": False, "unverifiable": unverifiable, "gaps": gaps, "warnings": warnings}
+
+    # Final rollout captures must carry the collector's seal.
+    for label_s, snap_s in (("baseline", baseline), ("target", target)):
+        if stage in ("pre-release", "post-cutover") or "receipt_sha256" in snap_s:
+            s_dig = str(snap_s.get("receipt_sha256") or "").strip()
+            if not HEX64_RE.match(s_dig) or s_dig != compute_receipt_sha256(snap_s):
+                unverifiable.append(f"{label_s} snapshot receipt_sha256 invalid or tampered")
+    if stage in ("pre-release", "post-cutover") and (
+        baseline.get("phase") != "final-source" or target.get("phase") != stage
+    ):
+        unverifiable.append(f"{stage} parity needs a final-source baseline and a {stage} target capture")
+
+    # R2 H1: Refuse vacuous source baselines where ALL optional external surfaces are absent (or required ones missing)!
+    surface_present = {
+        "signal_state": bool((baseline.get("signal_state") or {}).get("present")),
+        "litellm_pg": bool((baseline.get("litellm_pg") or {}).get("reachable")),
+        "basic_memory": bool((baseline.get("basic_memory") or {}).get("present")),
+        "arxiv_papers": bool((baseline.get("arxiv_papers") or {}).get("present")),
+        "external_skills": bool((baseline.get("external_skills") or {}).get("present")),
+        "bailian": bool((baseline.get("bailian") or {}).get("present")),
+    }
+    if require_source_surfaces is not None:
+        for sname in sorted(require_source_surfaces):
+            if sname in surface_present and not surface_present[sname]:
+                unverifiable.append(f"required source surface '{sname}' absent/unreachable in baseline (refusing vacuous parity)")
+    elif not any(surface_present.values()):
+        unverifiable.append("source baseline lacks ALL external surfaces (signal/pg/basic_memory/arxiv/skills/bailian); refusing vacuous parity")
+
+    # R2 M3: Compare exclusion_allowlist if recorded on both baseline and target
+    if baseline.get("exclusion_allowlist") and target.get("exclusion_allowlist"):
+        if baseline["exclusion_allowlist"] != target["exclusion_allowlist"]:
+            gaps.append("exclusion_allowlist mismatch between baseline and target captures")
+
+    # Evidence binding: host identity, mandatory equal run_id, ordering, freshness
+    if expect_source_host and _short_host(baseline.get("hostname")) != expect_source_host.lower():
+        unverifiable.append(f"baseline hostname={baseline.get('hostname')!r} does not match expected source host {expect_source_host!r}")
+    if expect_target_host and _short_host(target.get("hostname")) != expect_target_host.lower():
+        unverifiable.append(f"target hostname={target.get('hostname')!r} does not match expected target host {expect_target_host!r}")
+    b_run_id = str(baseline.get("run_id") or "").strip()
+    t_run_id = str(target.get("run_id") or "").strip()
+    if not b_run_id or not t_run_id:
+        unverifiable.append(f"both baseline and target snapshots MUST include a non-empty run_id (baseline={b_run_id!r}, target={t_run_id!r})")
+    elif b_run_id != t_run_id:
+        unverifiable.append(f"run_id mismatch: baseline={b_run_id!r} target={t_run_id!r}")
+    activation_ts = None
+    if stage == "post-cutover":
+        activation_ts = _validated_activation(
+            activation_evidence, pre_release_target, baseline, target,
+            (expect_target_host or "vps-hub").lower(), gaps,
+        )
+    if enforce_freshness:
+        b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
+        t_ts = _parse_iso_utc(target.get("collected_at_utc"))
+        now = dt.datetime.now(dt.timezone.utc)
+        if b_ts is None or t_ts is None:
+            unverifiable.append("missing or invalid collected_at_utc timestamp on baseline or target")
+        else:
+            if (now - b_ts).total_seconds() > max_age_minutes * 60:
+                unverifiable.append(f"stale baseline capture ({baseline.get('collected_at_utc')}, > {max_age_minutes}m)")
+            if (b_ts - now).total_seconds() > 60:
+                unverifiable.append(f"baseline capture timestamp is in the future ({baseline.get('collected_at_utc')})")
+            if (now - t_ts).total_seconds() > max_age_minutes * 60:
+                unverifiable.append(f"stale target capture ({target.get('collected_at_utc')}, > {max_age_minutes}m)")
+            if (t_ts - now).total_seconds() > 60:
+                unverifiable.append(f"target capture timestamp is in the future ({target.get('collected_at_utc')})")
+            if t_ts < b_ts:
+                unverifiable.append(f"target capture ({target.get('collected_at_utc')}) predates baseline ({baseline.get('collected_at_utc')})")
+
+    if unverifiable:
+        return {"ok": False, "unverifiable": unverifiable, "gaps": gaps, "warnings": warnings}
+
+    # Platform gate MUST NOT be skipped silently off-nixos (C1/B8)
+    if target.get("platform") != "nixos" and not allow_non_nixos_target:
+        gaps.append(f"target platform is {target.get('platform')!r}, expected 'nixos' (NixOS gates cannot be skipped)")
+
+    transforms = _normalize_transforms(platform_transforms)
+
+    # 1. Whole-tree ~/.hermes manifest parity (A1 + repro #1 & #2)
+    b_tree = baseline["tree_manifest"]
+    t_tree = target["tree_manifest"]
+    b_sens = baseline["sensitive_file_modes"]
+    t_sens = target["sensitive_file_modes"]
+
+    for rel, bent in sorted(b_tree.items()):
+        tent = t_tree.get(rel)
+        if tent is None:
+            gaps.append(f"missing ~/.hermes entry on target: {rel}")
+            continue
+        if bent.get("type") != tent.get("type"):
+            gaps.append(f"~/.hermes entry type mismatch for {rel}: baseline={bent.get('type')} target={tent.get('type')}")
+            continue
+        if tent.get("error"):
+            unverifiable.append(f"target ~/.hermes entry unreadable: {rel}: {tent['error']}")
+            continue
+        if tent.get("owner_class") not in (None, "self"):
+            gaps.append(f"target ~/.hermes entry {rel} has non-self owner_class={tent.get('owner_class')}")
+
+        tspec = transforms.get(rel)
+        if bent.get("type") == "file":
+            ok_tf, tf_err = _verify_file_transform(rel, bent, tent, tspec)
+            if not ok_tf and tf_err:
+                gaps.append(tf_err)
+        elif bent.get("type") == "symlink":
+            if bent.get("link_target_sha256") != tent.get("link_target_sha256"):
+                b_lc = bent.get("link_target_canonical_sha256")
+                t_lc = tent.get("link_target_canonical_sha256")
+                if not (tspec and tspec.get("kind") == "symlink_home_remap" and b_lc and t_lc and b_lc == t_lc):
+                    gaps.append(f"~/.hermes symlink target mismatch for {rel} (not a verified symlink_home_remap transform)")
+
+        b_mode = bent.get("mode")
+        t_mode = tent.get("mode")
+        if b_mode and t_mode and bent.get("type") == "file":
+            if (int(b_mode, 8) & 0o077) == 0 and (int(t_mode, 8) & 0o077) != 0:
+                gaps.append(f"target file {rel} loosened mode from {b_mode} to {t_mode}")
+
+    # Repro #1: Reject ANY unexpected extra target tree entry not in baseline or an explicit verified 'add' transform!
+    for rel in sorted(set(t_tree.keys()) - set(b_tree.keys())):
+        tspec = transforms.get(rel)
+        tent = t_tree[rel]
+        if not (tspec and tspec.get("kind") == "add" and tspec.get("after_sha256") and tspec["after_sha256"] == tent.get("sha256")):
+            gaps.append(f"unexpected extra ~/.hermes entry on target (not in source or verified add transform): {rel}")
+
+    # 2. Top-level ~/.hermes/.git parity under Two-Layer Rule + index/objects/bundle
+    b_git = baseline["git_worktree"]
+    t_git = target["git_worktree"]
+    if b_git.get("is_git_repo"):
+        if not t_git.get("is_git_repo"):
+            gaps.append("target ~/.hermes is NOT a Git worktree (source ~/.hermes .git worktree must be preserved)")
+        else:
+            if b_git.get("head_sha") != t_git.get("head_sha"):
+                gaps.append(f"~/.hermes git HEAD mismatch: baseline={b_git.get('head_sha')} target={t_git.get('head_sha')}")
+            if b_git.get("remote_url_sha256") != t_git.get("remote_url_sha256"):
+                gaps.append("~/.hermes git origin remote identity mismatch")
+            if b_git.get("refs_sha256") != t_git.get("refs_sha256"):
+                gaps.append("~/.hermes git refs digest mismatch")
+            if not b_git.get("index_sha256") or not t_git.get("index_sha256"):
+                gaps.append("~/.hermes .git/index SHA-256 missing on baseline or target")
+            elif b_git.get("index_sha256") != t_git.get("index_sha256"):
+                gaps.append(f"~/.hermes .git/index SHA-256 mismatch: baseline={b_git.get('index_sha256')} target={t_git.get('index_sha256')}")
+            if t_git.get("fsck_ok") is not True:
+                gaps.append("target ~/.hermes git fsck --no-dangling not confirmed true")
+            if stage in ("pre-release", "post-cutover"):
+                b_bun = str(b_git.get("bundle_sha256") or "").strip()
+                t_bun = str(t_git.get("bundle_sha256") or "").strip()
+                if not HEX64_RE.match(b_bun) or b_bun != t_bun:
+                    gaps.append("Layer-1 immutable git bundle_sha256 missing, non-64-hex, or mismatched at final stage")
+                b_tar = str(b_git.get("git_snapshot_tar_sha256") or "").strip()
+                t_tar = str(t_git.get("git_snapshot_tar_sha256") or "").strip()
+                if not HEX64_RE.match(b_tar) or b_tar != t_tar:
+                    gaps.append("Layer-1 immutable .git snapshot tar sha256 missing, non-64-hex, or mismatched at final stage")
+            else:
+                if b_git.get("bundle_sha256") and t_git.get("bundle_sha256") != b_git.get("bundle_sha256"):
+                    gaps.append("Layer-1 immutable git bundle_sha256 mismatch")
+                if b_git.get("git_snapshot_tar_sha256") and t_git.get("git_snapshot_tar_sha256") != b_git.get("git_snapshot_tar_sha256"):
+                    gaps.append("Layer-1 immutable .git snapshot tar sha256 mismatch")
+            b_co = b_git.get("count_objects") or {}
+            t_co = t_git.get("count_objects") or {}
+            if b_co:
+                b_objs = int(b_co.get("count", 0)) + int(b_co.get("in-pack", 0))
+                t_objs = int(t_co.get("count", 0)) + int(t_co.get("in-pack", 0))
+                if t_objs < b_objs:
+                    gaps.append(f"~/.hermes git object count regression: target={t_objs} < baseline={b_objs}")
+
+            # Recursive .git internal manifest: REQUIRED on BOTH baseline and target when is_git_repo=True
+            b_im = b_git.get("git_internal_manifest")
+            t_im = t_git.get("git_internal_manifest")
+            if not isinstance(b_im, dict) or not b_im:
+                gaps.append("baseline ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
+            elif not isinstance(t_im, dict) or not t_im:
+                gaps.append("target ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
+            elif stage in ("pre-release", "post-cutover") and not (
+                _complete_git_manifest(b_im) and _complete_git_manifest(t_im)
+            ):
+                gaps.append("final Git capture must include metadata, object files, refs, and reflog inventory")
+            else:
+                for mf_name, b_ent in sorted((b_im.get("meta_files") or {}).items()):
+                    t_ent = (t_im.get("meta_files") or {}).get(mf_name)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256"):
+                        gaps.append(f"~/.hermes .git/{mf_name} mismatch or missing on target")
+                for obj_rel, b_ent in sorted((b_im.get("objects") or {}).items()):
+                    t_ent = (t_im.get("objects") or {}).get(obj_rel)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256") or t_ent.get("size") != b_ent.get("size"):
+                        gaps.append(f"~/.hermes .git/{obj_rel} missing or altered on target (unreachable/non-ref objects must be preserved)")
+                for log_rel, b_ent in sorted((b_im.get("reflogs") or {}).items()):
+                    t_ent = (t_im.get("reflogs") or {}).get(log_rel)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256") or t_ent.get("size") != b_ent.get("size"):
+                        gaps.append(f"~/.hermes .git/{log_rel} reflog missing or altered on target")
+                for ref_rel, b_ent in sorted((b_im.get("refs_files") or {}).items()):
+                    t_ent = (t_im.get("refs_files") or {}).get(ref_rel)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256"):
+                        gaps.append(f"~/.hermes .git/{ref_rel} ref file missing or altered on target")
+
+            b_porc = {e["path"]: e["status"] for e in b_git.get("porcelain_entries", [])}
+            t_porc = {e["path"]: e["status"] for e in t_git.get("porcelain_entries", [])}
+            for p, st in sorted(b_porc.items()):
+                if t_porc.get(p) != st:
+                    gaps.append(f"~/.hermes git porcelain drift for {p}: baseline={st!r} target={t_porc.get(p)!r}")
+            for p, st in sorted(t_porc.items()):
+                if p not in b_porc:
+                    tspec = transforms.get(p)
+                    if not (tspec and tspec.get("kind") != "unverified_path_only" and st.strip() == "M"):
+                        gaps.append(f"unexpected new ~/.hermes git porcelain entry on target: {st!r} {p} (not a verified platform_transform)")
+
+    # Nested hermes-agent repo: HEAD + clean working tree + expected fork remote
+    b_agent = baseline.get("hermes_agent_repo", {})
+    t_agent = target.get("hermes_agent_repo", {})
+    if b_agent.get("present"):
+        if b_agent.get("head_sha") and t_agent.get("head_sha") != b_agent.get("head_sha"):
+            gaps.append(f"nested hermes-agent HEAD mismatch: baseline={b_agent.get('head_sha')} target={t_agent.get('head_sha')}")
+        if t_agent.get("dirty_count") != 0:
+            gaps.append(f"nested hermes-agent repo is dirty or unverifiable on target (dirty_count={t_agent.get('dirty_count')!r})")
+        if b_agent.get("remote_url_sha256") and t_agent.get("remote_url_sha256") != b_agent.get("remote_url_sha256"):
+            gaps.append("nested hermes-agent fork remote identity mismatch")
+
+    # 3. Recursive sensitive-file 0600 hardening + directory 0700 checks
+    if target.get("hermes_home_mode") and target["hermes_home_mode"] != "0700":
+        gaps.append(f"target ~/.hermes dir mode must be 0700 (got {target['hermes_home_mode']})")
+    for path_key, info in sorted(t_sens.items()):
+        if not _check_mode_hardened(info.get("mode")):
+            gaps.append(f"sensitive file {path_key} on target has permissive mode {info.get('mode')!r} (must be 0600)")
+    for path_key in sorted(b_sens.keys()):
+        if path_key.startswith("hermes/") and path_key not in t_sens:
+            rel_short = path_key[len("hermes/"):]
+            if rel_short not in transforms:
+                gaps.append(f"source sensitive file missing from target audit: {path_key}")
+
+    # 4. B5: Live SecretSpec broker presence booleans
+    broker_info = target.get("broker_keys")
+    if not isinstance(broker_info, dict) or not broker_info.get("ok"):
+        unverifiable.append(f"target sudo-secretspec broker key presence unverifiable: {broker_info}")
+    else:
+        broker_present = broker_info.get("present", {})
+        base_env = set(baseline.get("env_keys", [])) - NON_GATING_ENV_KEYS
+        required_keys = set(REQUIRED_VPS_BROKER_KEYS)
+        for k in base_env:
+            mapped = ENV_KEY_ALIASES.get(k, k)
+            if mapped in manifest_keys or any(w in mapped for w in ("KEY", "TOKEN", "SECRET", "PASS")):
+                required_keys.add(mapped)
+        tgt_env = set(target.get("env_keys", []))
+        for k in sorted(required_keys):
+            if k not in manifest_keys:
+                gaps.append(f"required secret key {k} missing from tracked secretspec-manifest.toml")
+            if not broker_present.get(k, False):
+                gaps.append(f"required secret key {k} NOT seeded/present in live vps-hub sudo-secretspec broker")
+        for k in sorted(base_env):
+            mapped = ENV_KEY_ALIASES.get(k, k)
+            if mapped not in tgt_env and not broker_present.get(mapped, False):
+                gaps.append(f"baseline .env key {k} (mapped {mapped}) missing from both target .env and live broker")
+
+    # 5. Deep recursive auth.json parity + mandatory post-cutover doctor green/red split (repro #6)
+    b_auth = baseline["auth"]
+    t_auth = target["auth"]
+    if b_auth.get("present"):
+        if not t_auth.get("present"):
+            gaps.append("target auth.json missing")
+        else:
+            if b_auth.get("active_provider") != t_auth.get("active_provider"):
+                gaps.append(f"auth.active_provider mismatch: baseline={b_auth.get('active_provider')!r} target={t_auth.get('active_provider')!r}")
+            _diff_recursive(b_auth.get("suppressed_sources", []), t_auth.get("suppressed_sources", []), "auth.suppressed_sources", gaps)
+            _diff_recursive(b_auth.get("providers", {}), t_auth.get("providers", {}), "auth.providers", gaps)
+            _diff_recursive(b_auth.get("credential_pool_counts", {}), t_auth.get("credential_pool_counts", {}), "auth.credential_pool_counts", gaps)
+            _diff_recursive(b_auth.get("credential_pool", {}), t_auth.get("credential_pool", {}), "auth.credential_pool", gaps)
+
+    if stage == "post-cutover" and doctor_green_map is None:
+        gaps.append("post-cutover parity REQUIRES doctor provider health evidence (--doctor-json)")
+    elif doctor_green_map is not None:
+        for prov in sorted(BASELINE_GREEN_PROVIDERS):
+            if doctor_green_map.get(prov) is not True:
+                gaps.append(f"baseline-green provider/capability '{prov}' is NOT green on target")
+        for prov in sorted(BASELINE_RED_NON_GATING_PROVIDERS):
+            if doctor_green_map.get(prov) is False:
+                warnings.append(f"baseline-red provider '{prov}' remains non-gating")
+
+    # 6. Full sanitized config.yaml parity + explicit vps-hub dashboard public URL
+    b_cfg = baseline["config"]
+    t_cfg = target["config"]
+    if b_cfg.get("present"):
+        if not t_cfg.get("present"):
+            gaps.append("target config.yaml missing")
+        else:
+            _diff_recursive(b_cfg.get("tree", {}), t_cfg.get("tree", {}), "", gaps, allow_paths=ALLOWED_HOST_CONFIG_PATHS)
+            if t_cfg.get("dashboard_public_url") != EXPECTED_VPS_DASHBOARD_URL:
+                gaps.append(f"target config dashboard.public_url must be {EXPECTED_VPS_DASHBOARD_URL!r}, got {t_cfg.get('dashboard_public_url')!r}")
+
+    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup + mandatory post-cutover Shortwave
+    b_cron = baseline["cron"]
+    t_cron = target["cron"]
+    b_jobs = b_cron.get("jobs", {})
+    t_jobs = t_cron.get("jobs", {})
+    if expect_cron_count is not None and len(t_jobs) != expect_cron_count:
+        gaps.append(f"target cron job count={len(t_jobs)}, expected exact {expect_cron_count}")
+    if len(b_jobs) != len(t_jobs):
+        gaps.append(f"cron job count mismatch: baseline={len(b_jobs)} target={len(t_jobs)}")
+
+    t_svcs = target.get("services", {})
+    classified_jobs: dict[str, dict[str, Any]] = {}
+    for jid, bjob in sorted(b_jobs.items()):
+        tjob = t_jobs.get(jid)
+        if tjob is None:
+            gaps.append(f"missing cron job on target: {jid}")
+            continue
+        if jid not in CRON_JOB_CLASSIFICATIONS:
+            gaps.append(f"unclassified cron job id {jid!r} (name={bjob.get('name')!r}) missing from CRON_JOB_CLASSIFICATIONS")
+            continue
+        classified_jobs[jid] = dict(CRON_JOB_CLASSIFICATIONS[jid])
+        if jid in MAC_ONLY_DISABLED_CRONS or jid in HISTORICAL_DISABLED_CRONS:
+            if tjob.get("enabled"):
+                gaps.append(f"Mac-only/historical cron job {jid} MUST be disabled on vps-hub")
+        elif jid in MAC_BRIDGED_CRONS:
+            if tjob.get("enabled"):
+                gaps.append(f"Mac-bridged cron job {jid} (Shortwave Todos) MUST be disabled on vps-hub")
+        elif jid in SYSTEMD_PORTED_CRONS:
+            if tjob.get("enabled"):
+                gaps.append(f"systemd-ported/dedup cron job {jid} MUST be disabled in Hermes cron on vps-hub (single scheduler owner)")
+                if jid == "1ccb235e9d50" and (t_svcs.get("hermes-memory-journal.timer") or {}).get("load_state") == "loaded":
+                    gaps.append("duplicate memory-journal schedulers: BOTH cron 1ccb235e9d50 and hermes-memory-journal.timer are runnable")
+        elif jid in HELD_DEP_CRONS:
+            deps = tjob.get("script_deps", {})
+            if not tjob.get("enabled"):
+                gaps.append(f"cron job {jid} (Plocate Reindex Watchdog) must be enabled on vps-hub after plocate is provisioned")
+            elif "plocate" in deps.get("missing_tools", []):
+                gaps.append(f"cron job {jid} (Plocate Reindex Watchdog) enabled on vps-hub while plocate is missing")
+        elif jid in LINUX_REWRITTEN_CRONS:
+            if bjob.get("enabled") != tjob.get("enabled"):
+                gaps.append(f"Linux-rewritten cron job {jid} enabled mismatch")
+            if bjob.get("schedule") != tjob.get("schedule"):
+                gaps.append(f"Linux-rewritten cron job {jid} schedule mismatch")
+        else:
+            if bjob.get("enabled") != tjob.get("enabled"):
+                gaps.append(f"portable cron job {jid} enabled mismatch: baseline={bjob.get('enabled')} target={tjob.get('enabled')}")
+            if bjob.get("schedule") != tjob.get("schedule"):
+                gaps.append(f"portable cron job {jid} schedule mismatch: baseline={bjob.get('schedule')} target={tjob.get('schedule')}")
+            if bjob.get("canonical_payload_sha256") != tjob.get("canonical_payload_sha256"):
+                gaps.append(f"portable cron job {jid} payload mismatch on target")
+
+        if tjob.get("enabled"):
+            deps = tjob.get("script_deps", {})
+            if deps.get("interpreter_ok") is False:
+                gaps.append(f"enabled cron job {jid} has missing interpreter on target: {deps.get('shebang')!r}")
+            if deps.get("hardcoded_missing_bins"):
+                gaps.append(f"enabled cron job {jid} references missing hardcoded binaries: {deps['hardcoded_missing_bins']}")
+            if deps.get("missing_tools"):
+                gaps.append(f"enabled cron job {jid} missing required tools: {deps['missing_tools']}")
+
+    # Reject any unexpected extra target cron job not in baseline or CRON_JOB_CLASSIFICATIONS
+    for jid in sorted(set(t_jobs.keys()) - set(b_jobs.keys())):
+        gaps.append(f"unexpected extra cron job on target not in baseline: {jid!r}")
+
+    # Mandatory post-cutover typed cron execution receipts keyed by (job, execution_host), bound to run_id,
+    # explicit cutover/activation boundary, validated envelope capture timestamp, upper capture bound, and canonical receipt_sha256.
+    if stage == "post-cutover" and cron_receipts is None:
+        gaps.append("post-cutover parity REQUIRES typed cron execution receipts (--cron-receipts)")
+    elif cron_receipts is not None:
+        if not isinstance(cron_receipts, dict):
+            unverifiable.append("cron_receipts must be a JSON object")
+        else:
+            rec_run = str(cron_receipts.get("run_id") or "").strip()
+            if not rec_run or rec_run != b_run_id:
+                gaps.append(f"cron_receipts missing or mismatched run_id (got {rec_run!r}, expected {b_run_id!r})")
+            rec_digest = str(cron_receipts.get("receipt_sha256") or "").strip()
+            if not HEX64_RE.match(rec_digest) or rec_digest != compute_receipt_sha256(cron_receipts):
+                gaps.append("cron_receipts receipt_sha256 missing, invalid hex, or does not match canonical body")
+
+            b_ts_ref = _parse_iso_utc(baseline.get("collected_at_utc"))
+            t_ts_ref = _parse_iso_utc(target.get("collected_at_utc"))
+            now_ref = dt.datetime.now(dt.timezone.utc)
+
+            # 1. Validate sealed envelope collected_at_utc (valid, fresh, order-bound, not future)
+            env_ts = _parse_iso_utc(cron_receipts.get("collected_at_utc"))
+            if env_ts is None:
+                gaps.append("cron_receipts missing or invalid collected_at_utc envelope timestamp")
+            else:
+                if b_ts_ref is not None and env_ts <= b_ts_ref:
+                    gaps.append(f"cron_receipts collected_at_utc ({cron_receipts.get('collected_at_utc')}) does not postdate pre-release baseline")
+                if enforce_freshness and (now_ref - env_ts).total_seconds() > max_age_minutes * 60:
+                    gaps.append(f"cron_receipts collected_at_utc is stale ({cron_receipts.get('collected_at_utc')}, > {max_age_minutes}m)")
+                if (env_ts - now_ref).total_seconds() > 60:
+                    gaps.append(f"cron_receipts collected_at_utc is in the future ({cron_receipts.get('collected_at_utc')})")
+                if stage == "post-cutover" and (t_ts_ref is None or env_ts > t_ts_ref):
+                    gaps.append("cron_receipts must be collected before the final target capture")
+
+            sealed_cutover = cron_receipts.get("cutover_started_at_utc")
+            cutover_ts = _parse_iso_utc(sealed_cutover)
+            if stage == "post-cutover" and (
+                activation_ts is None
+                or cutover_ts != activation_ts
+                or sealed_cutover != cutover_started_at_utc
+            ):
+                gaps.append("cron receipt and CLI cutover boundary must match the verified readiness evidence")
+            if cutover_ts is not None:
+                if b_ts_ref is not None and cutover_ts <= b_ts_ref:
+                    gaps.append("cutover_started_at_utc MUST be strictly after pre-release baseline collected_at_utc")
+                if env_ts is not None and env_ts < cutover_ts:
+                    gaps.append("cron_receipts collected_at_utc predates cutover_started_at_utc activation boundary")
+                if t_ts_ref is not None and cutover_ts > t_ts_ref:
+                    gaps.append("cutover_started_at_utc is after target post-cutover capture collected_at_utc")
+
+            rec_map = cron_receipts.get("jobs") if isinstance(cron_receipts.get("jobs"), dict) else {}
+            if stage == "post-cutover":
+                expected_keys = {
+                    f"{jid}@{host}"
+                    for jid, job in b_jobs.items()
+                    if (spec := CRON_JOB_CLASSIFICATIONS.get(jid))
+                    and spec.get("receipt_required") and (job.get("enabled") or spec.get("vps_enabled"))
+                    for host in spec.get("execution_hosts", [])
+                }
+                if not isinstance(cron_receipts.get("jobs"), dict) or set(rec_map) != expected_keys:
+                    gaps.append("cron receipt keys must equal the required job and execution host set")
+            for jid, bjob in sorted(b_jobs.items()):
+                spec = CRON_JOB_CLASSIFICATIONS.get(jid)
+                if not spec:
+                    continue
+                if spec.get("receipt_required") and (bjob.get("enabled") or spec.get("vps_enabled")):
+                    for exp_host in spec.get("execution_hosts", []):
+                        # Accept keyed by "jid@host" or nested jobs[jid][host]
+                        rec = rec_map.get(f"{jid}@{exp_host}")
+                        if stage != "post-cutover" and rec is None and isinstance(rec_map.get(jid), dict) and exp_host in rec_map[jid]:
+                            rec = rec_map[jid][exp_host]
+                        if not isinstance(rec, dict):
+                            gaps.append(f"missing typed cron execution receipt for ({jid}, {exp_host})")
+                            continue
+                        if _short_host(rec.get("host")) != exp_host.lower():
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) host mismatch: got {rec.get('host')!r}")
+                        item_run = str(rec.get("run_id") or (rec_run if stage != "post-cutover" else "")).strip()
+                        if item_run != b_run_id:
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) run_id mismatch: got {item_run!r}")
+                        ts_dt = _parse_iso_utc(rec.get("timestamp_utc"))
+                        if ts_dt is None:
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) missing/invalid timestamp_utc")
+                        else:
+                            if b_ts_ref is not None and ts_dt <= b_ts_ref:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc predates or equals pre-release baseline")
+                            if cutover_ts is not None and ts_dt < cutover_ts:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc predates cutover_started_at_utc activation boundary")
+                            if env_ts is not None and ts_dt > env_ts:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is after cron_receipts collected_at_utc capture")
+                            if (ts_dt - now_ref).total_seconds() > 60:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is in the future")
+                            if enforce_freshness and (now_ref - ts_dt).total_seconds() > max_age_minutes * 60:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is stale")
+                        out_sha = str(rec.get("stdout_sha256") or "").strip()
+                        if not HEX64_RE.match(out_sha):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) missing valid 64-hex stdout_sha256")
+                        if stage == "post-cutover" and not HEX64_RE.fullmatch(str(rec.get("execution_record_sha256") or "")):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) is missing its execution record digest")
+                        if "exit_code" not in rec or isinstance(rec["exit_code"], bool) or not isinstance(rec["exit_code"], int):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) missing integer exit_code")
+                            continue
+                        outcome = classify_cron_run_outcome(jid, rec["exit_code"], transport_error=bool(rec.get("transport_error")))
+                        if outcome not in ("ok", "baseline_alert_preserved", "baseline_red_drift_preserved"):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) failed with outcome={outcome} (exit_code={rec['exit_code']})")
+
+    # Mandatory post-cutover Shortwave recurring delivery receipt (repro #6)
+    if stage == "post-cutover":
+        _validate_shortwave_receipts(
+            shortwave_receipts, shortwave_receipt_root, b_run_id,
+            activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
+        )
+    elif shortwave_deliveries is not None and shortwave_deliveries < 2:
+        gaps.append(f"Shortwave recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries})")
+
+    # 8. ALL authoritative SQLite DBs under ~/.hermes — EXACT table/row parity in staged/pre-release (repro #3!)
+    b_dbs = baseline["sqlite_dbs"]
+    t_dbs = target["sqlite_dbs"]
+    for db_name, bdb in sorted(b_dbs.items()):
+        tdb = t_dbs.get(db_name)
+        if not isinstance(tdb, dict) or not tdb.get("present"):
+            gaps.append(f"authoritative SQLite DB missing on target: {db_name}")
+            continue
+        if tdb.get("quick_check") != "ok":
+            gaps.append(f"target SQLite {db_name} quick_check={tdb.get('quick_check')!r}")
+        b_tbls = bdb.get("tables") or {}
+        t_tbls = tdb.get("tables") or {}
+        for tbl, bcnt in sorted(b_tbls.items()):
+            tcnt = t_tbls.get(tbl)
+            if tcnt is None:
+                gaps.append(f"target SQLite {db_name} missing table {tbl}")
+            elif stage in ("staged", "pre-release"):
+                if tcnt != bcnt:
+                    gaps.append(f"target SQLite {db_name}.{tbl} exact snapshot mismatch (stage={stage}): target={tcnt} != baseline={bcnt}")
+            else:
+                if tcnt < bcnt:
+                    gaps.append(f"target SQLite {db_name}.{tbl} row regression: {tcnt} < {bcnt}")
+        if stage in ("staged", "pre-release"):
+            for extra_tbl in sorted(set(t_tbls.keys()) - set(b_tbls.keys())):
+                gaps.append(f"target SQLite {db_name} has unexpected extra table {extra_tbl} (stage={stage})")
+
+    # 9. Full declarative NixOS units LoadState == loaded + ActiveState per stage + host_timezone==UTC + per-process TZ
+    for u in REQUIRED_LOADED_NIXOS_UNITS:
+        ust = t_svcs.get(u)
+        if not isinstance(ust, dict) or not ust.get("probe_ok", False):
+            unverifiable.append(f"target systemd unit {u} status unverifiable")
+        elif ust.get("load_state") != "loaded":
+            unverifiable.append(f"target systemd unit {u} LoadState={ust.get('load_state')!r} (expected 'loaded')")
+        elif ust.get("user") and ust["user"] != "djbclark":
+            gaps.append(f"target systemd unit {u} runs as User={ust['user']!r} (expected 'djbclark')")
+
+    if stage in ("staged", "pre-release"):
+        for u in STAGED_HELD_NIXOS_UNITS:
+            ust = t_svcs.get(u) or {}
+            act = str(ust.get("active_state") or "").strip().lower()
+            if ust.get("running") is not False or act != "inactive":
+                gaps.append(f"held unit {u} MUST be stopped/inactive during stage={stage} (running={ust.get('running')!r}, active_state={act!r})")
+    elif stage == "post-cutover":
+        for u in POST_CUTOVER_ACTIVE_NIXOS_UNITS:
+            ust = t_svcs.get(u) or {}
+            if not ust.get("running") and ust.get("active_state") != "active":
+                gaps.append(f"required unit {u} MUST be active/running post-cutover")
+        for oneshot in ("hermes-memory-journal.service", "hermes-gateway-fork-invariants.service"):
+            ust = t_svcs.get(oneshot) or {}
+            if ust.get("result") == "failed":
+                gaps.append(f"oneshot unit {oneshot} last Result=failed post-cutover")
+
+    if target.get("platform") == "nixos":
+        tgt_host_tz = target.get("host_timezone")
+        if not tgt_host_tz:
+            unverifiable.append("target NixOS host_timezone missing/unverifiable")
+        elif tgt_host_tz != "UTC":
+            gaps.append(f"target NixOS host_timezone must remain 'UTC' (got {tgt_host_tz!r}); only Hermes service processes set TZ={expect_tz}")
+
+    base_tz = baseline.get("host_timezone")
+    if base_tz and base_tz != expect_tz:
+        warnings.append(f"baseline host_timezone={base_tz!r} differs from --expect-tz={expect_tz!r}")
+    for u in NIXOS_TZ_REQUIRED_UNITS:
+        ust = t_svcs.get(u, {})
+        if ust.get("tz") != expect_tz:
+            gaps.append(f"target unit {u} effective TZ={ust.get('tz')!r} (expected {expect_tz!r})")
+        elif ust.get("running") and ust.get("tz_source") != "proc_environ":
+            gaps.append(f"running target unit {u} TZ was not read from /proc/<MainPID>/environ (tz_source={ust.get('tz_source')!r})")
+
+    # 10. Non-vacuous per-stage listener presence & bind assertions
+    if not target.get("listeners_probe_ok", False):
+        unverifiable.append(f"target listener probe failed/unverifiable: {target.get('listeners_meta')}")
+    else:
+        listeners = (target.get("listeners_meta") or {}).get("ports", {})
+        required_ports = set(STAGED_REQUIRED_PORTS)
+        if stage == "post-cutover":
+            required_ports |= HELD_PRE_CUTOVER_PORTS
+        for p in sorted(required_ports, key=int):
+            if not listeners.get(p):
+                gaps.append(f"required vps-hub listener port {p} is NOT listening (stage={stage})")
+        if stage in ("staged", "pre-release"):
+            for p in sorted(HELD_PRE_CUTOVER_PORTS, key=int):
+                if listeners.get(p):
+                    gaps.append(f"held port {p} MUST NOT listen during stage={stage}")
+        for port_str, allowed in sorted(TAILNET_ONLY_PORTS.items()):
+            bad = [a for a in listeners.get(port_str, []) if a not in allowed]
+            if bad:
+                gaps.append(f"port {port_str} must bind ONLY to {sorted(allowed)}, observed: {bad}")
+        for port_str in sorted(LOOPBACK_ONLY_PORTS, key=int):
+            bad = [a for a in listeners.get(port_str, []) if a not in LOOPBACK_ADDRS]
+            if bad:
+                gaps.append(f"port {port_str} must be loopback-only (127.0.0.1/::1), observed: {bad}")
+
+    # 11. Pre-existing vps-hub Tailscale Serve routes (:443 and :7263)
+    ts_serve = target.get("tailscale_serve")
+    if not isinstance(ts_serve, dict) or not ts_serve.get("ok"):
+        unverifiable.append(f"target tailscale serve status unverifiable: {ts_serve}")
+    else:
+        routes = ts_serve.get("routes", {})
+        for port_str, (path, expected_substr) in REQUIRED_PRESERVED_SERVE_ROUTES.items():
+            proxy_val = routes.get(port_str, {}).get(path, "")
+            if expected_substr not in proxy_val:
+                gaps.append(f"pre-existing vps-hub Tailscale Serve :{port_str} {path} -> {expected_substr} missing/changed (got {proxy_val!r})")
+
+    # 12. Paseo Hermes provider MUST remain explicitly disabled at ALL stages (declarative hermes-gateway.service is sole owner)
+    t_paseo = target.get("paseo_hermes_provider", {})
+    if t_paseo.get("explicit_enabled") is not False:
+        gaps.append(
+            f"vps-hub Paseo Hermes provider MUST remain explicitly enabled=false at stage={stage} "
+            f"(declarative hermes-gateway.service is sole gateway owner; got {t_paseo.get('explicit_enabled')!r})"
+        )
+    if target.get("unmanaged_runtime_jobs"):
+        gaps.append(f"unmanaged com.nousresearch.hermes.runtime.* jobs present on target: {target['unmanaged_runtime_jobs']}")
+
+    # 13. Signal linked-device state
+    b_sig = baseline.get("signal_state", {})
+    t_sig = target.get("signal_state", {})
+    if b_sig.get("present"):
+        if not t_sig.get("present"):
+            gaps.append("Signal linked-device state ~/.local/share/signal-cli missing on target")
+        else:
+            if t_sig.get("dir_mode") != "0700":
+                gaps.append(f"target Signal dir mode must be 0700 (got {t_sig.get('dir_mode')!r})")
+            for sf, binfo in sorted((b_sig.get("files") or {}).items()):
+                tinfo = (t_sig.get("files") or {}).get(sf)
+                if not tinfo or tinfo.get("sha256") != binfo.get("sha256"):
+                    gaps.append(f"Signal linked-device file missing or mismatch on target: {sf}")
+    sig_svc = t_svcs.get("signal-cli-hermes.service", {})
+    if stage in ("staged", "pre-release") and sig_svc.get("running"):
+        gaps.append(f"signal-cli-hermes.service MUST be stopped during stage={stage}")
+    elif stage == "post-cutover" and not sig_svc.get("running"):
+        gaps.append("signal-cli-hermes.service MUST be running on 127.0.0.1:18765 post-cutover")
+
+    # 14. LiteLLM PostgreSQL :5433 — dump_sha256 binding + exact all-table & selected-table snapshot parity (repro #5 & supp A3)
+    if require_pg_parity:
+        b_pg = baseline.get("litellm_pg", {})
+        t_pg = target.get("litellm_pg", {})
+        if b_pg.get("reachable"):
+            if not t_pg.get("reachable"):
+                gaps.append("target LiteLLM PostgreSQL :5433 not reachable")
+            else:
+                if b_pg.get("public_table_count") != t_pg.get("public_table_count"):
+                    gaps.append(f"LiteLLM PG public table count mismatch: baseline={b_pg.get('public_table_count')} target={t_pg.get('public_table_count')}")
+                if b_pg.get("public_tables_sha256") != t_pg.get("public_tables_sha256"):
+                    gaps.append("LiteLLM PG public table list digest mismatch")
+                if stage in ("staged", "pre-release"):
+                    if not b_pg.get("dump_sha256") or b_pg.get("dump_sha256") != t_pg.get("dump_sha256"):
+                        gaps.append(f"LiteLLM PG dump_sha256 binding missing or mismatch (baseline={b_pg.get('dump_sha256')!r} target={t_pg.get('dump_sha256')!r})")
+                for map_key in ("selected_row_counts", "all_table_row_counts"):
+                    for tbl, bcnt in sorted((b_pg.get(map_key) or {}).items()):
+                        tcnt = (t_pg.get(map_key) or {}).get(tbl)
+                        if stage in ("staged", "pre-release"):
+                            if tcnt is None or tcnt != bcnt:
+                                gaps.append(f"LiteLLM PG {map_key}.{tbl} exact snapshot mismatch: target={tcnt} != baseline={bcnt}")
+                        else:
+                            if tcnt is None or tcnt < bcnt:
+                                gaps.append(f"LiteLLM PG {map_key}.{tbl} row regression: target={tcnt} < baseline={bcnt}")
+
+    # 15. External integrations: Basic Memory (SQLite rows + backup DBs + whole-file manifests!), arXiv, skills, Bailian, commands, S1
+    if require_external_parity:
+        b_bm = baseline.get("basic_memory", {})
+        t_bm = target.get("basic_memory", {})
+        if b_bm.get("present"):
+            if not t_bm.get("present"):
+                gaps.append("target ~/.basic-memory missing")
+            else:
+                if t_bm.get("dir_mode") != "0700":
+                    gaps.append(f"target ~/.basic-memory dir mode must be 0700 (got {t_bm.get('dir_mode')!r})")
+                if t_bm.get("has_mac_paths"):
+                    gaps.append("target ~/.basic-memory config still contains /Users/ macOS project paths")
+                _diff_recursive(b_bm.get("projects_canonical", {}), t_bm.get("projects_canonical", {}), "basic_memory.projects", gaps)
+                b_mdb = b_bm.get("memory_db") or {}
+                t_mdb = t_bm.get("memory_db") or {}
+                if t_mdb.get("quick_check") != "ok":
+                    gaps.append("target ~/.basic-memory/memory.db quick_check != ok")
+                # Repro #4 & supp A2: compare memory_db.tables row counts!
+                for tbl, bcnt in sorted((b_mdb.get("tables") or {}).items()):
+                    tcnt = (t_mdb.get("tables") or {}).get(tbl)
+                    if tcnt is None:
+                        gaps.append(f"target ~/.basic-memory/memory.db missing table {tbl}")
+                    elif stage in ("staged", "pre-release"):
+                        if tcnt != bcnt:
+                            gaps.append(f"target ~/.basic-memory/memory.db.{tbl} exact snapshot mismatch: target={tcnt} != baseline={bcnt}")
+                    else:
+                        if tcnt < bcnt:
+                            gaps.append(f"target ~/.basic-memory/memory.db.{tbl} row regression: target={tcnt} < baseline={bcnt}")
+                # Backup DBs preservation & 0600 modes
+                for bk_rel, bk_info in sorted((b_bm.get("backup_dbs") or {}).items()):
+                    t_bk = (t_bm.get("backup_dbs") or {}).get(bk_rel)
+                    if not t_bk or t_bk.get("sha256") != bk_info.get("sha256"):
+                        gaps.append(f"Basic Memory backup DB missing or mismatch on target: {bk_rel}")
+                    elif not _check_mode_hardened(t_bk.get("mode")):
+                        gaps.append(f"Basic Memory backup DB {bk_rel} has permissive mode {t_bk.get('mode')!r} (must be 0600)")
+                # Whole-file manifests for ~/kb/md and ~/hermes-memory (supp A2)
+                for fkey in ("kb_md_files", "hermes_memory_files"):
+                    b_fmap = b_bm.get(fkey) or {}
+                    t_fmap = t_bm.get(fkey) or {}
+                    for fn, bsha in sorted(b_fmap.items()):
+                        if t_fmap.get(fn) != bsha:
+                            gaps.append(f"Basic Memory input tree {fkey}/{fn} missing or digest mismatch on target")
+                if t_bm.get("kb_md_count", 0) < b_bm.get("kb_md_count", 0):
+                    gaps.append(f"target ~/kb/md file count {t_bm.get('kb_md_count')} < baseline {b_bm.get('kb_md_count')}")
+                if t_bm.get("hermes_memory_count", 0) < b_bm.get("hermes_memory_count", 0):
+                    gaps.append(f"target ~/hermes-memory file count {t_bm.get('hermes_memory_count')} < baseline {b_bm.get('hermes_memory_count')}")
+
+        b_ax = baseline.get("arxiv_papers", {})
+        t_ax = target.get("arxiv_papers", {})
+        if b_ax.get("present"):
+            for rel, binfo in sorted((b_ax.get("files") or {}).items()):
+                tinfo = (t_ax.get("files") or {}).get(rel)
+                if not tinfo or tinfo.get("sha256") != binfo.get("sha256"):
+                    gaps.append(f"arXiv paper missing or digest mismatch on target: {rel}")
+
+        b_sk = baseline.get("external_skills", {})
+        t_sk = target.get("external_skills", {})
+        if b_sk.get("present"):
+            t_res = t_sk.get("resolving", {})
+            for sname, sinfo in sorted((b_sk.get("resolving") or {}).items()):
+                if sname not in t_res:
+                    gaps.append(f"source-valid external skill missing on target skill-everywhere: {sname}")
+                elif sinfo.get("skill_md_sha256") and t_res[sname].get("skill_md_sha256") != sinfo.get("skill_md_sha256"):
+                    gaps.append(f"external skill {sname} SKILL.md digest mismatch on target")
+
+        b_bl = baseline.get("bailian", {})
+        t_bl = target.get("bailian", {})
+        if b_bl.get("present"):
+            if not t_bl.get("present"):
+                gaps.append("target ~/.bailian missing")
+            else:
+                if t_bl.get("dir_mode") != "0700":
+                    gaps.append(f"target ~/.bailian dir mode must be 0700 (got {t_bl.get('dir_mode')!r})")
+                if t_bl.get("config_mode") != "0600":
+                    gaps.append(f"target ~/.bailian/config.json mode must be 0600 (got {t_bl.get('config_mode')!r})")
+                if not t_bl.get("bl_bin_present"):
+                    gaps.append("target `bl` CLI missing from PATH")
+                _diff_recursive(b_bl.get("config_sanitized", {}), t_bl.get("config_sanitized", {}), "bailian.config", gaps)
+                for sk in b_bl.get("skills", []):
+                    if sk not in t_bl.get("skills", []):
+                        gaps.append(f"Bailian skill missing on target: {sk}")
+
+        # Closed ALLOWED_RETIRED_COMMANDS manifest (no arbitrary --retire-command bypass!)
+        retired = set(retired_commands or set())
+        disallowed_retire = retired - ALLOWED_RETIRED_COMMANDS
+        if disallowed_retire:
+            gaps.append(f"unapproved --retire-command bypass(es) not in closed manifest: {sorted(disallowed_retire)}")
+
+        b_cmds = baseline.get("required_commands") or {}
+        t_cmds = target.get("required_commands") or {}
+        for cmd, present in sorted(b_cmds.items()):
+            if present and not t_cmds.get(cmd, False) and cmd not in retired:
+                gaps.append(f"source-required binary '{cmd}' missing on target (install or explicitly retire)")
+
+        # External-state.json schema-v2 pre/post recapture diff (MANDATORY at staged, pre-release, AND post-cutover!)
+        def _validate_ext_inv(inv: dict[str, Any] | None, label: str, *, require_after_baseline: bool = False) -> bool:
+            if not isinstance(inv, dict):
+                gaps.append(f"stage={stage} parity REQUIRES schema-v2 {label} (--{'post-' if 'post' in label else ''}external-inventory)")
+                return False
+            if inv.get("schema_version") != 2:
+                unverifiable.append(f"{label} schema_version={inv.get('schema_version')!r} (expected 2)")
+                return False
+            inv_run = str(inv.get("run_id") or "").strip()
+            if not inv_run or inv_run != b_run_id:
+                gaps.append(f"{label} missing or mismatched run_id (got {inv_run!r}, expected {b_run_id!r})")
+                return False
+            inv_ts = _parse_iso_utc(inv.get("collected_at_utc"))
+            if inv_ts is None:
+                gaps.append(f"{label} missing or invalid collected_at_utc")
+                return False
+            now_ext = dt.datetime.now(dt.timezone.utc)
+            if (inv_ts - now_ext).total_seconds() > 60:
+                gaps.append(f"{label} collected_at_utc is in the future ({inv.get('collected_at_utc')})")
+                return False
+            if enforce_freshness:
+                if (now_ext - inv_ts).total_seconds() > max_age_minutes * 60:
+                    gaps.append(f"{label} is stale ({inv.get('collected_at_utc')}, > {max_age_minutes}m)")
+                b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
+                if require_after_baseline and b_ts is not None and inv_ts < b_ts:
+                    gaps.append(f"{label} collected_at_utc ({inv.get('collected_at_utc')}) predates baseline")
+            digest = str(inv.get("receipt_sha256") or "").strip()
+            if not HEX64_RE.match(digest) or digest != compute_receipt_sha256(inv):
+                gaps.append(f"{label} receipt_sha256 missing, invalid 64-hex, or does not match canonical body")
+                return False
+            hosts_map = inv.get("hosts")
+            if stage in ("pre-release", "post-cutover"):
+                after = None
+                if require_after_baseline:
+                    after = activation_ts if stage == "post-cutover" else _parse_iso_utc(baseline.get("collected_at_utc"))
+                try:
+                    observed = validate_hosts(
+                        hosts_map, now=now_ext, max_age_minutes=max_age_minutes,
+                        after=after,
+                    )
+                except ValueError as exc:
+                    gaps.append(f"{label} host evidence invalid: {exc}")
+                    return False
+                if _parse_iso_utc(observed) != inv_ts:
+                    gaps.append(f"{label} cannot redate the newest host capture")
+                    return False
+                target_capture = _parse_iso_utc(target.get("collected_at_utc"))
+                if require_after_baseline and (target_capture is None or inv_ts > target_capture):
+                    gaps.append(f"{label} must precede the target snapshot")
+                    return False
+            if not isinstance(hosts_map, dict):
+                gaps.append(f"{label} missing hosts mapping")
+                return False
+            missing_hosts = [h for h in ("bigmac", "mac", "vps-hub") if not isinstance(hosts_map.get(h), dict)]
+            if missing_hosts:
+                gaps.append(f"{label} missing required three-host entries: {missing_hosts}")
+                return False
+            for h in ("bigmac", "mac", "vps-hub"):
+                hdata = hosts_map[h]
+                cmds = hdata.get("commands")
+                if not isinstance(cmds, dict) or not cmds:
+                    gaps.append(f"{label} host {h!r} has empty or missing commands surface")
+                    return False
+                if h == "vps-hub" and not isinstance(hdata.get("hermes_absolute_mac_symlinks"), list):
+                    gaps.append(f"{label} host 'vps-hub' missing hermes_absolute_mac_symlinks list")
+                    return False
+            return True
+
+        need_ext = require_external_inventory or stage == "post-cutover" or external_inventory is not None or post_external_inventory is not None
+        if need_ext:
+            pre_ok = _validate_ext_inv(external_inventory, "external_inventory")
+            post_ok = _validate_ext_inv(post_external_inventory, "post_external_inventory", require_after_baseline=True)
+            if pre_ok and post_ok and external_inventory is not None and post_external_inventory is not None:
+                src_inv = (external_inventory.get("hosts") or {}).get("bigmac") or {}
+                tgt_inv = (post_external_inventory.get("hosts") or {}).get("vps-hub") or {}
+                for cmd, path_val in sorted((src_inv.get("commands") or {}).items()):
+                    if path_val and not (tgt_inv.get("commands") or {}).get(cmd) and cmd not in retired:
+                        gaps.append(f"external-state v2 required command '{cmd}' missing on post-copy vps-hub")
+                if tgt_inv.get("hermes_absolute_mac_symlinks"):
+                    gaps.append(f"external-state v2 post-copy vps-hub still has /Users/ symlinks: {tgt_inv['hermes_absolute_mac_symlinks']}")
+
+        leftover_mac_links = target.get("hermes_absolute_mac_symlinks") or []
+        if leftover_mac_links:
+            gaps.append(f"target ~/.hermes still has absolute Mac /Users/ symlink(s): {leftover_mac_links}")
+
+        b_cadj = baseline.get("cron_adjacent_state") or {}
+        t_cadj = target.get("cron_adjacent_state") or {}
+        b_cw = b_cadj.get("hermes_context_watch") or {}
+        t_cw = t_cadj.get("hermes_context_watch") or {}
+        if b_cw.get("present"):
+            if not t_cw.get("present") or t_cw.get("sha256") != b_cw.get("sha256"):
+                gaps.append("cron 4620fcd9c175 external state ~/.local/state/hermes-context-watch/alerted.json missing or mismatched on target")
+
+        # S1 evidence ingest: zero split-brain S1 scheduler on vps-hub + mandatory bound post-cutover boundary receipt!
+        t_s1 = target.get("s1_evidence") or {}
+        if t_s1.get("scheduler_loaded"):
+            gaps.append("split-brain S1 scheduler detected on vps-hub (bigmac com.djbclark.s1-ingest must remain sole S1 authority)")
+        if stage == "post-cutover":
+            if not isinstance(s1_boundary_receipt, dict):
+                gaps.append("post-cutover parity REQUIRES S1 boundary/replay receipt (--s1-receipt)")
+            else:
+                s1_run = str(s1_boundary_receipt.get("run_id") or "").strip()
+                if not s1_run or s1_run != b_run_id:
+                    gaps.append(f"S1 receipt missing or mismatched run_id (got {s1_run!r}, expected {b_run_id!r})")
+                expected_s1_host = (expect_source_host or "bigmac").lower()
+                s1_host = _short_host(s1_boundary_receipt.get("host"))
+                if s1_host != expected_s1_host:
+                    gaps.append(f"S1 receipt missing or wrong host (got {s1_boundary_receipt.get('host')!r}, expected {expected_s1_host!r})")
+                s1_ts = _parse_iso_utc(s1_boundary_receipt.get("collected_at_utc"))
+                if s1_ts is None:
+                    gaps.append("S1 receipt missing or invalid collected_at_utc")
+                else:
+                    target_ts = _parse_iso_utc(target.get("collected_at_utc"))
+                    if activation_ts is None or target_ts is None or not activation_ts <= s1_ts <= target_ts:
+                        gaps.append("S1 receipt must be collected between verified activation and the final target capture")
+                    observed = _parse_iso_utc(s1_boundary_receipt.get("post_activation_event_at_utc"))
+                    if (
+                        activation_ts is None or observed is None or not activation_ts <= observed <= s1_ts
+                        or _parse_iso_utc(s1_boundary_receipt.get("cutover_started_at_utc")) != activation_ts
+                    ):
+                        gaps.append("S1 receipt must prove an ingest from the verified activation window")
+                    now_s1 = dt.datetime.now(dt.timezone.utc)
+                    if (s1_ts - now_s1).total_seconds() > 60:
+                        gaps.append(f"S1 receipt collected_at_utc is in the future ({s1_boundary_receipt.get('collected_at_utc')})")
+                    if enforce_freshness:
+                        if (now_s1 - s1_ts).total_seconds() > max_age_minutes * 60:
+                            gaps.append(f"S1 receipt is stale ({s1_boundary_receipt.get('collected_at_utc')}, > {max_age_minutes}m)")
+                        b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
+                        if b_ts is not None and s1_ts < b_ts:
+                            gaps.append(f"S1 receipt collected_at_utc ({s1_boundary_receipt.get('collected_at_utc')}) predates baseline")
+                s1_digest = str(s1_boundary_receipt.get("receipt_sha256") or "").strip()
+                if not HEX64_RE.match(s1_digest) or s1_digest != compute_receipt_sha256(s1_boundary_receipt):
+                    gaps.append("S1 receipt receipt_sha256 missing, invalid 64-hex, or does not match canonical body")
+                if s1_boundary_receipt.get("source_uri") != EXPECTED_S1_LEGACY_URI:
+                    gaps.append(f"S1 receipt source_uri={s1_boundary_receipt.get('source_uri')!r} (must preserve {EXPECTED_S1_LEGACY_URI!r})")
+                if s1_boundary_receipt.get("replay_created") is not False or s1_boundary_receipt.get("replay_hash_match") is not True:
+                    gaps.append("S1 receipt failed boundary replay proof (requires replay_created=false and replay_hash_match=true)")
+                if int(s1_boundary_receipt.get("hermes_uri_count", 0)) != 1:
+                    gaps.append(f"S1 receipt must prove exactly 1 producer=hermes URI (got {s1_boundary_receipt.get('hermes_uri_count')!r})")
+                if s1_boundary_receipt.get("bad_stream_preserved") is not True:
+                    gaps.append("S1 receipt must prove failed/truncated stream preserved checkpoint unchanged")
+                baseline_s1 = baseline.get("s1_evidence") or {}
+                drained = baseline_s1.get("hermes_checkpoint_id")
+                before_id = s1_boundary_receipt.get("pre_checkpoint_id")
+                boundary_id = s1_boundary_receipt.get("boundary_id")
+                post_id = s1_boundary_receipt.get("post_checkpoint_id")
+                created = s1_boundary_receipt.get("created_events")
+                if (
+                    s1_boundary_receipt.get("schema_version") != 2
+                    or baseline_s1.get("scheduler_loaded") is not False
+                    or any(type(value) is not int for value in (drained, before_id, boundary_id, post_id, created))
+                    or not s1_min_checkpoint_id <= drained == before_id == boundary_id < post_id
+                    or not 1 <= created <= post_id - before_id
+                ):
+                    gaps.append("S1 receipt must prove new events and checkpoint advancement from the drained source boundary")
+        elif s1_post_checkpoint_id is not None and s1_post_checkpoint_id <= s1_min_checkpoint_id:
+            gaps.append(f"S1 Hermes checkpoint {s1_post_checkpoint_id} did not advance past cutover baseline {s1_min_checkpoint_id}")
+
+    # 16. Path (a) Linux Bot Screen + MCP tool counts (MANDATORY post-cutover!)
+    if require_bot_screen or stage == "post-cutover":
+        bs = target.get("bot_screen", {})
+        if not bs.get("ok"):
+            gaps.append(f"vps-hub Bot Screen / computer_use missing binaries: {', '.join(bs.get('missing', ['unknown']))}")
+
+    if stage == "post-cutover" and mcp_tool_counts is None:
+        gaps.append("post-cutover parity REQUIRES hermes mcp test tool-count evidence (--mcp-test-output)")
+    elif mcp_tool_counts is not None:
+        for srv, min_tools in sorted(DEFAULT_MIN_MCP_TOOLS.items()):
+            got = mcp_tool_counts.get(srv)
+            if got is None:
+                gaps.append(f"MCP server {srv} missing/failed in hermes mcp test (expected >= {min_tools} tools)")
+            elif got < min_tools:
+                gaps.append(f"MCP server {srv} returned {got} tools (< baseline {min_tools})")
+
+    return {
+        "ok": len(gaps) == 0 and len(unverifiable) == 0,
+        "unverifiable": unverifiable,
+        "baseline_host": baseline.get("hostname"),
+        "target_host": target.get("hostname"),
+        "stage": stage,
+        "gaps": gaps,
+        "warnings": warnings,
+        "cron_classifications": classified_jobs,
+        "checked": {
+            "tree_entries": len(b_tree),
+            "sensitive_files": len(t_sens),
+            "cron_jobs": len(b_jobs),
+            "sqlite_dbs": len(b_dbs),
+        },
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Verify Hermes migration parity (fail-closed, schema v4)")
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--target", type=Path, default=None)
+    parser.add_argument("--secretspec-manifest", type=Path, default=Path(__file__).resolve().parents[1] / "nixos" / "vps-hub" / "secretspec-manifest.toml")
+    parser.add_argument("--platform-transforms", type=Path, default=None, help="JSON dict mapping paths to {kind, before_sha256, after_sha256}")
+    parser.add_argument("--stage", choices=["staged", "pre-release", "post-cutover"], default="staged")
+    parser.add_argument("--expect-tz", default="America/New_York")
+    parser.add_argument("--expect-cron-count", type=int, default=None)
+    parser.add_argument("--expect-source-host", default="bigmac")
+    parser.add_argument("--expect-target-host", default="vps-hub")
+    parser.add_argument("--max-age-minutes", type=int, default=240)
+    parser.add_argument("--skip-freshness", action="store_true")
+    parser.add_argument("--require-bot-screen", action="store_true")
+    parser.add_argument("--mcp-test-output", type=Path, default=None)
+    parser.add_argument("--doctor-json", type=Path, default=None)
+    parser.add_argument("--shortwave-deliveries", type=int, default=None)
+    parser.add_argument("--shortwave-delivery-receipts", dest="shortwave_receipts", type=Path, help="Sealed Shortwave receiver evidence set alongside its target receipts and generations")
+    parser.add_argument("--allow-non-nixos-target", action="store_true")
+    parser.add_argument("--skip-pg-parity", action="store_true")
+    parser.add_argument("--skip-external-parity", action="store_true")
+    parser.add_argument("--retire-command", action="append", default=[])
+    parser.add_argument("--external-inventory", type=Path, default=None)
+    parser.add_argument("--post-external-inventory", type=Path, default=None)
+    parser.add_argument("--s1-post-checkpoint-id", type=int, default=None)
+    parser.add_argument("--s1-min-checkpoint-id", type=int, default=296825)
+    parser.add_argument("--s1-receipt", type=Path, default=None, help="JSON receipt proving S1 legacy URI, replay, advancement, and bad-stream safety")
+    parser.add_argument("--cron-receipts", type=Path, default=None, help="JSON typed execution receipts for enabled cron jobs (timestamp_utc, host, exit_code, stdout_sha256, run_id)")
+    parser.add_argument("--cutover-started-at-utc", default=None, help="Explicit ISO-8601 UTC activation boundary timestamp for post-cutover cron receipt phase binding")
+    parser.add_argument("--activation-evidence", type=Path, help="Sealed gateway readiness receipt")
+    parser.add_argument("--pre-release-target", type=Path, help="Sealed target capture from pre-release parity")
+    parser.add_argument("--allow-absent-source-surface", action="append", default=[], help="Explicitly waive a required source surface")
+    parser.add_argument("--skip-external-inventory-check", action="store_true", help="Waive mandatory external-state.json v2 input in offline fixtures")
+    args = parser.parse_args(argv)
+
+    # M-c & N3: Final stages (pre-release, post-cutover) MUST reject any bypass/skip/cap-weakening flag with exit 2!
+    if args.stage in ("pre-release", "post-cutover"):
+        forbidden: list[str] = []
+        if args.skip_external_parity:
+            forbidden.append("--skip-external-parity")
+        if args.skip_pg_parity:
+            forbidden.append("--skip-pg-parity")
+        if args.skip_freshness:
+            forbidden.append("--skip-freshness")
+        if args.skip_external_inventory_check:
+            forbidden.append("--skip-external-inventory-check")
+        if args.allow_non_nixos_target:
+            forbidden.append("--allow-non-nixos-target")
+        if args.allow_absent_source_surface:
+            forbidden.append("--allow-absent-source-surface")
+        if args.retire_command:
+            forbidden.append("--retire-command")
+        if args.shortwave_deliveries is not None:
+            forbidden.append("--shortwave-deliveries")
+        if args.max_age_minutes <= 0 or args.max_age_minutes > 240:
+            forbidden.append(f"--max-age-minutes={args.max_age_minutes} (must be 1..240)")
+        if args.s1_min_checkpoint_id < 296825:
+            forbidden.append(f"--s1-min-checkpoint-id={args.s1_min_checkpoint_id} (must be >= 296825)")
+        if forbidden:
+            print(json.dumps({
+                "ok": False,
+                "unverifiable": [f"bypass flag(s) forbidden at --stage {args.stage}: {', '.join(forbidden)}"],
+                "gaps": [],
+            }))
+            return 2
+
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "unverifiable": [f"cannot read baseline: {exc}"], "gaps": []}))
+        return 2
+
+    if args.target is not None:
+        try:
+            target = json.loads(args.target.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read target: {exc}"], "gaps": []}))
+            return 2
+    else:
+        helper = Path(__file__).resolve().parent / "hermes-migrate-baseline"
+        try:
+            proc = subprocess.run([sys.executable, str(helper), "--json"], capture_output=True, text=True, timeout=90, check=False)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"live target capture failed: {exc}"], "gaps": []}))
+            return 2
+        if proc.returncode != 0:
+            print(json.dumps({"ok": False, "unverifiable": [f"live target baseline rc={proc.returncode}"], "gaps": []}))
+            return 2
+        try:
+            target = json.loads(proc.stdout)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"invalid live target JSON: {exc}"], "gaps": []}))
+            return 2
+
+    transforms: dict[str, dict[str, Any]] = dict(DEFAULT_PLATFORM_TRANSFORMS)
+    if args.platform_transforms is not None:
+        try:
+            t_obj = json.loads(args.platform_transforms.read_text(encoding="utf-8"))
+            if isinstance(t_obj, dict):
+                transforms = t_obj
+            else:
+                raise ValueError("platform-transforms JSON must be a dict of path -> {kind, before_sha256, after_sha256}")
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read platform-transforms: {exc}"], "gaps": []}))
+            return 2
+
+    mcp_counts = None
+    if args.mcp_test_output is not None:
+        try:
+            mcp_counts = parse_mcp_test_output(args.mcp_test_output.read_text(encoding="utf-8", errors="replace"))
+        except OSError as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read mcp-test-output: {exc}"], "gaps": []}))
+            return 2
+
+    doctor_map = None
+    if args.doctor_json is not None:
+        try:
+            doctor_map = json.loads(args.doctor_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read doctor-json: {exc}"], "gaps": []}))
+            return 2
+
+    ext_inv = None
+    if args.external_inventory is not None:
+        try:
+            ext_inv = json.loads(args.external_inventory.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read external-inventory: {exc}"], "gaps": []}))
+            return 2
+
+    post_ext_inv = None
+    if args.post_external_inventory is not None:
+        try:
+            post_ext_inv = json.loads(args.post_external_inventory.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read post-external-inventory: {exc}"], "gaps": []}))
+            return 2
+
+    s1_receipt = None
+    if args.s1_receipt is not None:
+        try:
+            s1_receipt = json.loads(args.s1_receipt.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read s1-receipt: {exc}"], "gaps": []}))
+            return 2
+
+    cron_rec = None
+    if args.cron_receipts is not None:
+        try:
+            cron_rec = json.loads(args.cron_receipts.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read cron-receipts: {exc}"], "gaps": []}))
+            return 2
+
+    evidence = {}
+    for label in ("activation_evidence", "pre_release_target", "shortwave_receipts"):
+        path = getattr(args, label)
+        if path is not None:
+            try:
+                if label == "shortwave_receipts":
+                    evidence[label] = shortwave_bridge.read_evidence(path)
+                    evidence["shortwave_receipt_root"] = path.parent
+                else:
+                    evidence[label] = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"ok": False, "unverifiable": [f"cannot read {label}: {exc}"], "gaps": []}))
+                return 2
+
+    req_surfaces = {"signal_state", "litellm_pg", "basic_memory", "arxiv_papers", "external_skills", "bailian"} - set(args.allow_absent_source_surface)
+    try:
+        result = check_parity(
+            baseline=baseline,
+            target=target,
+            manifest_keys=parse_secretspec_manifest_keys(args.secretspec_manifest),
+            platform_transforms=transforms,
+            stage=args.stage,
+            expect_tz=args.expect_tz,
+            expect_cron_count=args.expect_cron_count,
+            require_bot_screen=args.require_bot_screen,
+            mcp_tool_counts=mcp_counts,
+            doctor_green_map=doctor_map,
+            shortwave_deliveries=args.shortwave_deliveries,
+            allow_non_nixos_target=args.allow_non_nixos_target,
+            require_pg_parity=not args.skip_pg_parity,
+            require_external_parity=not args.skip_external_parity,
+            retired_commands=set(args.retire_command),
+            external_inventory=ext_inv,
+            post_external_inventory=post_ext_inv,
+            s1_post_checkpoint_id=args.s1_post_checkpoint_id,
+            s1_min_checkpoint_id=args.s1_min_checkpoint_id,
+            s1_boundary_receipt=s1_receipt,
+            expect_source_host=args.expect_source_host,
+            expect_target_host=args.expect_target_host,
+            enforce_freshness=not args.skip_freshness,
+            max_age_minutes=args.max_age_minutes,
+            require_source_surfaces=req_surfaces,
+            require_external_inventory=not args.skip_external_inventory_check,
+            cron_receipts=cron_rec,
+            cutover_started_at_utc=args.cutover_started_at_utc,
+            **evidence,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "unverifiable": [f"parity internal error: {type(exc).__name__}: {exc}"], "gaps": []}))
+        return 2
+
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if result.get("unverifiable"):
+        return 2
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
