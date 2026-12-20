@@ -18,6 +18,7 @@
     ./sudo-secretspec.nix
     ./briefs.nix
     ./rex.nix
+    ./ssh-known-hosts.nix
     ./ade-nats.nix
     ./ade-nats-cloud.nix
     ./hermes.nix
