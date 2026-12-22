@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import signal
 import sqlite3
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,8 +32,20 @@ from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
 
 PRODUCER = "opencode"
 ADAPTER_VERSION = "opencode-sqlite-1"
+DEFAULT_CHECKPOINT_EVERY = 200
+SIGTERM_EXIT_CODE = 128 + int(signal.SIGTERM)
 SOURCE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 SOURCE_URI = "sqlite://opencode"
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
 
 # Each entry is both the table allow-list and its immutable/content fields.
 # Unknown future columns are not silently captured (and credentials/settings
@@ -210,11 +224,15 @@ def sink(
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
-) -> dict[str, int]:
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Ingest the allow-listed SQLite history tables, resuming each by rowid."""
+    if isinstance(checkpoint_every, bool) or checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     source = Path(source_db).expanduser()
     uri = f"sqlite://{producer}"
-    result = {
+    result: dict[str, Any] = {
         "files": 0,
         "tables": 0,
         "read": 0,
@@ -223,6 +241,9 @@ def sink(
         "gaps": 0,
         "failed": 0,
     }
+    if should_stop is not None and should_stop():
+        result["interrupted"] = True
+        return result
     batch = batch or f"{producer}-sqlite:{now_iso()}"
     expected_name = SOURCE_BASENAMES.get(producer)
     if expected_name is None or source.name != expected_name:
@@ -259,9 +280,13 @@ def sink(
         result["failed"] = 1
         return result
 
-    result["files"] = 1
+    interrupted = False
     remaining = limit
     try:
+        if should_stop is not None and should_stop():
+            result["interrupted"] = True
+            return result
+        result["files"] = 1
         present = {
             str(r[0])
             for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -278,7 +303,37 @@ def sink(
             result["failed"] = 1
             return result
 
+        cp_uri = ""
+        reset_checkpoint = False
+        last_rowid = 0
+        last_hash = ""
+        last_pk = ""
+        has_committed_row = False
+        unsaved = 0
+
+        def flush_checkpoint() -> None:
+            nonlocal unsaved, reset_checkpoint
+            if dry_run:
+                return
+            if not (
+                (unsaved > 0 and has_committed_row)
+                or (reset_checkpoint and not result["failed"] and not interrupted)
+            ):
+                return
+            store.set_checkpoint(
+                producer,
+                cp_uri,
+                source_fingerprint=f"{last_rowid};{last_pk};{last_hash}",
+                committed_locator=str(last_rowid),
+                adapter_version=ADAPTER_VERSION,
+            )
+            unsaved = 0
+            reset_checkpoint = False
+
         for table, content_fields in CONTENT_COLUMNS.items():
+            if should_stop is not None and should_stop():
+                interrupted = True
+                break
             if table not in present:
                 continue  # v2 tables are optional in older/opencode-shaped stores
             available = _columns(con, table)
@@ -348,12 +403,23 @@ def sink(
                 last_rowid = start
                 last_hash = ""
                 last_pk = ""
-                table_read = 0
-                result["tables"] += 1
+                has_committed_row = False
+                unsaved = 0
+                table_counted = False
+
+                if should_stop is not None and should_stop():
+                    interrupted = True
+                    break
+
                 for row in cursor:
+                    if should_stop is not None and should_stop():
+                        interrupted = True
+                        break
+                    if not table_counted:
+                        result["tables"] += 1
+                        table_counted = True
                     if remaining is not None and remaining <= 0:
                         break
-                    table_read += 1
                     result["read"] += 1
                     if remaining is not None:
                         remaining -= 1
@@ -369,7 +435,6 @@ def sink(
                     )
                     ts_utc, ts_source = to_utc(row["time_created"])
                     if dry_run:
-                        last_rowid, last_hash, last_pk = rowid, digest, pk
                         continue
                     locator = f"{table}:{pk}#{digest}"
                     try:
@@ -409,7 +474,6 @@ def sink(
                         result["failed"] = 1
                         break
                     result["created"] += int(was_created)
-                    last_rowid, last_hash, last_pk = rowid, digest, pk
                     if session_id:
                         store.assign_conversation(
                             event_id,
@@ -417,16 +481,16 @@ def sink(
                             assigned_by=ADAPTER_VERSION,
                             confidence=1.0,
                         )
+                    last_rowid, last_hash, last_pk = rowid, digest, pk
+                    has_committed_row = True
+                    unsaved += 1
+                    if checkpoint_every > 0 and unsaved >= checkpoint_every:
+                        flush_checkpoint()
 
-                if not dry_run and (last_rowid > committed or reset_checkpoint):
-                    store.set_checkpoint(
-                        producer,
-                        cp_uri,
-                        source_fingerprint=f"{last_rowid};{last_pk};{last_hash}",
-                        committed_locator=str(last_rowid),
-                        adapter_version=ADAPTER_VERSION,
-                    )
-                if result["failed"]:
+                if not table_counted and not interrupted:
+                    result["tables"] += 1
+                flush_checkpoint()
+                if interrupted or result["failed"]:
                     break
                 if remaining is not None and remaining <= 0:
                     break
@@ -452,6 +516,8 @@ def sink(
         result["failed"] = 1
     finally:
         con.close()
+    if interrupted:
+        result["interrupted"] = True
     return result
 
 
@@ -468,6 +534,15 @@ def main(argv: list[str] | None = None) -> int:
     command = sub.add_parser("sink", help="ingest allow-listed history rows, resuming")
     command.add_argument("--dry-run", action="store_true")
     command.add_argument("--limit", type=int, default=None)
+    command.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed rows "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of table only)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     kwargs: dict[str, Any] = {}
@@ -475,15 +550,37 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
     try:
+        store = EvidenceStore(**kwargs)
         result = sink(
-            store, Path(args.source_db), dry_run=args.dry_run, limit=args.limit
+            store,
+            Path(args.source_db),
+            dry_run=args.dry_run,
+            limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
         )
-        print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
-        return 1 if result["failed"] else 0
+        interrupted = bool(result.get("interrupted") or stop_requested)
+        if interrupted:
+            result["interrupted"] = True
+        print(json.dumps({"dry_run": args.dry_run, **result}, indent=2), flush=True)
+        return SIGTERM_EXIT_CODE if interrupted else (1 if result["failed"] else 0)
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":
