@@ -39,14 +39,16 @@ import argparse
 import errno
 import fcntl
 import json
+import math
 import os
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +56,8 @@ EX_TEMPFAIL = 75
 EX_TIMEOUT = 124
 CLAIM_SCHEMA = 1
 DEFAULT_STALE_AFTER = 2 * 60 * 60  # 2 hours
+MAX_PID = 2**31 - 1
+MAX_POLL_SEC = 3600.0
 VALID_OPERATIONS = frozenset({"cut", "deploy", "hold"})
 
 
@@ -85,15 +89,48 @@ def iso_now() -> str:
     return utc_now().replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _validate_nonneg_finite(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite non-negative number, got {type(value).__name__}"
+        )
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite non-negative number") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return 0.0 if val == 0.0 else val
+
+
+def _validate_pos_finite(name: str, value: float) -> float:
+    val = _validate_nonneg_finite(name, value)
+    if val is None or val <= 0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return val
+
+
+def _resolve_stale_after(value: float | None) -> float:
+    val = _validate_nonneg_finite("stale-after", value)
+    return float(DEFAULT_STALE_AFTER) if val is None else val
+
+
 def parse_iso(value: str) -> datetime:
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    return datetime.fromisoformat(text)
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
 
 
 def pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if pid <= 0 or pid > MAX_PID:
         return False
     try:
         os.kill(pid, 0)
@@ -101,6 +138,8 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OverflowError:
+        return False
     return True
 
 
@@ -128,10 +167,23 @@ class Claim:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Claim:
+        raw_pid = data["pid"]
+        if isinstance(raw_pid, bool):
+            raise TypeError(f"invalid claim pid: {raw_pid!r}")
+        if isinstance(raw_pid, int):
+            pid = raw_pid
+        elif isinstance(raw_pid, str):
+            if not (raw_pid.isascii() and raw_pid.isdigit()):
+                raise ValueError(f"invalid claim pid: {raw_pid!r}")
+            pid = int(raw_pid)
+        else:
+            raise TypeError(f"invalid claim pid: {raw_pid!r}")
+        if not (0 < pid <= MAX_PID):
+            raise ValueError(f"claim pid must be between 1 and {MAX_PID}")
         return cls(
             version=str(data["version"]),
             operation=str(data["operation"]),
-            pid=int(data["pid"]),
+            pid=pid,
             hostname=str(data.get("hostname") or ""),
             holder=str(data.get("holder") or ""),
             started_at=str(data["started_at"]),
@@ -140,27 +192,53 @@ class Claim:
 
 
 def read_claim(path: Path) -> Claim | None:
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, OverflowError, RecursionError):
         return None
-    if not isinstance(data, dict) or data.get("schema") != CLAIM_SCHEMA:
+    if not isinstance(data, dict):
+        return None
+    schema = data.get("schema")
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema != CLAIM_SCHEMA:
         return None
     try:
         return Claim.from_dict(data)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
 def write_claim(path: Path, claim: Claim) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = json.dumps(claim.to_dict(), indent=2, sort_keys=True) + "\n"
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(payload, encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    tmp = Path(tmp_name)
+    replaced = False
+    try:
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def clear_claim(path: Path) -> None:
@@ -178,11 +256,18 @@ def claim_is_stale(claim: Claim, *, stale_after: float) -> tuple[bool, str]:
     clear with ``claim end --force`` or wait until ``stale_after``.
     """
     try:
-        age = (utc_now() - parse_iso(claim.started_at)).total_seconds()
-    except ValueError:
+        limit = _validate_nonneg_finite("stale-after", stale_after)
+    except (TypeError, ValueError):
+        limit = None
+    if limit is None:
+        limit = float(DEFAULT_STALE_AFTER)
+    try:
+        started = parse_iso(claim.started_at).astimezone(UTC)
+        age = (utc_now() - started).total_seconds()
+    except (ValueError, TypeError, OverflowError):
         return True, "claim started_at is unparseable"
-    if age > stale_after:
-        return True, f"claim age {int(age)}s exceeds stale-after {int(stale_after)}s"
+    if age > limit:
+        return True, f"claim age {int(age)}s exceeds stale-after {int(limit)}s"
     return False, ""
 
 
@@ -208,6 +293,7 @@ def acquire_flock(
     nonblock: bool,
     timeout: float | None,
 ) -> None:
+    timeout = _validate_nonneg_finite("timeout", timeout)
     if nonblock:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -284,36 +370,73 @@ def with_flock(
         def __init__(self) -> None:
             self.path = lock_path(state_dir)
             self.fd = -1
+            self.locked = False
 
         def __enter__(self) -> Path:
+            validated_timeout = _validate_nonneg_finite("timeout", timeout)
             self.fd = open_lock(self.path)
             try:
                 acquire_flock(
-                    self.fd, self.path, nonblock=nonblock, timeout=timeout
+                    self.fd, self.path, nonblock=nonblock, timeout=validated_timeout
                 )
-            except Exception:
-                os.close(self.fd)
+                self.locked = True
+                record_holder(
+                    self.fd,
+                    f"pid={os.getpid()} host={socket.gethostname()} {holder_note}".strip(),
+                )
+            except BaseException:
+                fd = self.fd
+                locked = self.locked
                 self.fd = -1
+                self.locked = False
+                if fd >= 0:
+                    try:
+                        if locked:
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                    finally:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                 raise
-            record_holder(
-                self.fd,
-                f"pid={os.getpid()} host={socket.gethostname()} {holder_note}".strip(),
-            )
             return self.path
 
         def __exit__(self, *exc: object) -> None:
-            if self.fd >= 0:
+            fd = self.fd
+            locked = self.locked
+            self.fd = -1
+            self.locked = False
+            if fd >= 0:
                 try:
-                    fcntl.flock(self.fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(self.fd)
-                self.fd = -1
+                    if locked:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     return _Guard()
 
 
 def cmd_hold(args: argparse.Namespace) -> int:
+    if args.nonblock and args.timeout is not None:
+        print(
+            "ops_release_lock: --nonblock and --timeout cannot be used together",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        timeout = _validate_nonneg_finite("timeout", args.timeout)
+    except (TypeError, ValueError) as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 2
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -323,7 +446,7 @@ def cmd_hold(args: argparse.Namespace) -> int:
     try:
         with with_flock(
             nonblock=args.nonblock,
-            timeout=args.timeout,
+            timeout=timeout,
             holder_note=f"cmd={' '.join(cmd)}",
         ):
             try:
@@ -331,19 +454,36 @@ def cmd_hold(args: argparse.Namespace) -> int:
             except FileNotFoundError:
                 print(f"ops_release_lock: command not found: {cmd[0]}", file=sys.stderr)
                 return 127
-            return int(proc.returncode)
+            except (PermissionError, IsADirectoryError, OSError) as exc:
+                print(
+                    f"ops_release_lock: failed to execute {cmd[0]}: {exc}",
+                    file=sys.stderr,
+                )
+                return 126
+            rc = int(proc.returncode)
+            if rc < 0:
+                return 128 + (-rc)
+            return rc
     except LockError as exc:
         print(f"ops_release_lock: {exc}", file=sys.stderr)
         return exc.code
+    except OSError as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_claim_status(args: argparse.Namespace) -> int:
+    try:
+        stale_after = _resolve_stale_after(getattr(args, "stale_after", None))
+    except (TypeError, ValueError) as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 2
     path = claim_path()
     claim = read_claim(path)
     if claim is None:
         print("claim: none")
         return 0
-    stale, reason = claim_is_stale(claim, stale_after=args.stale_after)
+    stale, reason = claim_is_stale(claim, stale_after=stale_after)
     print(f"claim: {format_claim(claim)}")
     print(f"path: {path}")
     if stale:
@@ -354,6 +494,12 @@ def cmd_claim_status(args: argparse.Namespace) -> int:
 
 
 def cmd_claim_begin(args: argparse.Namespace) -> int:
+    try:
+        timeout = _validate_nonneg_finite("timeout", args.timeout)
+        stale_after = _resolve_stale_after(getattr(args, "stale_after", None))
+    except (TypeError, ValueError) as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 2
     version = args.version.removeprefix("ops-v")
     operation = args.operation
     if operation not in VALID_OPERATIONS:
@@ -365,10 +511,10 @@ def cmd_claim_begin(args: argparse.Namespace) -> int:
         return 2
     cpath = claim_path()
     try:
-        with with_flock(nonblock=args.nonblock, timeout=args.timeout, holder_note="claim begin"):
+        with with_flock(nonblock=args.nonblock, timeout=timeout, holder_note="claim begin"):
             existing = read_claim(cpath)
             if existing is not None:
-                stale, reason = claim_is_stale(existing, stale_after=args.stale_after)
+                stale, reason = claim_is_stale(existing, stale_after=stale_after)
                 same = (
                     existing.version == version
                     and existing.operation == operation
@@ -412,12 +558,20 @@ def cmd_claim_begin(args: argparse.Namespace) -> int:
     except LockError as exc:
         print(f"ops_release_lock: {exc}", file=sys.stderr)
         return exc.code
+    except OSError as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_claim_end(args: argparse.Namespace) -> int:
+    try:
+        timeout = _validate_nonneg_finite("timeout", args.timeout)
+    except (TypeError, ValueError) as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 2
     cpath = claim_path()
     try:
-        with with_flock(nonblock=args.nonblock, timeout=args.timeout, holder_note="claim end"):
+        with with_flock(nonblock=args.nonblock, timeout=timeout, holder_note="claim end"):
             existing = read_claim(cpath)
             if existing is None:
                 print("claim: none (already clear)")
@@ -446,17 +600,29 @@ def cmd_claim_end(args: argparse.Namespace) -> int:
     except LockError as exc:
         print(f"ops_release_lock: {exc}", file=sys.stderr)
         return exc.code
+    except OSError as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_claim_wait(args: argparse.Namespace) -> int:
-    deadline = None if args.timeout is None else time.monotonic() + args.timeout
+    try:
+        timeout = _validate_nonneg_finite("timeout", args.timeout)
+        stale_after = _resolve_stale_after(getattr(args, "stale_after", None))
+        poll = _validate_pos_finite("poll", args.poll)
+        if poll > MAX_POLL_SEC:
+            raise ValueError(f"poll must be <= {MAX_POLL_SEC}, got {args.poll!r}")
+    except (TypeError, ValueError) as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 2
+    deadline = None if timeout is None else time.monotonic() + timeout
     cpath = claim_path()
     while True:
         claim = read_claim(cpath)
         if claim is None:
             print("claim: none")
             return 0
-        stale, reason = claim_is_stale(claim, stale_after=args.stale_after)
+        stale, reason = claim_is_stale(claim, stale_after=stale_after)
         if stale:
             print(f"claim: stale ({reason}); clearing")
             try:
@@ -464,7 +630,7 @@ def cmd_claim_wait(args: argparse.Namespace) -> int:
                     current = read_claim(cpath)
                     if current is not None:
                         still_stale, _ = claim_is_stale(
-                            current, stale_after=args.stale_after
+                            current, stale_after=stale_after
                         )
                         if still_stale:
                             clear_claim(cpath)
@@ -473,6 +639,9 @@ def cmd_claim_wait(args: argparse.Namespace) -> int:
             except LockError as exc:
                 print(f"ops_release_lock: {exc}", file=sys.stderr)
                 return exc.code
+            except OSError as exc:
+                print(f"ops_release_lock: {exc}", file=sys.stderr)
+                return 1
         if args.version and claim.version != args.version.removeprefix("ops-v"):
             # Wait until no conflicting claim, or only matching version remains cleared
             pass
@@ -490,7 +659,10 @@ def cmd_claim_wait(args: argparse.Namespace) -> int:
             f"ops_release_lock: waiting for claim to end ({format_claim(claim)})…",
             file=sys.stderr,
         )
-        time.sleep(args.poll)
+        sleep_for = poll
+        if deadline is not None:
+            sleep_for = min(poll, max(0.0, deadline - time.monotonic()))
+        time.sleep(sleep_for)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -553,6 +725,11 @@ def main(argv: list[str] | None = None) -> int:
     # Propagate stale-after onto nested claim handlers.
     if not hasattr(args, "stale_after"):
         args.stale_after = DEFAULT_STALE_AFTER
+    try:
+        args.stale_after = _resolve_stale_after(args.stale_after)
+    except (TypeError, ValueError) as exc:
+        print(f"ops_release_lock: {exc}", file=sys.stderr)
+        return 2
     return int(args.func(args))
 
 
