@@ -1,8 +1,14 @@
 """Offline release radar checks. No GitHub writes, network or real notification."""
+from __future__ import annotations
+
 import importlib.util
 import json
-from pathlib import Path
+import os
+import stat
 import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 SPEC = importlib.util.spec_from_file_location('radar', Path(__file__).resolve().parents[1]/'bin/fleet_watch_upstream_release.py')
@@ -487,3 +493,519 @@ def test_fleet_watch_repo_uses_graphql_and_backs_off_on_failure(tmp_path):
     r3 = subprocess.run(['bash', '-c', harness], capture_output=True, text=True, check=True)
     assert r2.stdout.strip() == 'unknown' and r3.stdout.strip() == 'unknown'
     assert len(gh_log.read_text().splitlines()) == 2
+
+
+def test_command_passes_devnull_and_utf8_replace(monkeypatch):
+    seen = {}
+
+    class DummyResult:
+        stdout = 'ok'
+
+    def fake_run(argv, **kwargs):
+        seen['argv'] = argv
+        seen['kwargs'] = kwargs
+        return DummyResult()
+
+    monkeypatch.setattr(m.subprocess, 'run', fake_run)
+    assert m.command(['echo', 'hi']) == 'ok'
+    assert seen['kwargs']['stdin'] is subprocess.DEVNULL
+    assert seen['kwargs']['encoding'] == 'utf-8'
+    assert seen['kwargs']['errors'] == 'replace'
+    assert seen['kwargs']['capture_output'] is True
+    assert seen['kwargs']['text'] is True
+    assert seen['kwargs']['check'] is True
+    assert seen['kwargs']['timeout'] == 30
+
+
+def test_sanitize_line_strips_controls_and_ansi_and_truncates():
+    raw = 'ok\x1b[31mred\x1b[0m\r\nnext\x00line\x7f\x85end'
+    cleaned = m._sanitize_line(raw, 100)
+    assert '\x1b' not in cleaned
+    assert '\r' not in cleaned
+    assert '\n' not in cleaned
+    assert '\x00' not in cleaned
+    assert '\x7f' not in cleaned
+    assert '\x85' not in cleaned
+    assert 'ok' in cleaned and 'red' in cleaned and 'next' in cleaned
+    short = m._sanitize_line('a' * 50, 10)
+    assert len(short) == 10 and short.endswith('...')
+
+
+def test_coerce_path_rejections_and_home_expansion(monkeypatch, tmp_path):
+    bad_inputs = [
+        b'foo.json',
+        bytearray(b'foo.json'),
+        True,
+        False,
+        123,
+        '',
+        '   ',
+        'bad\npath.json',
+        'bad\x00path.json',
+        str(tmp_path) + '/',
+        'relative/dir/',
+        ' ~/state.json',
+        '\t~/state.json',
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValueError):
+            m._coerce_path(bad, 'state')
+
+    monkeypatch.delenv('HOME', raising=False)
+    for home_rel in ('~', '~/state.json'):
+        with pytest.raises(ValueError):
+            m._coerce_path(home_rel, 'state')
+
+    monkeypatch.setenv('HOME', '   ')
+    with pytest.raises(ValueError):
+        m._safe_home()
+    with pytest.raises(ValueError):
+        m._coerce_path('~/state.json', 'state')
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(m.Path, 'home', classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError('boom'))))
+    with pytest.raises(ValueError):
+        m._safe_home()
+
+    def fake_expanduser(self):
+        return Path('~still-unexpanded/file.json')
+
+    monkeypatch.setattr(m.Path, 'expanduser', fake_expanduser)
+    monkeypatch.setattr(m.Path, 'home', classmethod(lambda cls: tmp_path))
+    with pytest.raises(ValueError):
+        m._coerce_path('~/file.json', 'state')
+
+
+def test_registry_rejects_bad_schema_under_python_O(tmp_path):
+    script_path = Path(__file__).resolve().parents[1] / 'bin/fleet_watch_upstream_release.py'
+    bad_reg = tmp_path / 'bad.json'
+    bad_reg.write_text(json.dumps({
+        'schema_version': 2,
+        'generated_at': '2026-11-18T00:00:00Z',
+        'owners': {o: {'complete': True, 'scope': 'credential-visible'} for o in ('djbclark', 'djbcsipb', 'frdminc')},
+        'components': [],
+    }))
+    code = (
+        'import importlib.util, sys\n'
+        'spec = importlib.util.spec_from_file_location("r", sys.argv[1])\n'
+        'mod = importlib.util.module_from_spec(spec)\n'
+        'spec.loader.exec_module(mod)\n'
+        'try:\n'
+        '    mod.registry(sys.argv[2])\n'
+        'except ValueError:\n'
+        '    sys.exit(0)\n'
+        'sys.exit(2)\n'
+    )
+    proc = subprocess.run([sys.executable, '-O', '-c', code, str(script_path), str(bad_reg)], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_registry_rejects_nonobject_shapes_and_unsafe_files(setup, monkeypatch, tmp_path):
+    reg, _state, data, _fake, _watcher, _pings, _run = setup
+    bad_variants = [
+        [],
+        dict(data, owners={'djbclark': [], 'djbcsipb': {}, 'frdminc': {}}),
+        dict(data, components=['not-a-dict']),
+        dict(data, generated_at='2026-11-18T00:00:00Z\n'),
+    ]
+    for payload in bad_variants:
+        reg.write_text(json.dumps(payload), encoding='utf-8')
+        with pytest.raises(ValueError, match='registry'):
+            m.registry(reg)
+
+    dup_raw = '{"schema_version": 1, "schema_version": 1}'
+    reg.write_text(dup_raw, encoding='utf-8')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+    nan_reg = dict(data, extra=float('nan'))
+    reg.write_text(json.dumps(nan_reg, allow_nan=True), encoding='utf-8')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+    reg.write_text('[' * 2000 + ']' * 2000, encoding='utf-8')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+    reg.write_bytes(b'\xff\xfe')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+    real = tmp_path / 'real.json'
+    real.write_text(json.dumps(data), encoding='utf-8')
+    link = tmp_path / 'link.json'
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(link)
+
+    fifo = tmp_path / 'reg.fifo'
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(fifo)
+
+    monkeypatch.setattr(m, '_MAX_JSON_BYTES', 16)
+    reg.write_text(json.dumps(data), encoding='utf-8')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+
+def test_save_symlink_nonregular_mode_and_nan(tmp_path):
+    target = tmp_path / 'state.json'
+    m.save(target, {'ok': True})
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert json.loads(target.read_text(encoding='utf-8')) == {'ok': True}
+
+    link = tmp_path / 'state-link.json'
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match='symlink'):
+        m.save(link, {'bad': True})
+
+    dangling = tmp_path / 'dangling-link.json'
+    dangling.symlink_to(tmp_path / 'missing-target.json')
+    with pytest.raises(ValueError, match='symlink'):
+        m.save(dangling, {'bad': True})
+
+    subdir = tmp_path / 'subdir'
+    subdir.mkdir()
+    with pytest.raises(ValueError, match='non-regular'):
+        m.save(subdir, {'bad': True})
+
+    before = target.read_bytes()
+    with pytest.raises(ValueError):
+        m.save(target, {'bad': float('nan')})
+    assert target.read_bytes() == before
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith('state.json.')]
+    assert leftovers == []
+
+
+def test_stamp_rejections_and_valid():
+    assert m.stamp(1800000000) == '2027-01-15T08:00:00Z'
+    for bad in (True, False, float('nan'), float('inf'), float('-inf'), 1e20, '1800000000', None):
+        with pytest.raises(ValueError, match='invalid timestamp'):
+            m.stamp(bad)
+
+
+def test_watcher_gh_quota_and_header_bounds():
+    bad_quotas = [
+        [],
+        {'resources': []},
+        {'resources': {'core': []}},
+        {'resources': {'core': {'remaining': True}}},
+        {'resources': {'core': {'remaining': False}}},
+        {'resources': {'core': {'remaining': '5000'}}},
+        {'resources': {'core': {'remaining': 5000, 'reset': True}}},
+        {'resources': {'core': {'remaining': 5000, 'reset': '1800000000'}}},
+        {'resources': {'core': {'remaining': 5000, 'reset': 1e309}}},
+        '{"resources":{"core":{"remaining":NaN}}}',
+        '{"resources":{"core":{"remaining":5000,"remaining":4000}}}',
+    ]
+    for quota in bad_quotas:
+        payload = quota if isinstance(quota, str) else json.dumps(quota)
+        w = m.Watcher(lambda _args, p=payload: p)
+        with pytest.raises(ValueError):
+            w.gh(['api', 'repos/a/b'])
+
+    def hdr_gh(args):
+        if args == ['api', 'rate_limit']:
+            return json.dumps({'resources': {'core': {'remaining': 4000, 'reset': 1800000100}}})
+        huge = '9' * 500
+        return (
+            'HTTP/2.0 200 OK\r\n'
+            f'X-RateLimit-Remaining: {huge}\r\n'
+            'X-RateLimit-Reset: \u0661\u0662\u0663\r\n'
+            '\r\n[]'
+        )
+
+    w = m.Watcher(hdr_gh, include_headers=True)
+    batch, _etag = w.fetch_releases_page1('getpaseo/paseo')
+    assert batch == []
+    assert w.remaining == 3999
+    assert w.reset_at == 1800000100
+
+
+def test_watcher_run_rejects_bad_interval_and_unsafe_or_corrupt_state(setup, tmp_path):
+    reg, state, _data, fake, watcher, pings, _run = setup
+    for bad_interval in (-1, True, False, float('nan'), float('inf'), '10'):
+        with pytest.raises(ValueError, match='interval'):
+            watcher.run(reg, state, interval=bad_interval)
+
+    real = tmp_path / 'real-state.json'
+    real.write_text('{}', encoding='utf-8')
+    link = tmp_path / 'sym-state.json'
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match='symlink'):
+        watcher.run(reg, link)
+
+    fifo = tmp_path / 'state.fifo'
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match='non-regular'):
+        watcher.run(reg, fifo)
+
+    bad_states = [
+        '{',
+        '[]',
+        '{"upstreams": []}',
+        '{"upstreams": {}, "retry": []}',
+        '{"upstreams": {}, "budget_hold_until": true}',
+        '{"upstreams": {}, "budget_hold_until": NaN}',
+        '{"upstreams": {"a": 1}, "upstreams": {}}',
+        '{"upstreams": {"getpaseo/paseo": []}}',
+        '{"upstreams": {"getpaseo/paseo": {"seen": "v1", "issues": {}}}}',
+        '{"upstreams": {"getpaseo/paseo": {"seen": [1], "issues": {}}}}',
+        '{"upstreams": {"getpaseo/paseo": {"seen": ["v1"], "issues": []}}}',
+        '{"upstreams": {"getpaseo/paseo": {"seen": ["v1"], "issues": {}, "checked_at": true}}}',
+        '{"upstreams": {}, "retry": {"getpaseo/paseo": []}}',
+        '{"upstreams": {}, "retry": {"getpaseo/paseo": {"next_retry_at": true}}}',
+    ]
+    for raw in bad_states:
+        state.write_text(raw, encoding='utf-8')
+        w = m.Watcher(fake, lambda: 1800000000, pings.append, lambda row: 'n/a')
+        with pytest.raises(ValueError):
+            w.run(reg, state)
+
+
+def test_lockfile_hardening_for_run_and_scheduled(setup, tmp_path, capsys):
+    reg, state, _data, _fake, watcher, _pings, _run = setup
+    lock_path = state.with_suffix('.lock')
+    lock_path.symlink_to(tmp_path / 'elsewhere.lock')
+    with pytest.raises(ValueError, match='symlink lock'):
+        watcher.run(reg, state)
+    lock_path.unlink()
+
+    os.mkfifo(lock_path)
+    with pytest.raises(ValueError, match='non-regular lock'):
+        watcher.run(reg, state)
+    lock_path.unlink()
+
+    lock_path.write_text('', encoding='utf-8')
+    os.chmod(lock_path, 0o644)
+    watcher.run(reg, state)
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+    # Scheduled missing-registry branch refuses symlinked lockfile without crashing.
+    reg.unlink()
+    notice_lock = state.with_name('upstream-release-missing-registry.lock')
+    notice_lock.symlink_to(tmp_path / 'notice-target.lock')
+    watcher.scheduled(reg, state)
+    assert 'daily notice state unavailable' in capsys.readouterr().err
+
+
+def test_main_argv_home_guards_and_signal_handling(setup, monkeypatch, capsys):
+    reg, state, _data, _fake, watcher, _pings, _run = setup
+    monkeypatch.delenv('HOME', raising=False)
+    monkeypatch.setattr(m, 'Watcher', lambda: watcher)
+    assert m.main(['--registry', str(reg), '--state', str(state), '--dry-run']) == 0
+
+    monkeypatch.setenv('HOME', '   ')
+    assert m.main(['--state', str(state)]) == 1
+    assert 'HOME' in capsys.readouterr().err
+    assert m.main(['--registry', str(reg)]) == 1
+    assert 'HOME' in capsys.readouterr().err
+
+    assert m.main(['--registry', str(reg), '--state', '']) == 1
+    assert 'state path' in capsys.readouterr().err
+    assert m.main(['--registry', '', '--state', str(state)]) == 1
+    assert 'registry path' in capsys.readouterr().err
+    assert m.main(['--registry', str(reg), '--state', str(state), '--interval', '-5']) == 1
+    assert 'interval' in capsys.readouterr().err
+
+    def raise_interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt()
+
+    def raise_recursion(*_args, **_kwargs):
+        raise RecursionError('deep\x1b[31m\nboom')
+
+    monkeypatch.setattr(watcher, 'run', raise_interrupt)
+    assert m.main(['--registry', str(reg), '--state', str(state)]) == 130
+    assert 'interrupted' in capsys.readouterr().err
+
+    monkeypatch.setattr(watcher, 'run', raise_recursion)
+    assert m.main(['--registry', str(reg), '--state', str(state)]) == 1
+    err = capsys.readouterr().err
+    assert '\x1b' not in err and err.count('\n') == 1
+
+
+def test_paseo_status_bounded_semver_and_safe_state(setup, monkeypatch, capsys, tmp_path):
+    reg, state, _data, _fake, _watcher, _pings, _run = setup
+    huge = '9' * 20
+    monkeypatch.setattr(
+        m.Watcher,
+        'list_tags',
+        lambda self, repo: [f'v{huge}.0.0', 'v0.16.0', 'v\u0661.0.0', 'v0.17.0-rc.2'],
+    )
+    monkeypatch.setattr(m.Watcher, 'app_version', staticmethod(lambda row: '0.16.0'))
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+    def cmd(argv):
+        if argv[0] == 'git':
+            return 'v0.16.0'
+        return json.dumps([{'title': '[radar][urgent] Upstream getpaseo/paseo release v0.17.0-rc.2'}])
+
+    monkeypatch.setattr(m, 'command', cmd)
+    m.paseo_status(reg, state)
+    result = json.loads(capsys.readouterr().out)
+    assert result['upstream_tag'] == 'v0.17.0-rc.2'
+    assert result['open_alert_count'] == 1
+
+    real = tmp_path / 'real.json'
+    real.write_text('{}', encoding='utf-8')
+    sym = tmp_path / 'sym.json'
+    sym.symlink_to(real)
+    with pytest.raises(ValueError, match='symlink'):
+        m.paseo_status(reg, sym)
+
+
+def test_loads_strict_rejects_exponent_overflow_everywhere(setup):
+    reg, state, data, fake, watcher, pings, _run = setup
+    for raw in ('{"x": 1e999}', '{"x": -1e999}', '{"x": 1e309}'):
+        with pytest.raises(ValueError, match='non-finite JSON number'):
+            m._loads_strict(raw)
+    assert m._loads_strict('{"x": 1e308}') == {'x': 1e308}
+    assert m._loads_strict('{"x": 1e-999}') == {'x': 0.0}
+
+    reg_raw = json.dumps(data)[:-1] + ', "extra": 1e999}'
+    reg.write_text(reg_raw, encoding='utf-8')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+    reg.write_text(json.dumps(data), encoding='utf-8')
+    for bad_state in (
+        '{"upstreams": {}, "extra": 1e999}',
+        '{"upstreams": {}, "budget_hold_until": 1e999}',
+    ):
+        state.write_text(bad_state, encoding='utf-8')
+        before = state.read_bytes()
+        with pytest.raises(ValueError, match='non-finite JSON number'):
+            watcher.run(reg, state)
+        assert state.read_bytes() == before
+
+    quota_raw = '{"resources":{"core":{"remaining":5000,"reset":1e999}}}'
+    w = m.Watcher(lambda _args: quota_raw)
+    with pytest.raises(ValueError, match='non-finite JSON number'):
+        w.gh(['api', 'repos/a/b'])
+
+
+def test_snapshot_guards_release_row_schema_and_timestamp_overflow(setup):
+    _reg, _state, _data, fake, _watcher, pings, _run = setup
+    bad_releases = [
+        'not-a-dict',
+        {'draft': 'false', 'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00Z'},
+        {'draft': False, 'published_at': '2026-11-18T00:00:00Z'},
+        {'draft': False, 'tag_name': 123, 'published_at': '2026-11-18T00:00:00Z'},
+        {'tag_name': 'v2'},
+        {'tag_name': 'v2', 'published_at': None},
+        {'tag_name': 'v2', 'published_at': 'not-a-timestamp'},
+        {'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00'},
+        {'tag_name': 'v2', 'published_at': '0001-01-01T00:00:00+05:00'},
+        {'tag_name': 'v2', 'published_at': '9999-12-31T23:59:59-05:00'},
+        {'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00Z', 'prerelease': 'false'},
+    ]
+    for bad_row in bad_releases:
+        fake.releases = [bad_row]
+        w = m.Watcher(fake, lambda: 1800000000, pings.append, lambda row: 'n/a')
+        with pytest.raises(ValueError):
+            w.snapshot('getpaseo/paseo', 1800000000)
+
+    fake.releases = [
+        {'draft': True},
+        {'tag_name': '_gh-attach-assets', 'published_at': '2026-11-18T00:00:00Z'},
+        {'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00Z'},
+    ]
+    w = m.Watcher(fake, lambda: 1800000000, pings.append, lambda row: 'n/a')
+    events, _etag = w.snapshot('getpaseo/paseo', 1800000000)
+    assert events['v2']['published'] == '2026-11-18T00:00:00Z'
+    assert events['v2']['beta'] is False
+    assert '_gh-attach-assets' not in events
+
+
+def test_issue_guards_git_ref_metadata_and_timestamp_overflow(setup):
+    _reg, _state, data, fake, _watcher, pings, _run = setup
+    row = data['components'][0]
+
+    bad_refs = [
+        '[]',
+        '{}',
+        '{"object": []}',
+        '{"object": {"type": 123}}',
+        '{"object": {"type": ""}}',
+        '{"object": {"type": "tag", "sha": "../bad"}}',
+        '{"object": {"type": "tag", "sha": 123}}',
+    ]
+    for payload in bad_refs:
+        def ref_gh(args, p=payload):
+            if args[0] == 'api' and '/git/ref/tags/' in args[1]:
+                return p
+            return fake(args)
+        w = m.Watcher(ref_gh, lambda: 1800000000, pings.append, lambda _row: 'n/a')
+        event = {'published': None, 'beta': False, 'url': 'https://github.com/getpaseo/paseo/releases/tag/v2'}
+        with pytest.raises(ValueError, match='tag metadata'):
+            w.issue(row, 'v2', event, dry=True)
+
+    bad_tag_objs = [
+        '[]',
+        '{"tagger": []}',
+        '{"tagger": {"date": 123}}',
+        '{"tagger": {"date": "0001-01-01T00:00:00+05:00"}}',
+    ]
+    for payload in bad_tag_objs:
+        def tag_gh(args, p=payload):
+            if args[0] == 'api' and '/git/ref/tags/' in args[1]:
+                return json.dumps({'object': {'type': 'tag', 'sha': 'abc123'}})
+            if args[0] == 'api' and '/git/tags/' in args[1]:
+                return p
+            return fake(args)
+        w = m.Watcher(tag_gh, lambda: 1800000000, pings.append, lambda _row: 'n/a')
+        event = {'published': None, 'beta': False, 'url': 'https://github.com/getpaseo/paseo/releases/tag/v2'}
+        with pytest.raises(ValueError):
+            w.issue(row, 'v2', event, dry=True)
+
+    bad_commits = [
+        '[]',
+        '{"commit": []}',
+        '{"commit": {"committer": []}}',
+        '{"commit": {"committer": {"date": "0001-01-01T00:00:00+05:00"}}}',
+    ]
+    for payload in bad_commits:
+        def commit_gh(args, p=payload):
+            if args[0] == 'api' and '/git/ref/tags/' in args[1]:
+                return json.dumps({'object': {'type': 'commit', 'sha': 'abc123'}})
+            if args[0] == 'api' and '/commits/' in args[1]:
+                return p
+            return fake(args)
+        w = m.Watcher(commit_gh, lambda: 1800000000, pings.append, lambda _row: 'n/a')
+        event = {'published': None, 'beta': False, 'url': 'https://github.com/getpaseo/paseo/releases/tag/v2'}
+        with pytest.raises(ValueError):
+            w.issue(row, 'v2', event, dry=True)
+
+
+def test_retry_fails_counter_capped_and_never_wraps(setup):
+    reg, state, _data, fake, _watcher, pings, _run = setup
+    now = [1800000000]
+    fake.fail_tags = True
+    w = m.Watcher(fake, lambda: now[0], pings.append, lambda _row: 'n/a')
+
+    for initial_fails in (999999999999, 1000000000000):
+        state.write_text(
+            json.dumps({'upstreams': {}, 'retry': {'getpaseo/paseo': {'fails': initial_fails, 'next_retry_at': 0}}}),
+            encoding='utf-8',
+        )
+        for _attempt in range(2):
+            with pytest.raises(ValueError, match='backoff 19200s'):
+                w.run(reg, state, force=False)
+            retry_entry = json.loads(state.read_text(encoding='utf-8'))['retry']['getpaseo/paseo']
+            assert retry_entry['fails'] == m._MAX_RETRY_FAILS
+            assert retry_entry['fails'] != 1
+            assert retry_entry['next_retry_at'] == now[0] + 19200
+            now[0] += 19200
+
+    for bad_fails in ('bad', True):
+        state.write_text(
+            json.dumps({'upstreams': {}, 'retry': {'getpaseo/paseo': {'fails': bad_fails, 'next_retry_at': 0}}}),
+            encoding='utf-8',
+        )
+        with pytest.raises(ValueError, match='backoff 300s'):
+            w.run(reg, state, force=False)
+        retry_entry = json.loads(state.read_text(encoding='utf-8'))['retry']['getpaseo/paseo']
+        assert retry_entry['fails'] == 1
+        assert retry_entry['next_retry_at'] == now[0] + 300
+        now[0] += 300
