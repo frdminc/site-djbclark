@@ -31,20 +31,71 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
+import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_claude import repo_scope  # noqa: E402
 from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
 from s1_jsonl import fingerprint_prefix, iter_records, parse_locator  # noqa: E402
 
 PRODUCER = "codex"
 ADAPTER_VERSION = "codex-tail-1"
 SESSIONS_ROOT = Path.home() / ".codex" / "sessions"
+DEFAULT_CHECKPOINT_EVERY = 200
+
+
+class _ScopeInterrupted(Exception):
+    """Raised internally when git scope resolution is terminated by SIGTERM."""
+
+
+def _resolve_repo_scope(cwd: str | None) -> tuple[str, int | None]:
+    """Resolve repo scope and git's return code (None if git did not run)."""
+    if not cwd:
+        return "unknown", None
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return Path(cwd).name or "unknown", None
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip()).name, 0
+    return Path(cwd).name or "unknown", result.returncode
+
+
+def repo_scope(cwd: str | None) -> str:
+    """The project a record belongs to, resolved the way git would see it.
+
+    Mirrors how bank ids are derived elsewhere on this machine: the git
+    toplevel's basename when cwd is inside a repo, otherwise the directory's
+    own name. Recorded now because the transcript that proves it is transient.
+    """
+    return _resolve_repo_scope(cwd)[0]
+
+
+def _make_scope_cache() -> Callable[[str | None], str]:
+    """Per-scan repo scope cache that skips signal-killed git lookups."""
+    cached: dict[str | None, str] = {}
+
+    def resolve(cwd: str | None) -> str:
+        if cwd in cached:
+            return cached[cwd]
+        scope, returncode = _resolve_repo_scope(cwd)
+        if returncode is None or returncode >= 0:
+            cached[cwd] = scope
+        if returncode == -int(signal.SIGTERM):
+            raise _ScopeInterrupted
+        return scope
+
+    return resolve
+
 
 # response_item message role -> (role, origin). Unlisted payload types are
 # retained as system events: a lossless store keeps records it does not
@@ -136,7 +187,15 @@ def ingest_file(
     *,
     batch: str,
     dry_run: bool = False,
+    resolve_scope: Callable[[str | None], str] | None = None,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
+    if resolve_scope is None:
+        resolve_scope = _make_scope_cache()
+
     meta = session_meta(path)
     if meta is None:
         # No content-derived identity: skip rather than keying on the path.
@@ -179,12 +238,45 @@ def ingest_file(
                     from_locator=checkpoint["committed_locator"],
                 )
 
-    created = seen = skipped = 0
+    created = seen = skipped = unsaved = 0
+    interrupted = False
     last_locator = checkpoint["committed_locator"] if checkpoint else None
-    scope = repo_scope(str(meta.get("cwd") or "") or None)
+    try:
+        scope = resolve_scope(str(meta.get("cwd") or "") or None)
+    except _ScopeInterrupted:
+        return {
+            "file": path.name,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        }
+    if should_stop is not None and should_stop():
+        return {
+            "file": path.name,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        }
     producer_version = str(meta.get("cli_version") or "") or None
 
+    def flush_checkpoint() -> None:
+        nonlocal unsaved
+        if dry_run or unsaved <= 0 or last_locator is None:
+            return
+        store.set_checkpoint(
+            PRODUCER, uri,
+            source_fingerprint=fingerprint_prefix(path, parse_locator(last_locator)),
+            committed_locator=last_locator,
+            adapter_version=ADAPTER_VERSION,
+        )
+        unsaved = 0
+
     for begin, end, raw in iter_records(path, start):
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         seen += 1
         locator = f"{begin}:{end}#{seen}"
         try:
@@ -257,15 +349,20 @@ def ingest_file(
             assigned_by=ADAPTER_VERSION, confidence=1.0,
         )
         last_locator = locator
+        unsaved += 1
+        if checkpoint_every > 0 and unsaved >= checkpoint_every:
+            flush_checkpoint()
 
-    if not dry_run and seen:
-        store.set_checkpoint(
-            PRODUCER, uri,
-            source_fingerprint=fingerprint_prefix(path, parse_locator(last_locator)),
-            committed_locator=last_locator,
-            adapter_version=ADAPTER_VERSION,
-        )
-    return {"file": path.name, "read": seen, "created": created, "skipped": skipped}
+    flush_checkpoint()
+    summary: dict[str, Any] = {
+        "file": path.name,
+        "read": seen,
+        "created": created,
+        "skipped": skipped,
+    }
+    if interrupted:
+        summary["interrupted"] = True
+    return summary
 
 
 def rollout_paths(root: Path) -> list[Path]:
@@ -274,6 +371,16 @@ def rollout_paths(root: Path) -> list[Path]:
     if not resolved.is_dir():
         return []
     return sorted(p for p in resolved.glob("*/*/*/rollout-*.jsonl") if is_allowed(p, root))
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -287,6 +394,15 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--path", default=None, help="one rollout instead of all")
     scan.add_argument("--dry-run", action="store_true")
     scan.add_argument("--limit", type=int, default=None, help="stop after N files")
+    scan.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed records "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of file only)"
+        ),
+    )
     scan.add_argument("--quiet", action="store_true")
 
     args = parser.parse_args(argv)
@@ -295,37 +411,77 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
 
     root = Path(args.sessions).expanduser()
+    explicit_path: Path | None = None
     if args.path:
         candidate = Path(args.path).expanduser()
         if not is_allowed(candidate, root):
             parser.error(f"{candidate} is not an allow-listed rollout under {root}")
-        paths = [candidate]
-    else:
-        paths = rollout_paths(root)
-    if args.limit:
-        paths = paths[: args.limit]
+        explicit_path = candidate
 
-    batch = f"codex-tail:{now_iso()}"
-    totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
-    for path in paths:
-        if not path.exists():
-            continue
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
+    interrupted = False
+    try:
+        store = EvidenceStore(**kwargs)
+        paths = [explicit_path] if explicit_path is not None else rollout_paths(root)
+        if args.limit:
+            paths = paths[: args.limit]
+
+        batch = f"codex-tail:{now_iso()}"
+        resolve_scope = _make_scope_cache()
+        totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
+        for path in paths:
+            if stop_requested:
+                interrupted = True
+                break
+            if not path.exists():
+                continue
+            try:
+                result = ingest_file(
+                    store,
+                    path,
+                    batch=batch,
+                    dry_run=args.dry_run,
+                    resolve_scope=resolve_scope,
+                    checkpoint_every=args.checkpoint_every,
+                    should_stop=lambda: stop_requested,
+                )
+            except OSError as exc:
+                print(f"  {path.name}: unreadable ({exc})", file=sys.stderr)
+                continue
+            if result.get("interrupted") and not result["read"] and not result["skipped"]:
+                interrupted = True
+                break
+            totals["files"] += 1
+            for key in ("read", "created", "skipped"):
+                totals[key] += result[key]
+            if not args.quiet and result["read"]:
+                print(f"  {result['file'][:44]:44} read={result['read']:6} new={result['created']:6}")
+            if result.get("interrupted") or stop_requested:
+                interrupted = True
+                break
+        if stop_requested:
+            interrupted = True
+        summary: dict[str, Any] = {"dry_run": args.dry_run, **totals}
+        if interrupted:
+            summary["interrupted"] = True
+        print(json.dumps(summary, indent=2), flush=True)
+    finally:
         try:
-            result = ingest_file(store, path, batch=batch, dry_run=args.dry_run)
-        except OSError as exc:
-            print(f"  {path.name}: unreadable ({exc})", file=sys.stderr)
-            continue
-        totals["files"] += 1
-        for key in ("read", "created", "skipped"):
-            totals[key] += result[key]
-        if not args.quiet and result["read"]:
-            print(f"  {result['file'][:44]:44} read={result['read']:6} new={result['created']:6}")
-    print(json.dumps({"dry_run": args.dry_run, **totals}, indent=2))
-    store.close()
-    return 0
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+    return 128 + int(signal.SIGTERM) if interrupted else 0
 
 
 if __name__ == "__main__":
