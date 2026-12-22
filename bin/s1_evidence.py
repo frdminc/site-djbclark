@@ -30,19 +30,431 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import errno
+import fcntl
 import hashlib
 import json
+import math
+import os
 import random
+import re
 import sqlite3
+import stat
 import sys
 import threading
+import unicodedata
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit, urlunsplit
 
-DEFAULT_DB = Path.home() / ".local" / "share" / "s1-evidence" / "candidates.sqlite3"
-DEFAULT_CAS = Path.home() / ".local" / "share" / "s1-evidence" / "cas"
-DEFAULT_PACK = DEFAULT_CAS.parent / "cas-pack" / "pack.sqlite3"
+_UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>)\]]+")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+)
+_WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t]+")
+_USERINFO_PATH_HOST_RE = re.compile(
+    r"[^/]@(?P<host>(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|localhost|\[[0-9a-fA-F:]+\])(?::[0-9]+)?(?=/|$)"
+)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_READ_CHUNK_SIZE = 65_536
+_MAX_LOOSE_BYTES = 512 * 1024 * 1024
+_MAX_ERROR_LENGTH = 4096
+
+_DEFAULT_DB_REL = Path(".local") / "share" / "s1-evidence" / "candidates.sqlite3"
+_DEFAULT_CAS_REL = Path(".local") / "share" / "s1-evidence" / "cas"
+_DEFAULT_PACK_REL = Path(".local") / "share" / "s1-evidence" / "cas-pack" / "pack.sqlite3"
+
+
+def _has_unsafe_chars(text: str) -> bool:
+    return any(
+        ch == "\x00" or unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES
+        for ch in text
+    )
+
+
+def _safe_home() -> Path:
+    """Return validated absolute HOME from the environment with no pwd fallback."""
+    home = os.environ.get("HOME", "")
+    if not home or home != home.strip() or _has_unsafe_chars(home):
+        raise ValueError("invalid HOME environment variable")
+    if not os.path.isabs(home):
+        raise ValueError("HOME environment variable must be an absolute path")
+    return Path(home)
+
+
+def _expand_user_path(raw: str | Path, *, label: str = "path") -> Path:
+    """Validate and expand leading ~/ paths without invoking pwd lookups."""
+    try:
+        text = os.fspath(raw)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a string or Path") from exc
+    if not isinstance(text, str):
+        raise ValueError(f"{label} must be a string or Path")  # noqa: TRY004
+    if not text or text != text.strip() or _has_unsafe_chars(text):
+        raise ValueError(f"invalid {label}")
+    if text == "~":
+        return _safe_home()
+    if text.startswith("~/"):
+        remainder = text[2:]
+        if remainder.startswith(("/", "\\")):
+            raise ValueError(f"invalid {label}: ambiguous home-relative path")
+        return _safe_home() / remainder if remainder else _safe_home()
+    if text.startswith("~"):
+        raise ValueError(f"invalid {label}: ~user expansion is not supported")
+    return Path(text)
+
+
+def _validate_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+        raise ValueError(f"invalid CAS sha256: {digest!r}")
+    return digest
+
+
+def _safe_close_fd(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _open_regular_readonly(path: Path, *, dir_fd: int | None = None) -> int:
+    """Open a regular file read-only without following symlinks or blocking on FIFOs."""
+    target = path.name if dir_fd is not None else os.fspath(path)
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(target, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular file: {path}")
+    except BaseException:
+        _safe_close_fd(fd)
+        raise
+    return fd
+
+
+def _read_regular_bytes(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_LOOSE_BYTES,
+    dir_fd: int | None = None,
+) -> bytes:
+    """Read a regular file safely with an upper byte bound."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    fd = _open_regular_readonly(path, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"loose CAS object exceeds maximum size ({max_bytes} bytes): {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total + 1
+            chunk = os.read(fd, min(_READ_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"loose CAS object exceeds maximum size ({max_bytes} bytes): {path}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        _safe_close_fd(fd)
+
+
+def _read_regular_prefix(
+    path: Path,
+    max_bytes: int,
+    *,
+    dir_fd: int | None = None,
+) -> bytes:
+    """Read at most max_bytes from the head of a regular file safely."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    if max_bytes == 0:
+        return b""
+    fd = _open_regular_readonly(path, dir_fd=dir_fd)
+    try:
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(_READ_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        _safe_close_fd(fd)
+
+
+def _reject_non_regular_target(path: Path, *, label: str) -> None:
+    """Refuse symlink or non-regular existing paths before SQLite opens them."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular {label}: {path}")
+
+
+def _reject_non_regular_sqlite_targets(path: Path, *, label: str) -> None:
+    _reject_non_regular_target(path, label=label)
+    for suffix in ("-wal", "-shm", "-journal"):
+        _reject_non_regular_target(
+            path.with_name(path.name + suffix), label=f"{label}{suffix}"
+        )
+
+
+def _resolve_path_strict(path: Path, *, label: str) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve {label} {path}: {exc}") from exc
+
+
+def _stat_regular_identity(
+    path: Path, *, label: str
+) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular {label}: {path}")
+    return (st.st_dev, st.st_ino)
+
+
+def _live_file_identities(
+    paths: tuple[Path, ...],
+) -> tuple[set[Path], set[tuple[int, int]]]:
+    resolved: set[Path] = set()
+    identities: set[tuple[int, int]] = set()
+    for base in paths:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = base.with_name(base.name + suffix)
+            resolved.add(_resolve_path_strict(candidate, label="live database path"))
+            try:
+                st = os.stat(candidate)
+            except OSError:
+                continue
+            identities.add((st.st_dev, st.st_ino))
+    return resolved, identities
+
+
+def _check_sqlite_target_dirfd(
+    parent_fd: int,
+    name: str,
+    *,
+    label: str,
+    live_ids: set[tuple[int, int]],
+) -> tuple[int, int] | None:
+    base_id: tuple[int, int] | None = None
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        entry = name + suffix
+        try:
+            st = os.lstat(entry, dir_fd=parent_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular {label}{suffix}: {entry}")
+        ident = (st.st_dev, st.st_ino)
+        if ident in live_ids:
+            raise ValueError(f"{label}{suffix} must not alias a live database file")
+        if suffix == "":
+            base_id = ident
+    return base_id
+
+
+def _harden_temp_sqlite_file(dir_fd: int, name: str, *, label: str) -> None:
+    fd = os.open(
+        name,
+        os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+        dir_fd=dir_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular {label}: {name}")
+        os.fchmod(fd, 0o600)
+    finally:
+        _safe_close_fd(fd)
+
+
+@contextmanager
+def _maintenance_lock(lock_path: Path) -> Iterator[None]:
+    """Open and exclusively flock an existing regular maintenance lockfile.
+
+    O_CREAT is intentionally omitted: maintenance.lock is an operator-created
+    sentinel that also pauses s1_cycle.py, so cas_prune_loose() must refuse
+    to run when the sentinel does not already exist rather than creating it.
+    """
+    name = lock_path.name
+    if not name or name in (".", ".."):
+        raise ValueError(f"invalid maintenance lock path: {lock_path}")
+    parent = lock_path.parent
+    try:
+        parent_fd = os.open(
+            parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+        )
+    except FileNotFoundError:
+        raise RuntimeError(f"refusing to prune without {lock_path}") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or exc.errno == errno.ENOTDIR:
+            raise RuntimeError(
+                f"refusing non-regular maintenance lock parent {parent}: {exc}"
+            ) from exc
+        raise RuntimeError(
+            f"cannot open maintenance lock parent {parent}: {exc}"
+        ) from exc
+    lock_fd: int | None = None
+    locked = False
+    try:
+        try:
+            lock_fd = os.open(
+                name,
+                os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                0o600,
+                dir_fd=parent_fd,
+            )
+        except FileNotFoundError:
+            raise RuntimeError(f"refusing to prune without {lock_path}") from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP or exc.errno == errno.EISDIR:
+                raise RuntimeError(
+                    f"refusing non-regular maintenance lock {lock_path}: {exc}"
+                ) from exc
+            raise RuntimeError(
+                f"cannot open maintenance lock {lock_path}: {exc}"
+            ) from exc
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular maintenance lock: {lock_path}")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(
+                f"maintenance lock is busy {lock_path}: {exc}"
+            ) from exc
+        locked = True
+        os.fchmod(lock_fd, 0o600)
+        yield
+    finally:
+        if locked and lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        _safe_close_fd(lock_fd)
+        _safe_close_fd(parent_fd)
+
+
+def _has_invalid_port(parts: Any) -> bool:
+    try:
+        _ = parts.port
+    except ValueError:
+        return True
+    return False
+
+
+def _looks_like_bare_userinfo_host(netloc: str) -> bool:
+    host = netloc.split(":", 1)[0]
+    return (
+        bool(host)
+        and "." not in host
+        and host.lower() != "localhost"
+        and not host.startswith("[")
+    )
+
+
+def _split_after_at(after_at: str) -> tuple[str, str]:
+    if "/" in after_at:
+        netloc, rest = after_at.split("/", 1)
+        return netloc, "/" + rest
+    return after_at, ""
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    trimmed = raw.rstrip(".,;:")
+    suffix = raw[len(trimmed) :]
+    try:
+        parts = urlsplit(trimmed)
+        netloc = parts.netloc
+        path = parts.path
+        had_userinfo = False
+        userinfo = ""
+        if "@" in netloc:
+            had_userinfo = True
+            userinfo, netloc = netloc.rsplit("@", 1)
+        if not had_userinfo and ":" in netloc and not netloc.startswith("["):
+            if _has_invalid_port(parts) and "@" in path:
+                after_at = path.split("@", 1)[1]
+                if not after_at:
+                    return "<url>" + suffix
+                netloc, path = _split_after_at(after_at)
+            elif _looks_like_bare_userinfo_host(netloc):
+                host_match = _USERINFO_PATH_HOST_RE.search(path)
+                if host_match is not None:
+                    netloc, path = _split_after_at(path[host_match.start() + 2 :])
+        elif (
+            had_userinfo
+            and ":" in userinfo
+            and _looks_like_bare_userinfo_host(netloc)
+        ):
+            host_match = _USERINFO_PATH_HOST_RE.search(path)
+            if host_match is not None:
+                netloc, path = _split_after_at(path[host_match.start() + 2 :])
+        if not netloc:
+            return "<url>" + suffix
+        cleaned = urlunsplit((parts.scheme, netloc, path, "", ""))
+    except ValueError:
+        return "<url>" + suffix
+    return cleaned + suffix
+
+
+def _sanitize_error(message: str) -> str:
+    """Strip ANSI/unsafe Unicode categories and redact URL userinfo/query/fragment."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(message))
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", cleaned)
+    cleaned = "".join(
+        ch for ch in cleaned if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES
+    )
+    cleaned = _URL_RE.sub(_redact_url_match, cleaned).strip()
+    if len(cleaned) > _MAX_ERROR_LENGTH:
+        cleaned = cleaned[:_MAX_ERROR_LENGTH] + "..."
+    return cleaned
+
+
+try:
+    _IMPORT_HOME: Path | None = _safe_home()
+except ValueError:
+    _IMPORT_HOME = None
+
+DEFAULT_DB: Path | None = (
+    _IMPORT_HOME / _DEFAULT_DB_REL if _IMPORT_HOME is not None else None
+)
+DEFAULT_CAS: Path | None = (
+    _IMPORT_HOME / _DEFAULT_CAS_REL if _IMPORT_HOME is not None else None
+)
+DEFAULT_PACK: Path | None = (
+    _IMPORT_HOME / _DEFAULT_PACK_REL if _IMPORT_HOME is not None else None
+)
 SCHEMA_VERSION = 1
 BUSY_TIMEOUT_MS = 30_000
 PACK_BATCH_SIZE = 1000
@@ -73,11 +485,22 @@ def sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def format_age(seconds: int) -> str:
+def format_age(seconds: float) -> str:
     """Compact age: 49d3h, 6h12m, 45m, 30s. fleet-watch prints the same form."""
-    if seconds < 60:
-        return f"{max(seconds, 0)}s"
-    minutes, hours, days = seconds // 60, seconds // 3600, seconds // 86400
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise ValueError("seconds must be a finite number")  # noqa: TRY004
+    if isinstance(seconds, float):
+        if not math.isfinite(seconds):
+            raise ValueError("seconds must be a finite number")
+        try:
+            whole = int(seconds)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("seconds must be a finite number") from exc
+    else:
+        whole = seconds
+    if whole < 60:
+        return f"{max(whole, 0)}s"
+    minutes, hours, days = whole // 60, whole // 3600, whole // 86400
     if days:
         return f"{days}d{hours % 24}h"
     if hours:
@@ -341,72 +764,86 @@ class _Zstd:
 class EvidenceStore:
     def __init__(
         self,
-        db_path: str | Path = DEFAULT_DB,
-        cas_root: str | Path = DEFAULT_CAS,
+        db_path: str | Path | None = None,
+        cas_root: str | Path | None = None,
         pack_path: str | Path | None = None,
         maintenance_lock_path: str | Path | None = None,
     ):
-        self.path = Path(db_path).expanduser()
-        self.cas_root = Path(cas_root).expanduser()
+        self.path = (
+            _safe_home() / _DEFAULT_DB_REL
+            if db_path is None
+            else _expand_user_path(db_path, label="db_path")
+        )
+        self.cas_root = (
+            _safe_home() / _DEFAULT_CAS_REL
+            if cas_root is None
+            else _expand_user_path(cas_root, label="cas_root")
+        )
         self.pack_path = (
-            Path(pack_path).expanduser()
+            _expand_user_path(pack_path, label="pack_path")
             if pack_path is not None
             else self.cas_root.parent / "cas-pack" / "pack.sqlite3"
         )
+        _reject_non_regular_sqlite_targets(self.path, label="database target")
+        _reject_non_regular_sqlite_targets(self.pack_path, label="CAS pack target")
         if self.pack_path.resolve() == self.path.resolve():
             raise ValueError(
                 "CAS pack database must be separate from the evidence database"
             )
         self.maintenance_lock = (
-            Path(maintenance_lock_path).expanduser()
+            _expand_user_path(maintenance_lock_path, label="maintenance_lock_path")
             if maintenance_lock_path is not None
             else self.path.parent / "maintenance.lock"
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cas_root.mkdir(parents=True, exist_ok=True)
         self.pack_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA foreign_keys=ON")
-        # Long-running ingest holds the write lock in batches, and opening a
-        # second connection runs DDL, which needs that lock. Without a busy
-        # timeout the second process fails instantly with "database is locked"
-        # — even for something as harmless as reading stats mid-index. Wait
-        # instead of erroring.
-        self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-        self._migrate()
-        self.pack_db = sqlite3.connect(self.pack_path)
-        self.pack_db.row_factory = sqlite3.Row
-        self.pack_db.execute("PRAGMA page_size=4096")
-        self.pack_db.execute("PRAGMA journal_mode=WAL")
-        self.pack_db.execute("PRAGMA synchronous=FULL")
-        self.pack_db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-        self.pack_db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS obj (
-              id INTEGER PRIMARY KEY,
-              sha BLOB NOT NULL UNIQUE CHECK(length(sha)=32),
-              raw_size INTEGER NOT NULL CHECK(raw_size >= 0),
-              data BLOB NOT NULL,
-              codec INTEGER NOT NULL CHECK(codec IN (0,1)),
-              dict_id INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS dictionary (
-              id INTEGER PRIMARY KEY,
-              data BLOB NOT NULL,
-              sha256 TEXT NOT NULL UNIQUE,
-              created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS pack_meta (
-              key TEXT PRIMARY KEY,
-              value TEXT NOT NULL
-            );
-            """
-        )
-        self.pack_db.commit()
         self._zstd: _Zstd | None = None
-        self._load_active_dictionary()
+        try:
+            self.db = sqlite3.connect(self.path)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA foreign_keys=ON")
+            # Long-running ingest holds the write lock in batches, and opening a
+            # second connection runs DDL, which needs that lock. Without a busy
+            # timeout the second process fails instantly with "database is locked"
+            # — even for something as harmless as reading stats mid-index. Wait
+            # instead of erroring.
+            self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            self._migrate()
+            self.pack_db = sqlite3.connect(self.pack_path)
+            self.pack_db.row_factory = sqlite3.Row
+            self.pack_db.execute("PRAGMA page_size=4096")
+            self.pack_db.execute("PRAGMA journal_mode=WAL")
+            self.pack_db.execute("PRAGMA synchronous=FULL")
+            self.pack_db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            self.pack_db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS obj (
+                  id INTEGER PRIMARY KEY,
+                  sha BLOB NOT NULL UNIQUE CHECK(length(sha)=32),
+                  raw_size INTEGER NOT NULL CHECK(raw_size >= 0),
+                  data BLOB NOT NULL,
+                  codec INTEGER NOT NULL CHECK(codec IN (0,1)),
+                  dict_id INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS dictionary (
+                  id INTEGER PRIMARY KEY,
+                  data BLOB NOT NULL,
+                  sha256 TEXT NOT NULL UNIQUE,
+                  created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pack_meta (
+                  key TEXT PRIMARY KEY,
+                  value TEXT NOT NULL
+                );
+                """
+            )
+            self.pack_db.commit()
+            self._load_active_dictionary()
+        except BaseException:
+            self.close()
+            raise
 
     def _codec(self) -> _Zstd:
         if self._zstd is None:
@@ -541,7 +978,54 @@ class EvidenceStore:
     # -- content-addressed store -----------------------------------------
 
     def cas_path(self, digest: str) -> Path:
+        digest = _validate_digest(digest)
         return self.cas_root / digest[:2] / digest
+
+    def _open_cas_prefix_fd(self, prefix: str) -> int:
+        if not prefix or prefix in (".", "..") or "/" in prefix or "\\" in prefix:
+            raise ValueError(f"invalid CAS prefix: {prefix!r}")
+        root_fd = os.open(self.cas_root, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+        try:
+            return os.open(
+                prefix,
+                os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                dir_fd=root_fd,
+            )
+        finally:
+            _safe_close_fd(root_fd)
+
+    def _read_cas_loose_bytes(self, digest: str) -> bytes:
+        digest = _validate_digest(digest)
+        prefix_fd = self._open_cas_prefix_fd(digest[:2])
+        try:
+            return _read_regular_bytes(Path(digest), dir_fd=prefix_fd)
+        finally:
+            _safe_close_fd(prefix_fd)
+
+    def _read_cas_loose_prefix(self, digest: str, max_bytes: int) -> bytes:
+        digest = _validate_digest(digest)
+        prefix_fd = self._open_cas_prefix_fd(digest[:2])
+        try:
+            return _read_regular_prefix(Path(digest), max_bytes, dir_fd=prefix_fd)
+        finally:
+            _safe_close_fd(prefix_fd)
+
+    def _read_cas_loose_path_bytes(self, path: Path) -> bytes:
+        prefix_fd = self._open_cas_prefix_fd(path.parent.name)
+        try:
+            return _read_regular_bytes(Path(path.name), dir_fd=prefix_fd)
+        finally:
+            _safe_close_fd(prefix_fd)
+
+    def _unlink_cas_loose_path(self, path: Path) -> None:
+        prefix_fd = self._open_cas_prefix_fd(path.parent.name)
+        try:
+            st = os.lstat(path.name, dir_fd=prefix_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, f"refusing non-regular file: {path}")
+            os.unlink(path.name, dir_fd=prefix_fd)
+        finally:
+            _safe_close_fd(prefix_fd)
 
     def _encode(self, payload: bytes) -> tuple[bytes, int, int]:
         if len(payload) < RAW_MIN_SIZE:
@@ -661,10 +1145,8 @@ class EvidenceStore:
         return digest
 
     def get_bytes(self, digest: str) -> bytes:
-        try:
-            sha = bytes.fromhex(digest)
-        except ValueError:
-            raise ValueError(f"invalid CAS sha256: {digest!r}") from None
+        digest = _validate_digest(digest)
+        sha = bytes.fromhex(digest)
         row = self.pack_db.execute(
             "SELECT data, raw_size, codec, dict_id FROM obj WHERE sha=?", (sha,)
         ).fetchone()
@@ -675,21 +1157,21 @@ class EvidenceStore:
                 raise SourceMutated(
                     f"packed CAS object {digest} is corrupt: {exc}"
                 ) from exc
-        return self.cas_path(digest).read_bytes()
+        return self._read_cas_loose_bytes(digest)
 
     def get_bytes_prefix(self, digest: str, max_bytes: int) -> bytes:
         """First ``max_bytes`` of a CAS object, without materialising the rest.
 
         Search projection only needs the head of each event. Packed zstd
         objects stream-decompress until the prefix is full; loose files are
-        read with a bounded ``read``. ``max_bytes <= 0`` returns ``b""``.
+        read with a bounded ``read``. ``max_bytes == 0`` returns ``b""``.
         """
-        if max_bytes <= 0:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        digest = _validate_digest(digest)
+        if max_bytes == 0:
             return b""
-        try:
-            sha = bytes.fromhex(digest)
-        except ValueError:
-            raise ValueError(f"invalid CAS sha256: {digest!r}") from None
+        sha = bytes.fromhex(digest)
         row = self.pack_db.execute(
             "SELECT data, raw_size, codec, dict_id FROM obj WHERE sha=?", (sha,)
         ).fetchone()
@@ -700,26 +1182,36 @@ class EvidenceStore:
                 raise SourceMutated(
                     f"packed CAS object {digest} is corrupt: {exc}"
                 ) from exc
-        path = self.cas_path(digest)
-        with path.open("rb") as fh:
-            return fh.read(max_bytes)
+        return self._read_cas_loose_prefix(digest, max_bytes)
 
     def _loose_files(self) -> Iterator[tuple[Path, str]]:
-        """Yield valid digest-named files in deterministic directory order."""
+        """Yield valid digest-named regular files in deterministic directory order."""
         if not self.cas_root.is_dir():
             return
         for prefix in sorted(self.cas_root.iterdir()):
-            if not prefix.is_dir() or len(prefix.name) != 2:
+            if len(prefix.name) != 2:
+                continue
+            try:
+                prefix_st = os.lstat(prefix)
+            except OSError:
+                continue
+            if stat.S_ISLNK(prefix_st.st_mode) or not stat.S_ISDIR(prefix_st.st_mode):
                 continue
             for path in sorted(prefix.iterdir()):
                 digest = path.name.lower()
                 if (
-                    path.is_file()
-                    and len(digest) == 64
-                    and all(c in "0123456789abcdef" for c in digest)
-                    and digest.startswith(prefix.name.lower())
+                    len(digest) != 64
+                    or not _DIGEST_RE.match(digest)
+                    or not digest.startswith(prefix.name.lower())
                 ):
-                    yield path, digest
+                    continue
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                yield path, digest
 
     def _train_dictionary(self, *, sample_size: int = DICT_SAMPLE_SIZE) -> int:
         """Train one deterministic dictionary from a random loose-object sample."""
@@ -734,7 +1226,10 @@ class EvidenceStore:
                     sample[slot] = item
         raw_samples = []
         for path, digest in sample:
-            payload = path.read_bytes()
+            try:
+                payload = self._read_cas_loose_path_bytes(path)
+            except (OSError, ValueError):
+                continue
             if sha256_bytes(payload) == digest:
                 raw_samples.append(payload)
         if len(raw_samples) < 100:
@@ -829,8 +1324,8 @@ class EvidenceStore:
         for path, digest in self._loose_files():
             report["files_seen"] += 1
             try:
-                payload = path.read_bytes()
-            except OSError as exc:
+                payload = self._read_cas_loose_path_bytes(path)
+            except (OSError, ValueError) as exc:
                 report["read_errors"].append(f"{digest}: {exc}")
                 continue
             if sha256_bytes(payload) != digest:
@@ -848,45 +1343,44 @@ class EvidenceStore:
 
     def cas_prune_loose(self, *, dry_run: bool = False) -> dict[str, Any]:
         """Remove only loose objects whose packed copy verifies in this run."""
-        if not self.maintenance_lock.is_file():
-            raise RuntimeError(f"refusing to prune without {self.maintenance_lock}")
-        report: dict[str, Any] = {
-            "dry_run": dry_run,
-            "checked": 0,
-            "would_prune": 0,
-            "pruned": 0,
-            "loose_bytes_removed": 0,
-            "unverified": [],
-            "loose_mismatched": [],
-            "read_errors": [],
-        }
-        for path, digest in self._loose_files():
-            report["checked"] += 1
-            try:
-                loose = path.read_bytes()
-            except OSError as exc:
-                report["read_errors"].append(f"{digest}: {exc}")
-                continue
-            if sha256_bytes(loose) != digest:
-                report["loose_mismatched"].append(digest)
-                continue
-            row = self.pack_db.execute(
-                "SELECT data,raw_size,codec,dict_id FROM obj WHERE sha=?",
-                (bytes.fromhex(digest),),
-            ).fetchone()
-            try:
-                if row is None or sha256_bytes(self._unpack(row)) != digest:
-                    report["unverified"].append(digest)
+        with _maintenance_lock(self.maintenance_lock):
+            report: dict[str, Any] = {
+                "dry_run": dry_run,
+                "checked": 0,
+                "would_prune": 0,
+                "pruned": 0,
+                "loose_bytes_removed": 0,
+                "unverified": [],
+                "loose_mismatched": [],
+                "read_errors": [],
+            }
+            for path, digest in self._loose_files():
+                report["checked"] += 1
+                try:
+                    loose = self._read_cas_loose_path_bytes(path)
+                except (OSError, ValueError) as exc:
+                    report["read_errors"].append(f"{digest}: {exc}")
                     continue
-            except (ValueError, RuntimeError) as exc:
-                report["unverified"].append(f"{digest}: {exc}")
-                continue
-            report["would_prune"] += 1
-            if not dry_run:
-                path.unlink()
-                report["pruned"] += 1
-                report["loose_bytes_removed"] += len(loose)
-        return report
+                if sha256_bytes(loose) != digest:
+                    report["loose_mismatched"].append(digest)
+                    continue
+                row = self.pack_db.execute(
+                    "SELECT data,raw_size,codec,dict_id FROM obj WHERE sha=?",
+                    (bytes.fromhex(digest),),
+                ).fetchone()
+                try:
+                    if row is None or sha256_bytes(self._unpack(row)) != digest:
+                        report["unverified"].append(digest)
+                        continue
+                except (ValueError, RuntimeError) as exc:
+                    report["unverified"].append(f"{digest}: {exc}")
+                    continue
+                report["would_prune"] += 1
+                if not dry_run:
+                    self._unlink_cas_loose_path(path)
+                    report["pruned"] += 1
+                    report["loose_bytes_removed"] += len(loose)
+            return report
 
     # -- ingestion --------------------------------------------------------
 
@@ -1113,6 +1607,8 @@ class EvidenceStore:
         ground-truth check that what we stored is findable, and it is what a
         restore drill uses to prove retrieval still works.
         """
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be a positive integer")
         hits = []
         probe = needle.encode("utf-8")
         for row in self.db.execute("SELECT * FROM event ORDER BY ingest_lsn"):
@@ -1134,6 +1630,8 @@ class EvidenceStore:
         spec asks for sampled verification on restore, but a full pass is cheap
         until the store is large, so full is the default.
         """
+        if sample is not None and (type(sample) is not int or sample < 0):
+            raise ValueError("sample must be a non-negative integer or None")
         report: dict[str, Any] = {"checked_at": now_iso()}
         report["integrity_check"] = self.db.execute(
             "PRAGMA integrity_check"
@@ -1146,7 +1644,7 @@ class EvidenceStore:
         ]
         query = "SELECT event_id, raw_sha256, raw_size FROM event ORDER BY ingest_lsn"
         if sample:
-            query += f" LIMIT {int(sample)}"
+            query += f" LIMIT {sample}"
         missing, mismatched, ok = [], [], 0
         for row in self.db.execute(query):
             try:
@@ -1154,7 +1652,7 @@ class EvidenceStore:
             except FileNotFoundError:
                 missing.append(row["event_id"])
                 continue
-            except (SourceMutated, ValueError, RuntimeError):
+            except (SourceMutated, OSError, ValueError, RuntimeError):
                 mismatched.append(row["event_id"])
                 continue
             if (
@@ -1166,7 +1664,7 @@ class EvidenceStore:
                 ok += 1
         pack_query = "SELECT sha,data,raw_size,codec,dict_id FROM obj ORDER BY id"
         if sample:
-            pack_query += f" LIMIT {int(sample)}"
+            pack_query += f" LIMIT {sample}"
         pack_ok, pack_mismatched = 0, []
         for row in self.pack_db.execute(pack_query):
             digest = bytes(row["sha"]).hex()
@@ -1183,24 +1681,30 @@ class EvidenceStore:
                 pack_ok += 1
         object_query = "SELECT sha256 FROM raw_object ORDER BY sha256"
         if sample:
-            object_query += f" LIMIT {int(sample)}"
+            object_query += f" LIMIT {sample}"
         pack_missing: list[str] = []
         for object_row in self.db.execute(object_query):
             digest = object_row["sha256"]
-            present = self.pack_db.execute(
-                "SELECT 1 FROM obj WHERE sha=?", (bytes.fromhex(digest),)
-            ).fetchone()
+            try:
+                digest = _validate_digest(digest)
+                present = self.pack_db.execute(
+                    "SELECT 1 FROM obj WHERE sha=?", (bytes.fromhex(digest),)
+                ).fetchone()
+            except ValueError:
+                pack_mismatched.append(str(digest))
+                continue
             if present:
                 continue
-            loose_path = self.cas_path(digest)
-            if not loose_path.is_file():
+            try:
+                loose = self._read_cas_loose_bytes(digest)
+            except FileNotFoundError:
                 pack_missing.append(digest)
                 continue
-            try:
-                if sha256_bytes(loose_path.read_bytes()) != digest:
-                    pack_mismatched.append(digest)
-            except OSError:
-                pack_missing.append(digest)
+            except (OSError, ValueError):
+                pack_mismatched.append(digest)
+                continue
+            if sha256_bytes(loose) != digest:
+                pack_mismatched.append(digest)
         report.update(
             hash_ok=ok,
             hash_missing=missing,
@@ -1289,32 +1793,231 @@ class EvidenceStore:
 
     def snapshot(self, destination: str | Path) -> Path:
         """Consistent event DB + pack snapshots; a live WAL copy is not a backup."""
-        target = Path(destination).expanduser()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            target.unlink()
+        target = _expand_user_path(destination, label="snapshot destination")
+        if not target.name or target.name in (".", ".."):
+            raise ValueError(f"invalid snapshot destination: {destination}")
         pack_target = target.with_name(f"{target.stem}.cas-pack.sqlite3")
-        if pack_target.exists():
-            pack_target.unlink()
-        self.db.execute("VACUUM INTO ?", (str(target),))
-        destination_db = sqlite3.connect(pack_target)
+        if not pack_target.name or pack_target.name in (".", ".."):
+            raise ValueError(f"invalid snapshot pack destination: {pack_target}")
+
+        _reject_non_regular_sqlite_targets(target, label="snapshot target")
+        _reject_non_regular_sqlite_targets(pack_target, label="snapshot pack target")
+
+        self_resolved = _resolve_path_strict(self.path, label="evidence database")
+        pack_resolved = _resolve_path_strict(self.pack_path, label="CAS pack database")
+        target_resolved = _resolve_path_strict(target, label="snapshot destination")
+        pack_target_resolved = _resolve_path_strict(
+            pack_target, label="snapshot pack destination"
+        )
+        live_paths = (self_resolved, pack_resolved)
+        if target_resolved in live_paths:
+            raise ValueError(
+                "snapshot destination must differ from the evidence and CAS pack databases"
+            )
+        if pack_target_resolved in live_paths:
+            raise ValueError(
+                "snapshot pack destination must differ from the evidence and CAS pack databases"
+            )
+        if target_resolved == pack_target_resolved:
+            raise ValueError("snapshot destination and pack destination must differ")
+
+        live_resolved, live_ids = _live_file_identities((self.path, self.pack_path))
+        base_ids: list[tuple[int, int] | None] = []
+        for candidate, label in (
+            (target, "snapshot destination"),
+            (pack_target, "snapshot pack destination"),
+        ):
+            base_id: tuple[int, int] | None = None
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                side = candidate.with_name(candidate.name + suffix)
+                side_resolved = _resolve_path_strict(side, label=f"{label}{suffix}")
+                if side_resolved in live_resolved:
+                    raise ValueError(
+                        f"{label}{suffix} must not alias a live database file"
+                    )
+                ident = _stat_regular_identity(side, label=f"{label}{suffix}")
+                if ident is not None and ident in live_ids:
+                    raise ValueError(
+                        f"{label}{suffix} must not alias a live database file"
+                    )
+                if suffix == "":
+                    base_id = ident
+            base_ids.append(base_id)
+        if base_ids[0] is not None and base_ids[0] == base_ids[1]:
+            raise ValueError("snapshot destination and pack destination must differ")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self.pack_db.backup(destination_db)
+            parent_fd = os.open(
+                target.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(
+                    f"refusing non-regular snapshot parent directory: {target.parent}"
+                ) from exc
+            raise
+
+        tmp_dir_name: str | None = None
+        tmp_dir_fd: int | None = None
+        tmp_db_name = "db.sqlite3"
+        tmp_pack_name = "pack.sqlite3"
+        destination_db: sqlite3.Connection | None = None
+        try:
+            target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                target.name,
+                label="snapshot target",
+                live_ids=live_ids,
+            )
+            pack_target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                pack_target.name,
+                label="snapshot pack target",
+                live_ids=live_ids,
+            )
+            if target_id is not None and target_id == pack_target_id:
+                raise ValueError("snapshot destination and pack destination must differ")
+
+            for _ in range(32):
+                candidate_name = f".s1-snapshot-{os.urandom(8).hex()}.tmp"
+                try:
+                    os.mkdir(candidate_name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    continue
+                tmp_dir_name = candidate_name
+                break
+            if tmp_dir_name is None:
+                raise RuntimeError("failed to create temporary snapshot directory")
+
+            tmp_dir_fd = os.open(
+                tmp_dir_name,
+                os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+            os.fchmod(tmp_dir_fd, 0o700)
+
+            tmp_dir_path = target.parent / tmp_dir_name
+            tmp_db_path = tmp_dir_path / tmp_db_name
+            tmp_pack_path = tmp_dir_path / tmp_pack_name
+
+            self.db.execute("VACUUM INTO ?", (os.fspath(tmp_db_path),))
+            _harden_temp_sqlite_file(
+                tmp_dir_fd, tmp_db_name, label="temporary snapshot target"
+            )
+
+            pack_fd = os.open(
+                tmp_pack_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
+                0o600,
+                dir_fd=tmp_dir_fd,
+            )
+            try:
+                os.fchmod(pack_fd, 0o600)
+            finally:
+                _safe_close_fd(pack_fd)
+
+            try:
+                destination_db = sqlite3.connect(tmp_pack_path)
+                self.pack_db.backup(destination_db)
+            finally:
+                if destination_db is not None:
+                    destination_db.close()
+                    destination_db = None
+
+            _harden_temp_sqlite_file(
+                tmp_dir_fd, tmp_pack_name, label="temporary snapshot pack target"
+            )
+
+            target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                target.name,
+                label="snapshot target",
+                live_ids=live_ids,
+            )
+            pack_target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                pack_target.name,
+                label="snapshot pack target",
+                live_ids=live_ids,
+            )
+            if target_id is not None and target_id == pack_target_id:
+                raise ValueError("snapshot destination and pack destination must differ")
+
+            os.replace(
+                tmp_db_name,
+                target.name,
+                src_dir_fd=tmp_dir_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.replace(
+                tmp_pack_name,
+                pack_target.name,
+                src_dir_fd=tmp_dir_fd,
+                dst_dir_fd=parent_fd,
+            )
+            for name in (target.name, pack_target.name):
+                for suffix in ("-wal", "-shm", "-journal"):
+                    side = name + suffix
+                    try:
+                        st = os.lstat(side, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
+                    if (
+                        stat.S_ISLNK(st.st_mode)
+                        or not stat.S_ISREG(st.st_mode)
+                        or (st.st_dev, st.st_ino) in live_ids
+                    ):
+                        continue
+                    try:
+                        os.unlink(side, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+            return target
         finally:
-            destination_db.close()
-        return target
+            if tmp_dir_fd is not None:
+                for name in (tmp_db_name, tmp_pack_name):
+                    for suffix in ("", "-wal", "-shm", "-journal"):
+                        try:
+                            os.unlink(name + suffix, dir_fd=tmp_dir_fd)
+                        except OSError:
+                            pass
+                _safe_close_fd(tmp_dir_fd)
+            if tmp_dir_name is not None:
+                try:
+                    os.rmdir(tmp_dir_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            _safe_close_fd(parent_fd)
 
     def close(self) -> None:
-        self.db.close()
-        self.pack_db.close()
-        if self._zstd is not None:
-            self._zstd.close()
+        first_exc: BaseException | None = None
+        for attr in ("db", "pack_db", "_zstd"):
+            resource = getattr(self, attr, None)
+            if resource is None:
+                continue
+            try:
+                resource.close()
+            # Ensure every resource closes; re-raise the first failure below.
+            except BaseException as exc:  # noqa: BLE001
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="S1 evidence store (Phase B)")
-    parser.add_argument("--db", default=str(DEFAULT_DB))
-    parser.add_argument("--cas", default=str(DEFAULT_CAS))
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="evidence SQLite DB path (default: ~/.local/share/s1-evidence/candidates.sqlite3)",
+    )
+    parser.add_argument(
+        "--cas",
+        default=None,
+        help="loose CAS directory path (default: ~/.local/share/s1-evidence/cas)",
+    )
     parser.add_argument(
         "--pack",
         default=None,
@@ -1350,54 +2053,87 @@ def main(argv: list[str] | None = None) -> int:
     prune.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
-    store = EvidenceStore(args.db, args.cas, args.pack, args.maintenance_lock)
-    if args.command in ("init", "stats"):
-        print(json.dumps(store.stats(), indent=2))
-    elif args.command == "verify":
-        report = store.verify(sample=args.sample)
-        print(json.dumps(report, indent=2))
-        store.close()
-        return 0 if report["healthy"] else 1
-    elif args.command == "snapshot":
-        print(store.snapshot(args.destination))
-    elif args.command == "search":
-        for row in store.search(args.needle, limit=args.limit):
-            print(
-                f"{row['event_id'][:16]}  {row['ts_utc']}  {row['producer']}  {row['event_type']}"
+    store: EvidenceStore | None = None
+    try:
+        db_arg = _expand_user_path(args.db, label="--db") if args.db is not None else None
+        cas_arg = (
+            _expand_user_path(args.cas, label="--cas") if args.cas is not None else None
+        )
+        pack_arg = (
+            _expand_user_path(args.pack, label="--pack")
+            if args.pack is not None
+            else None
+        )
+        lock_arg = (
+            _expand_user_path(args.maintenance_lock, label="--maintenance-lock")
+            if args.maintenance_lock is not None
+            else None
+        )
+        dest_arg = (
+            _expand_user_path(args.destination, label="snapshot destination")
+            if args.command == "snapshot"
+            else None
+        )
+        store = EvidenceStore(db_arg, cas_arg, pack_arg, lock_arg)
+        if args.command in ("init", "stats"):
+            print(json.dumps(store.stats(), indent=2, allow_nan=False))
+        elif args.command == "verify":
+            report = store.verify(sample=args.sample)
+            print(json.dumps(report, indent=2, allow_nan=False))
+            return 0 if report["healthy"] else 1
+        elif args.command == "snapshot":
+            if dest_arg is None:
+                raise ValueError("snapshot destination is required")
+            print(store.snapshot(dest_arg))
+        elif args.command == "search":
+            for row in store.search(args.needle, limit=args.limit):
+                print(
+                    f"{row['event_id'][:16]}  {row['ts_utc']}  {row['producer']}  {row['event_type']}"
+                )
+        elif args.command == "show":
+            sys.stdout.buffer.write(store.raw_for(args.event_id))
+        elif args.command == "cas-pack":
+            report = store.cas_pack(
+                batch_size=args.batch_size, retrain_dictionary=args.retrain_dictionary
             )
-    elif args.command == "show":
-        sys.stdout.buffer.write(store.raw_for(args.event_id))
-    elif args.command == "cas-pack":
-        report = store.cas_pack(
-            batch_size=args.batch_size, retrain_dictionary=args.retrain_dictionary
-        )
-        print(json.dumps(report, indent=2))
-        store.close()
-        return (
-            1
-            if report["hash_mismatched"]
-            or report["read_errors"]
-            or report["pack_mismatched"]
-            else 0
-        )
-    elif args.command == "cas-prune-loose":
-        try:
-            report = store.cas_prune_loose(dry_run=args.dry_run)
-        except RuntimeError as exc:
-            print(str(exc), file=sys.stderr)
+            print(json.dumps(report, indent=2, allow_nan=False))
+            return (
+                1
+                if report["hash_mismatched"]
+                or report["read_errors"]
+                or report["pack_mismatched"]
+                else 0
+            )
+        elif args.command == "cas-prune-loose":
+            try:
+                report = store.cas_prune_loose(dry_run=args.dry_run)
+            except RuntimeError as exc:
+                print(_sanitize_error(str(exc)), file=sys.stderr)
+                return 2
+            print(json.dumps(report, indent=2, allow_nan=False))
+            return (
+                1
+                if report["unverified"]
+                or report["loose_mismatched"]
+                or report["read_errors"]
+                else 0
+            )
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        sqlite3.Error,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        print(_sanitize_error(str(exc)), file=sys.stderr)
+        return 1
+    finally:
+        if store is not None:
             store.close()
-            return 2
-        print(json.dumps(report, indent=2))
-        store.close()
-        return (
-            1
-            if report["unverified"]
-            or report["loose_mismatched"]
-            or report["read_errors"]
-            else 0
-        )
-    store.close()
-    return 0
 
 
 if __name__ == "__main__":
