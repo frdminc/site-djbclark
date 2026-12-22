@@ -10,8 +10,10 @@ via ``bin/ops_release_lock.py claim begin|end`` (see docs/OPS-RELEASES.md).
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
+import math
 import os
 import re
 import socket
@@ -19,9 +21,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
 
 REPOSITORIES = ("stayturgid", "site-public-djbclark", "site-private-djbclark")
 # Live-data directories (operational data, not code/config) a deploy checkout
@@ -40,6 +42,21 @@ LOCAL_CODEX_CONFIG_BACKUP = "ops-release/codex-config.toml.backup"
 TAG_RE = re.compile(r"^ops-v(?P<version>0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 EX_TEMPFAIL = 75
 RELEASE_LIST_LIMIT = 100
+DEFAULT_SUBPROCESS_TIMEOUT = 120.0
+MAX_SUBPROCESS_TIMEOUT = 86400.0
+MAX_CLAIM_BYTES = 1 * 1024 * 1024
+MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
+MAX_RELEASE_JSON_BYTES = 16 * 1024 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_URL_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/?#'\"<>]*@)?([^\s/?#'\"<>]*)([^\s?#'\"<>]*)(?:[?#][^\s'\"<>]*)?"
+)
 
 
 class ReleaseError(RuntimeError):
@@ -65,11 +82,219 @@ class ReleasePlan:
     local_file_migration: LocalFileMigration | None = None
 
 
-def run(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
-    if check and result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise ReleaseError(f"{' '.join(args)} failed in {cwd}: {detail}")
+def _has_control_chars(value: str) -> bool:
+    return any(
+        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in value
+    )
+
+
+def _sanitize_text(value: str) -> str:
+    stripped = _ANSI_RE.sub("", value)
+    scrubbed = _URL_RE.sub(r"\1\2\3", stripped)
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch
+        for ch in scrubbed
+    )
+    return " ".join(cleaned.split())
+
+
+def _succeeded(result: subprocess.CompletedProcess[str]) -> bool:
+    return type(result.returncode) is int and result.returncode == 0
+
+
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite(value: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {value!r}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw!r}")
+    return value
+
+
+def _loads_strict_json(raw: str) -> object:
+    try:
+        if not isinstance(raw, str):
+            raise TypeError("JSON input must be text")
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+            parse_float=_parse_finite_float,
+        )
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {_sanitize_text(str(exc))}") from exc
+
+
+def _read_regular_bytes_and_mode(
+    path: Path,
+    *,
+    max_bytes: int = MAX_LOCAL_FILE_BYTES,
+) -> tuple[bytes, int]:
+    try:
+        path_str = os.fspath(path)
+    except TypeError as exc:
+        raise ReleaseError("file path must be a path") from exc
+    if not isinstance(path_str, str) or "\x00" in path_str:
+        raise ReleaseError("file path must be a string without NUL bytes")
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ReleaseError(f"invalid max_bytes limit: {max_bytes!r}")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(path_str, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ReleaseError(f"not a regular file: {_sanitize_text(path_str)}")
+        if info.st_size > max_bytes:
+            raise ReleaseError(
+                f"file exceeds {max_bytes} byte limit: {_sanitize_text(path_str)}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise ReleaseError(
+                f"file exceeds {max_bytes} byte limit: {_sanitize_text(path_str)}"
+            )
+        return b"".join(chunks), stat.S_IMODE(info.st_mode)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _validate_path_text(value: str, label: str) -> str:
+    if "\x00" in value or _has_control_chars(value):
+        raise ReleaseError(f"{label} must not contain NUL or control characters")
+    return value
+
+
+def _safe_home() -> Path:
+    raw = os.environ.get("HOME", "")
+    if not raw or not raw.strip():
+        raise ReleaseError("HOME must be set and non-empty")
+    _validate_path_text(raw, "HOME")
+    if raw != raw.strip():
+        raise ReleaseError("HOME must not have leading or trailing whitespace")
+    home = Path(raw)
+    if not home.is_absolute():
+        raise ReleaseError("HOME must be an absolute path")
+    return home
+
+
+def _expand_user_path(raw: str, label: str) -> Path:
+    _validate_path_text(raw, label)
+    if not raw.strip():
+        raise ReleaseError(f"{label} must not be blank")
+    if raw != raw.strip():
+        raise ReleaseError(f"{label} must not have leading or trailing whitespace")
+    if raw == "~":
+        return _safe_home()
+    if raw.startswith("~/"):
+        suffix = raw[2:]
+        if suffix.startswith(("/", "\\")):
+            raise ReleaseError(
+                f"{label} must not contain an absolute path after '~/': "
+                f"{_sanitize_text(raw)}"
+            )
+        return _safe_home() / suffix
+    if raw.startswith("~"):
+        raise ReleaseError(
+            f"{label} must not use ~user syntax: {_sanitize_text(raw)}"
+        )
+    return Path(raw)
+
+
+def run(
+    *args: str,
+    cwd: Path,
+    check: bool = True,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
+) -> subprocess.CompletedProcess[str]:
+    if not args:
+        raise ReleaseError("refusing to run an empty command")
+    for arg in args:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise ReleaseError("command argument must be a string without NUL bytes")
+    try:
+        cwd_str = os.fspath(cwd)
+    except TypeError as exc:
+        raise ReleaseError("command working directory must be a path") from exc
+    if not isinstance(cwd_str, str) or "\x00" in cwd_str:
+        raise ReleaseError(
+            "command working directory must be a string path without NUL bytes"
+        )
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ReleaseError(
+            f"invalid subprocess timeout {timeout!r}; "
+            f"expected finite number in (0, {MAX_SUBPROCESS_TIMEOUT}]"
+        )
+    try:
+        timeout_value = float(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReleaseError(f"invalid subprocess timeout {timeout!r}") from exc
+    if (
+        not math.isfinite(timeout_value)
+        or timeout_value <= 0
+        or timeout_value > MAX_SUBPROCESS_TIMEOUT
+    ):
+        raise ReleaseError(
+            f"invalid subprocess timeout {timeout!r}; "
+            f"expected finite number in (0, {MAX_SUBPROCESS_TIMEOUT}]"
+        )
+    try:
+        result = subprocess.run(
+            args,
+            cwd=cwd_str,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_value,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseError(
+            f"{_sanitize_text(' '.join(args))} timed out after {timeout_value}s "
+            f"in {_sanitize_text(cwd_str)}"
+        ) from exc
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        raise ReleaseError(
+            f"{_sanitize_text(' '.join(args))} could not run in "
+            f"{_sanitize_text(cwd_str)}: {_sanitize_text(str(exc))}"
+        ) from exc
+    if check and not _succeeded(result):
+        raw_detail = result.stderr or result.stdout or ""
+        if not isinstance(raw_detail, str):
+            raw_detail = str(raw_detail)
+        detail = _sanitize_text(raw_detail)
+        if type(result.returncode) is not int:
+            raise ReleaseError(
+                f"{_sanitize_text(' '.join(args))} returned non-integer status "
+                f"{result.returncode!r} in {_sanitize_text(cwd_str)}: {detail}"
+            )
+        raise ReleaseError(
+            f"{_sanitize_text(' '.join(args))} failed in "
+            f"{_sanitize_text(cwd_str)}: {detail}"
+        )
     return result
 
 
@@ -96,23 +321,30 @@ def version_from_tag(tag: str) -> str:
 def declared_version(path: Path, ref: str) -> str:
     raw = git(path, "show", f"{ref}:{RELEASE_FILE}")
     try:
-        document = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        document = _loads_strict_json(raw)
+    except ValueError as exc:
         raise ReleaseError(
             f"{path.name} {ref}:{RELEASE_FILE} is invalid JSON: {exc}"
         ) from exc
-    if document.get("schema") != 1 or document.get("suite") != "djbclark-ops":
+    if (
+        not isinstance(document, dict)
+        or type(document.get("schema")) is not int
+        or document.get("schema") != 1
+        or document.get("suite") != "djbclark-ops"
+    ):
         raise ReleaseError(
             f"{path.name} {ref}:{RELEASE_FILE} is not a djbclark-ops schema-1 manifest"
         )
     version = document.get("version")
-    if not isinstance(version, str):
-        raise ReleaseError(f"{path.name} {ref}:{RELEASE_FILE} has no string version")
+    if not isinstance(version, str) or not version.strip() or _has_control_chars(version):
+        raise ReleaseError(
+            f"{path.name} {ref}:{RELEASE_FILE} has no valid string version"
+        )
     return version
 
 
 def is_ancestor(path: Path, ancestor: str, descendant: str) -> bool:
-    return (
+    return _succeeded(
         run(
             "git",
             "merge-base",
@@ -121,8 +353,7 @@ def is_ancestor(path: Path, ancestor: str, descendant: str) -> bool:
             descendant,
             cwd=path,
             check=False,
-        ).returncode
-        == 0
+        )
     )
 
 
@@ -147,7 +378,7 @@ def require_clean_master(
 
 
 def ref_tracks_path(path: Path, ref: str, relative_path: str) -> bool:
-    return (
+    return _succeeded(
         run(
             "git",
             "cat-file",
@@ -155,8 +386,7 @@ def ref_tracks_path(path: Path, ref: str, relative_path: str) -> bool:
             f"{ref}:{relative_path}",
             cwd=path,
             check=False,
-        ).returncode
-        == 0
+        )
     )
 
 
@@ -174,7 +404,7 @@ def ref_ignores_path(path: Path, ref: str, relative_path: str) -> bool:
             cwd=path,
         )
         try:
-            return (
+            return _succeeded(
                 run(
                     "git",
                     "check-ignore",
@@ -184,8 +414,7 @@ def ref_ignores_path(path: Path, ref: str, relative_path: str) -> bool:
                     relative_path,
                     cwd=worktree,
                     check=False,
-                ).returncode
-                == 0
+                )
             )
         finally:
             run(
@@ -232,40 +461,95 @@ def inspect_local_file_migration(
             f"{name} {LOCAL_CODEX_CONFIG} is staged; unstage it before deployment"
         )
     local_path = path / LOCAL_CODEX_CONFIG
-    if not local_path.is_file() or local_path.is_symlink():
+    try:
+        content, mode = _read_regular_bytes_and_mode(local_path)
+    except (OSError, ReleaseError) as exc:
         raise ReleaseError(
-            f"{name} cannot preserve missing or non-regular {LOCAL_CODEX_CONFIG}"
-        )
-    return LocalFileMigration(
-        LOCAL_CODEX_CONFIG,
-        local_path.read_bytes(),
-        stat.S_IMODE(local_path.stat().st_mode),
-    )
-
-
+            f"{name} cannot preserve missing, oversized, or non-regular "
+            f"{LOCAL_CODEX_CONFIG}: {_sanitize_text(str(exc))}"
+        ) from exc
+    return LocalFileMigration(LOCAL_CODEX_CONFIG, content, mode)
 
 
 def write_file_atomically(target: Path, content: bytes, mode: int) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{target.name}.release-",
-        dir=target.parent,
-    )
-    temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            os.fchmod(stream.fileno(), mode)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-        directory = os.open(target.parent, os.O_RDONLY)
+        target_str = os.fspath(target)
+    except TypeError as exc:
+        raise ReleaseError("target path must be a path") from exc
+    if not isinstance(target_str, str) or "\x00" in target_str:
+        raise ReleaseError("target path must be a string without NUL bytes")
+    if type(mode) is not int or not (0 <= mode <= 0o7777):
+        raise ReleaseError(f"invalid file mode: {mode!r}")
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    try:
+        parent_info = os.lstat(target.parent)
+    except FileNotFoundError:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            ) from exc
+        raise
+    else:
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            )
+    try:
+        dir_fd = os.open(target.parent, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            ) from exc
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            )
         try:
-            os.fsync(directory)
+            info = os.lstat(target_str)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ReleaseError(
+                    f"refusing to replace non-regular target: {_sanitize_text(target_str)}"
+                )
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.release-",
+            dir=target.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "wb")
+            except BaseException:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                raise
+            with stream:
+                stream.write(content)
+                os.fchmod(stream.fileno(), mode)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            os.fsync(dir_fd)
         finally:
-            os.close(directory)
+            temporary.unlink(missing_ok=True)
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def restore_local_file(path: Path, migration: LocalFileMigration) -> None:
@@ -284,7 +568,7 @@ def local_file_backup_path(path: Path) -> Path:
 
 def persist_local_file_backup(path: Path, migration: LocalFileMigration) -> Path:
     backup = local_file_backup_path(path)
-    if backup.exists():
+    if os.path.lexists(backup):
         raise ReleaseError(
             f"{path.name} has an unrecovered local config backup at {backup}"
         )
@@ -294,17 +578,18 @@ def persist_local_file_backup(path: Path, migration: LocalFileMigration) -> Path
 
 def recover_local_file_backup(path: Path) -> None:
     backup = local_file_backup_path(path)
-    if not backup.exists():
+    if not os.path.lexists(backup):
         return
-    if not backup.is_file() or backup.is_symlink():
+    try:
+        content, mode = _read_regular_bytes_and_mode(backup)
+    except FileNotFoundError:
+        return
+    except (OSError, ReleaseError) as exc:
         raise ReleaseError(
-            f"{path.name} local config backup is not a regular file: {backup}"
-        )
-    migration = LocalFileMigration(
-        LOCAL_CODEX_CONFIG,
-        backup.read_bytes(),
-        stat.S_IMODE(backup.stat().st_mode),
-    )
+            f"{path.name} local config backup is not a readable regular file: "
+            f"{_sanitize_text(str(backup))} ({_sanitize_text(str(exc))})"
+        ) from exc
+    migration = LocalFileMigration(LOCAL_CODEX_CONFIG, content, mode)
     restore_local_file(path, migration)
     if not local_file_matches(path, migration):
         raise ReleaseError(
@@ -316,20 +601,27 @@ def recover_local_file_backup(path: Path) -> None:
 
 def local_file_matches(path: Path, migration: LocalFileMigration) -> bool:
     local_path = path / migration.relative_path
-    return (
-        local_path.is_file()
-        and not local_path.is_symlink()
-        and local_path.read_bytes() == migration.content
-        and stat.S_IMODE(local_path.stat().st_mode) == migration.mode
-    )
+    try:
+        content, mode = _read_regular_bytes_and_mode(local_path)
+    except (OSError, ReleaseError):
+        return False
+    return content == migration.content and mode == migration.mode
 
 
 def _release_json(result: subprocess.CompletedProcess[str]) -> object | None:
-    if result.returncode != 0:
+    if not _succeeded(result):
+        return None
+    if not isinstance(result.stdout, str):
+        return None
+    if (
+        len(result.stdout) > MAX_RELEASE_JSON_BYTES
+        or len(result.stdout.encode("utf-8", errors="replace"))
+        > MAX_RELEASE_JSON_BYTES
+    ):
         return None
     try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
+        return _loads_strict_json(result.stdout)
+    except ValueError:
         return None
 
 
@@ -557,7 +849,7 @@ def rollback_release_plan(plan: ReleasePlan) -> None:
     try:
         run("git", "rebase", "--abort", cwd=plan.path, check=False)
         result = run("git", "reset", "--hard", plan.current_commit, cwd=plan.path, check=False)
-        if result.returncode != 0:
+        if not _succeeded(result):
             raise ReleaseError(f"{plan.name} rollback reset failed")
     finally:
         if migration:
@@ -744,33 +1036,53 @@ def memory_sync(
         print(f"{name}: synchronized with origin/master")
 
 
+def _xdg_state_home() -> Path:
+    if "XDG_STATE_HOME" in os.environ:
+        raw = os.environ["XDG_STATE_HOME"]
+        if raw:
+            return _expand_user_path(raw, "XDG_STATE_HOME")
+    return _safe_home() / ".local" / "state"
+
+
 def default_lock_path() -> Path:
-    if env := os.environ.get("SITE_OPS_RELEASE_LOCK"):
-        return Path(env).expanduser()
-    if env := os.environ.get("SITE_OPS_RELEASE_STATE"):
-        return Path(env).expanduser() / "ops-release.lock"
-    xdg_state = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
-    return Path(xdg_state) / "site-public-djbclark" / "ops-release.lock"
+    if "SITE_OPS_RELEASE_LOCK" in os.environ:
+        raw = os.environ["SITE_OPS_RELEASE_LOCK"]
+        if raw:
+            return _expand_user_path(raw, "SITE_OPS_RELEASE_LOCK")
+    if "SITE_OPS_RELEASE_STATE" in os.environ:
+        raw = os.environ["SITE_OPS_RELEASE_STATE"]
+        if raw:
+            return _expand_user_path(raw, "SITE_OPS_RELEASE_STATE") / "ops-release.lock"
+    return _xdg_state_home() / "site-public-djbclark" / "ops-release.lock"
 
 
 def default_claim_path() -> Path:
-    if env := os.environ.get("SITE_OPS_RELEASE_CLAIM"):
-        return Path(env).expanduser()
-    if env := os.environ.get("SITE_OPS_RELEASE_STATE"):
-        return Path(env).expanduser() / "ops-release.claim.json"
-    xdg_state = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
-    return Path(xdg_state) / "site-public-djbclark" / "ops-release.claim.json"
+    if "SITE_OPS_RELEASE_CLAIM" in os.environ:
+        raw = os.environ["SITE_OPS_RELEASE_CLAIM"]
+        if raw:
+            return _expand_user_path(raw, "SITE_OPS_RELEASE_CLAIM")
+    if "SITE_OPS_RELEASE_STATE" in os.environ:
+        raw = os.environ["SITE_OPS_RELEASE_STATE"]
+        if raw:
+            return (
+                _expand_user_path(raw, "SITE_OPS_RELEASE_STATE")
+                / "ops-release.claim.json"
+            )
+    return _xdg_state_home() / "site-public-djbclark" / "ops-release.claim.json"
 
 
 def read_active_claim() -> dict | None:
     path = default_claim_path()
-    if not path.is_file():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw_bytes, _ = _read_regular_bytes_and_mode(path, max_bytes=MAX_CLAIM_BYTES)
+        data = _loads_strict_json(raw_bytes.decode("utf-8"))
+    except (OSError, ReleaseError, UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("schema") != 1:
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema")) is not int
+        or data.get("schema") != 1
+    ):
         return None
     return data
 
@@ -808,67 +1120,119 @@ class OpsReleaseLock:
 
     def __init__(self, *, enabled: bool = True, note: str = "") -> None:
         self.enabled = enabled
-        self.note = note
+        self.note = _sanitize_text(note)
         self.path = default_lock_path()
         self.fd = -1
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> OpsReleaseLock:  # noqa: PYI034 - Python 3.9+ (no typing.Self)
         if not self.enabled:
             return self
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            path_str = os.fspath(self.path)
+        except TypeError as exc:
+            raise ReleaseError("lock path must be a path") from exc
+        if not isinstance(path_str, str) or _has_control_chars(path_str):
+            raise ReleaseError("lock path must not contain NUL or control characters")
+        try:
+            parent_info = os.lstat(self.path.parent)
+        except FileNotFoundError:
+            try:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                parent_info = os.lstat(self.path.parent)
+            except OSError as exc:
+                raise ReleaseError(
+                    "could not create ops-release lock directory: "
+                    f"{_sanitize_text(str(exc))}"
+                ) from exc
+        except OSError as exc:
+            raise ReleaseError(
+                "could not inspect ops-release lock directory: "
+                f"{_sanitize_text(str(exc))}"
+            ) from exc
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ReleaseError(
+                "ops-release lock parent must be a real non-symlink directory: "
+                f"{_sanitize_text(str(self.path.parent))}"
+            )
         try:
             os.chmod(self.path.parent, 0o700)
         except OSError:
             pass
-        flags = os.O_RDWR | os.O_CREAT
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        self.fd = os.open(self.path, flags, 0o600)
+        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            # Block after announcing contention.
-            print(
-                f"deploy_ops_release: waiting for exclusive lock ({self.path})…",
-                file=sys.stderr,
-            )
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_EX)
-            except OSError as exc:
-                os.close(self.fd)
-                self.fd = -1
+            fd = os.open(path_str, flags, 0o600)
+        except OSError as exc:
+            raise ReleaseError(
+                f"could not open ops-release lock: {_sanitize_text(str(exc))}"
+            ) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise ReleaseError(
-                    f"could not acquire ops-release lock: {exc}"
-                ) from exc
+                    f"ops-release lock path is not a regular file: {_sanitize_text(path_str)}"
+                )
+            os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if not isinstance(exc, BlockingIOError) and exc.errno not in (
+                    errno.EACCES,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise ReleaseError(
+                        f"could not acquire ops-release lock: {_sanitize_text(str(exc))}"
+                    ) from exc
+                # Block after announcing contention.
+                print(
+                    f"deploy_ops_release: waiting for exclusive lock ({_sanitize_text(path_str)})…",
+                    file=sys.stderr,
+                )
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError as wait_exc:
+                    raise ReleaseError(
+                        f"could not acquire ops-release lock: {_sanitize_text(str(wait_exc))}"
+                    ) from wait_exc
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self.fd = -1
+            raise
+        self.fd = fd
         try:
+            host = _sanitize_text(socket.gethostname())
+            note = _sanitize_text(self.note)
+            payload = f"pid={os.getpid()} host={host} {note}\n".encode(
+                "utf-8", errors="replace"
+            )
             os.ftruncate(self.fd, 0)
             os.lseek(self.fd, 0, os.SEEK_SET)
-            os.write(
-                self.fd,
-                (
-                    f"pid={os.getpid()} host={socket.gethostname()} {self.note}\n"
-                ).encode(),
-            )
+            os.write(self.fd, payload)
         except OSError:
             pass
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self.fd >= 0:
+        fd = self.fd
+        if fd >= 0:
             try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            os.close(self.fd)
-            self.fd = -1
+            try:
+                os.close(fd)
+            finally:
+                self.fd = -1
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--ops-root",
-        type=Path,
-        default=Path(os.environ.get("OPS_ROOT", Path.home() / "ops")).expanduser(),
+        default=None,
     )
     parser.add_argument(
         "--no-lock",
@@ -892,17 +1256,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "only when remote drift is data-only"
         ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.ops_root is not None:
+        args.ops_root = _expand_user_path(args.ops_root, "--ops-root")
+    elif raw_ops_root := os.environ.get("OPS_ROOT"):
+        args.ops_root = _expand_user_path(raw_ops_root, "OPS_ROOT")
+    else:
+        args.ops_root = _safe_home() / "ops"
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    require_claim = os.environ.get("OPS_RELEASE_REQUIRE_CLAIM", "").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
     try:
+        args = parse_args(argv)
+        require_claim = os.environ.get("OPS_RELEASE_REQUIRE_CLAIM", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         if args.command == "check":
             tag = normalize_tag(args.version)
             version = version_from_tag(tag)
@@ -921,10 +1292,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             with OpsReleaseLock(enabled=not args.no_lock, note="memory-sync"):
                 memory_sync(args.ops_root)
-    except (OSError, ReleaseError, json.JSONDecodeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("ERROR: interrupted", file=sys.stderr)
+        return 130
+    except (
+        OSError,
+        ReleaseError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        message = _sanitize_text(str(exc))
+        print(f"ERROR: {message}", file=sys.stderr)
         # Map "active claim" collisions to EX_TEMPFAIL for scripting.
-        message = str(exc)
         if "active ops-release claim" in message or "no ops-release claim" in message:
             return EX_TEMPFAIL
         return 1
