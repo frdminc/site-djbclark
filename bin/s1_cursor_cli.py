@@ -13,10 +13,11 @@ import hashlib
 import json
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +30,8 @@ from s1_evidence import EvidenceStore, SourceMutated, now_iso
 
 PRODUCER = "cursor-cli"
 ADAPTER_VERSION = "cursor-cli-scan-1"
+DEFAULT_CHECKPOINT_EVERY = 100
+SIGTERM_EXIT_CODE = 143
 CHAT_ROOT = Path.home() / ".cursor" / "chats"
 ACP_ROOT = Path.home() / ".cursor" / "acp-sessions"
 CONFIG_CHAT_ROOT = Path.home() / ".config" / "cursor" / "chats"
@@ -38,6 +41,16 @@ SESSION_RE = re.compile(
 )
 BUCKET_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
 ALLOWED_FILES = frozenset({"store.db", "meta.json", "prompt_history.json"})
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -571,9 +584,13 @@ def scan_session(
     batch: str,
     dry_run: bool = False,
     limit: int | None = None,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, int | bool]:
+    if isinstance(checkpoint_every, bool) or checkpoint_every <= 0:
+        raise ValueError("checkpoint_every must be > 0")
     result: dict[str, int | bool] = {
-        "sessions": int(session.store.is_file()),
+        "sessions": 0,
         "blobs_read": 0,
         "created": 0,
         "skipped": 0,
@@ -583,6 +600,10 @@ def scan_session(
         "gaps": 0,
         "failed": False,
     }
+    if should_stop is not None and should_stop():
+        result["interrupted"] = True
+        return result
+    result["sessions"] = int(session.store.is_file())
     uri = source_uri(session.key)
     meta_created, meta_skipped, meta_gaps = _metadata_events(
         store, session, batch=batch, dry_run=dry_run
@@ -590,6 +611,9 @@ def scan_session(
     result["created"] = meta_created
     result["skipped"] = meta_skipped
     result["gaps"] = meta_gaps
+    if should_stop is not None and should_stop():
+        result["interrupted"] = True
+        return result
     if not session.store.exists():
         checkpoint = None if dry_run else store.checkpoint(PRODUCER, uri)
         if checkpoint:
@@ -666,7 +690,35 @@ def scan_session(
                 query += " LIMIT ?"
                 params = (start, max(0, limit))
             max_rowid = start
+            last_committed_rowid = 0 if anomaly else committed
+            last_committed_blob_id = "" if anomaly else expected_id
+            unsaved = 0
+            last_flushed_rowid: int | None = None
+            last_flushed_blob_id: str | None = None
+            interrupted = False
+
+            def _flush_checkpoint(rowid_value: int, blob_id_value: str) -> None:
+                nonlocal unsaved, last_flushed_rowid, last_flushed_blob_id
+                if dry_run or result["failed"]:
+                    return
+                store.set_checkpoint(
+                    PRODUCER,
+                    uri,
+                    source_fingerprint=(
+                        f"size={db_size};max_rowid={rowid_value};"
+                        f"{blob_id_value};sha256={blob_id_value}"
+                    ),
+                    committed_locator=f"rowid={rowid_value}",
+                    adapter_version=ADAPTER_VERSION,
+                )
+                unsaved = 0
+                last_flushed_rowid = rowid_value
+                last_flushed_blob_id = blob_id_value
+
             for row in con.execute(query, params):
+                if should_stop is not None and should_stop():
+                    interrupted = True
+                    break
                 rowid = int(row["rowid"])
                 blob_id = str(row["id"])
                 raw = row["data"]
@@ -702,14 +754,41 @@ def scan_session(
                     result["failed"] = True
                     break
                 max_rowid = rowid
-            if not dry_run and not result["failed"]:
-                store.set_checkpoint(
-                    PRODUCER,
-                    uri,
-                    source_fingerprint=f"size={db_size};max_rowid={high};{high_id};sha256={high_id}",
-                    committed_locator=f"rowid={max(max_rowid, high if limit is None else max_rowid)}",
-                    adapter_version=ADAPTER_VERSION,
-                )
+                if not dry_run:
+                    last_committed_rowid = rowid
+                    last_committed_blob_id = blob_id
+                    unsaved += 1
+                    if unsaved >= checkpoint_every and last_committed_rowid > 0:
+                        _flush_checkpoint(last_committed_rowid, last_committed_blob_id)
+
+            if (
+                not interrupted
+                and not result["failed"]
+                and should_stop is not None
+                and should_stop()
+            ):
+                interrupted = True
+
+            if interrupted:
+                if (
+                    not dry_run
+                    and not result["failed"]
+                    and unsaved > 0
+                    and last_committed_rowid > 0
+                ):
+                    _flush_checkpoint(last_committed_rowid, last_committed_blob_id)
+                result["interrupted"] = True
+            elif not dry_run and not result["failed"]:
+                if limit is None and high > max_rowid:
+                    final_rowid, final_blob_id = high, high_id
+                else:
+                    final_rowid, final_blob_id = max_rowid, last_committed_blob_id
+                if (
+                    unsaved > 0
+                    or last_flushed_rowid != final_rowid
+                    or last_flushed_blob_id != final_blob_id
+                ):
+                    _flush_checkpoint(final_rowid, final_blob_id)
     except (sqlite3.Error, OSError, PermissionError):
         result["gaps"] = int(result["gaps"]) + _record_gap(
             store,
@@ -718,6 +797,8 @@ def scan_session(
             dry_run=dry_run,
         )
         result["failed"] = True
+        if should_stop is not None and should_stop():
+            result["interrupted"] = True
     return result
 
 
@@ -730,7 +811,11 @@ def scan(
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, int | bool]:
+    if isinstance(checkpoint_every, bool) or checkpoint_every <= 0:
+        raise ValueError("checkpoint_every must be > 0")
     totals: dict[str, int | bool] = {
         "sessions": 0,
         "blobs_read": 0,
@@ -742,13 +827,27 @@ def scan(
         "gaps": 0,
         "failed": False,
     }
+    if should_stop is not None and should_stop():
+        totals["interrupted"] = True
+        return totals
     batch = batch or f"cursor-cli:{now_iso()}"
     sessions = discover_sessions(chats, acp_sessions, config_chats)
     if limit is not None:
         sessions = sessions[: max(0, limit)]
     present = {session.key for session in sessions}
+    interrupted = False
     for session in sessions:
-        current = scan_session(store, session, batch=batch, dry_run=dry_run)
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
+        current = scan_session(
+            store,
+            session,
+            batch=batch,
+            dry_run=dry_run,
+            checkpoint_every=checkpoint_every,
+            should_stop=should_stop,
+        )
         for key in (
             "sessions",
             "blobs_read",
@@ -761,7 +860,12 @@ def scan(
         ):
             totals[key] = int(totals[key]) + int(current[key])
         totals["failed"] = bool(totals["failed"]) or bool(current["failed"])
-    if not dry_run:
+        if current.get("interrupted"):
+            interrupted = True
+            break
+    if not interrupted and should_stop is not None and should_stop():
+        interrupted = True
+    if not dry_run and not interrupted:
         rows = store.db.execute(
             "SELECT source_uri FROM ingest_checkpoint WHERE producer=?", (PRODUCER,)
         ).fetchall()
@@ -776,6 +880,8 @@ def scan(
                     dry_run=dry_run,
                 )
                 totals["failed"] = True
+    if interrupted:
+        totals["interrupted"] = True
     return totals
 
 
@@ -802,14 +908,32 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument(
         "--limit", type=int, default=None, help="limit session directories"
     )
+    command.add_argument(
+        "--checkpoint-every",
+        type=_positive_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed blobs "
+            f"(default {DEFAULT_CHECKPOINT_EVERY})"
+        ),
+    )
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
     if args.db:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
     try:
+        store = EvidenceStore(**kwargs)
         result = scan(
             store,
             chats=Path(args.chats).expanduser(),
@@ -817,8 +941,11 @@ def main(argv: list[str] | None = None) -> int:
             config_chats=Path(args.config_chats).expanduser(),
             dry_run=args.dry_run,
             limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
         )
-        closing = {
+        interrupted = bool(result.get("interrupted") or stop_requested)
+        closing: dict[str, int | bool] = {
             key: int(result[key])
             for key in (
                 "sessions",
@@ -831,10 +958,17 @@ def main(argv: list[str] | None = None) -> int:
                 "gaps",
             )
         }
-        print(json.dumps(closing, sort_keys=True))
-        return 1 if result["failed"] else 0
+        if interrupted:
+            closing["interrupted"] = True
+        print(json.dumps(closing, sort_keys=True), flush=True)
+        return SIGTERM_EXIT_CODE if interrupted else (1 if result["failed"] else 0)
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":
