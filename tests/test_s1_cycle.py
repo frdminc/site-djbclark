@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import os
 import plistlib
+import re
 import signal
 import subprocess
 import sys
@@ -39,6 +40,8 @@ STUB = textwrap.dedent(
     if mode == "sleep":
         (stub_dir / (name + ".pid")).write_text(str(os.getpid()))
         time.sleep(60)
+    if mode == "sleep_env":
+        time.sleep(float(os.environ.get("STUB_SLEEP_SECONDS", "0")))
     if mode == "maintenance":
         (Path(os.environ["DATA_DIR"]) / "maintenance.lock").write_text("pid=1 purpose=test")
     print("  indexed 10/20")
@@ -107,8 +110,15 @@ class TestCycle(CycleTestCase):
                          "--db /nonexistent/s1.sqlite3 scan --quiet")
         self.assertEqual((self.stubs / "s1_hermes.ran").read_text(),
                          "--db /nonexistent/s1.sqlite3 sink")
-        self.assertEqual((self.stubs / "s1_search.ran").read_text(),
-                         "--db /nonexistent/s1.sqlite3 index --limit 4000")
+        search_args = (self.stubs / "s1_search.ran").read_text()
+        match = re.fullmatch(
+            r"--db /nonexistent/s1\.sqlite3 index --limit 4000 --time-budget-seconds (\d+)",
+            search_args,
+        )
+        self.assertIsNotNone(match, search_args)
+        budget = int(match.group(1))
+        self.assertGreaterEqual(budget, 2900)
+        self.assertLessEqual(budget, 2940)
         # The lock is released and no longer names a pid.
         self.assertEqual((self.data / "ingest.lock").read_text(), "")
 
@@ -225,6 +235,114 @@ class TestCycle(CycleTestCase):
         log = self.log()
         self.assertIn("step=search-index status=skipped reason=quiet-hours", log)
         self.assertIn("cycle end status=ok", log)
+
+    def test_search_index_skipped_when_deadline_budget_exhausted(self) -> None:
+        # Remaining drops below margin (60s) + min budget (15s) = 75s.
+        result = self.run_cycle("--deadline", "76", s1_claude="sleep_env", sleep_seconds="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.ran("s1_claude"))
+        self.assertFalse(self.ran("s1_search"))
+        log = self.log()
+        self.assertRegex(log, r"step=search-index status=skipped reason=deadline-budget remaining=\S+s\n")
+        self.assertIn("cycle end status=ok", log)
+
+    def test_search_index_receives_remaining_budget_after_slow_step(self) -> None:
+        result = self.run_cycle("--deadline", "1000", s1_claude="sleep_env", sleep_seconds="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.ran("s1_search"))
+        search_args = (self.stubs / "s1_search.ran").read_text()
+        match = re.fullmatch(
+            r"--db /nonexistent/s1\.sqlite3 index --limit 4000 --time-budget-seconds (\d+)",
+            search_args,
+        )
+        self.assertIsNotNone(match, search_args)
+        budget = int(match.group(1))
+        # 1000 - 2s sleep - 60s margin = 938s (allow small process overhead).
+        self.assertGreaterEqual(budget, 925)
+        self.assertLessEqual(budget, 938)
+        self.assertRegex(self.log(), r"step=search-index status=ok")
+
+    def test_cycle_steps_does_not_mutate_global_steps(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("s1_cycle_under_test", CYCLE)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        before = [args[:] for _, _, args in mod.STEPS]
+
+        class _Args:
+            data_dir = str(self.data)
+            bin_dir = str(self.bin)
+            python = sys.executable
+            db = "/nonexistent/s1.sqlite3"
+            cas = None
+            deadline = 1000
+            quiet_hours = False
+            quiet_hours_start = 7
+            quiet_hours_end = 23
+            hermes_source_mode = None
+            hermes_source_host = None
+
+        from unittest import mock
+
+        cycle = mod.Cycle(_Args())
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(cycle._steps(), 0)
+        self.assertEqual([args for _, _, args in mod.STEPS], before)
+        self.assertNotIn("--time-budget-seconds", mod.STEPS[-1][2])
+
+    def test_counts_includes_sanitized_stopped_and_skipped(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("s1_cycle_counts_test", CYCLE)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.counts(
+                {
+                    "dry_run": False,
+                    "indexed": 12,
+                    "cas_missing": 1,
+                    "remaining": None,
+                    "stopped": "deadline",
+                    "note": "ignored",
+                }
+            ),
+            "indexed=12 cas_missing=1 stopped=deadline",
+        )
+        self.assertEqual(
+            mod.counts(
+                {
+                    "indexed": 0,
+                    "skipped": "quiet hours\n\tfake=1",
+                    "stopped": " \n\t ",
+                }
+            ),
+            "indexed=0 skipped=quiet_hours_fake_1",
+        )
+        self.assertEqual(
+            mod.counts({"indexed": 3, "stopped": True, "skipped": ["bad"], "other": "x"}),
+            "indexed=3",
+        )
+
+    def test_cycle_log_includes_cooperative_stop_status(self) -> None:
+        (self.bin / "s1_search.py").write_text(
+            textwrap.dedent(
+                """\
+                import json
+                print(json.dumps({"indexed": 10, "cas_missing": 0, "remaining": None, "stopped": "deadline"}))
+                """
+            )
+        )
+        result = self.run_cycle()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(
+            self.log(),
+            r"step=search-index status=ok rc=0 secs=\S+ indexed=10 cas_missing=0 stopped=deadline\n",
+        )
 
 
 class TestWaitIdle(CycleTestCase):
