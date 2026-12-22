@@ -27,9 +27,10 @@
 # the two read-only inputs come from files `netstat` and `ifconfig` in that
 # directory (and then implies FIX_VMNET_ROUTE_DRYRUN=1, so fixture input never
 # reaches real sudo); FIX_VMNET_ROUTE_DRYRUN=1 prints the sudo argv instead of
-# running it. In fixture mode a file `fail` makes `route delete`/`add` fail and
-# `netstat_after` (if present) is what the re-read after a failure sees.
-# Neither can cause anything else to run.
+# running it. In fixture mode a file `fail` makes `route delete`/`add` fail,
+# `fail_delete` makes only `route delete` fail, and `netstat_after` (if present)
+# is what the re-read after a failure sees. Neither can cause anything else to
+# run.
 set -u
 GW=192.168.68.1
 quiet=0; [ "${1:-}" = "-q" ] && quiet=1
@@ -51,6 +52,7 @@ priv() {
   if [ "${FIX_VMNET_ROUTE_DRYRUN:-}" = 1 ]; then
     echo "DRYRUN sudo -n $*"
     [ -n "$fixdir" ] && [ -e "$fixdir/fail" ] && return 1
+    [ -n "$fixdir" ] && [ -e "$fixdir/fail_delete" ] && [ "${3:-}" = delete ] && return 1
     return 0
   else
     /usr/bin/sudo -n "$@" >/dev/null
@@ -141,8 +143,13 @@ fix_net() {
       192.168.64.0/24/bridge100) priv /sbin/route -n delete -net 192.168.64.0/24 192.168.68.1 ;;
       *) return 1 ;;
     esac || {
-      already_ok && { say "$net already on $bridge (fixed by another writer)"; return 0; }
-      echo "fix-vmnet-route: delete failed and $net is still not on $bridge ($miss)" >&2; return 3
+      reread
+      after=$(route_state "$pfx" "$bridge")
+      case "$after" in
+        ok) echo "fix-vmnet-route: $net already on $bridge (fixed by another writer)"; return 0 ;;
+        absent) ;;  # another writer removed the en0 route before adding the bridge route
+        *) echo "fix-vmnet-route: delete failed and $net is still not on $bridge ($miss)" >&2; return 3 ;;
+      esac
     }
   fi
   case "$net/$bridge" in
@@ -151,9 +158,9 @@ fix_net() {
     192.168.64.0/24/bridge100) priv /sbin/route -n add -net 192.168.64.0/24 -interface bridge100 ;;
     *) return 1 ;;
   esac || {
-  already_ok && { say "$net already on $bridge (fixed by another writer)"; return 0; }
-  echo "fix-vmnet-route: add failed and $net is still not on $bridge ($miss); by hand: sudo route -n add -net $net -interface $bridge" >&2; return 3
-}
+    already_ok && { echo "fix-vmnet-route: $net already on $bridge (fixed by another writer)"; return 0; }
+    echo "fix-vmnet-route: add failed and $net is still not on $bridge ($miss); by hand: sudo route -n add -net $net -interface $bridge" >&2; return 3
+  }
   echo "fix-vmnet-route: restored $net -> $bridge"
   return 0
 }

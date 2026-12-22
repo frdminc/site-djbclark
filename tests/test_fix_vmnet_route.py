@@ -96,13 +96,21 @@ CASES = [
 
 
 def run(
-    ifconfig: str, netstat: str, *args: str, dry: bool = True, fail: bool = False, after: str | None = None
+    ifconfig: str,
+    netstat: str,
+    *args: str,
+    dry: bool = True,
+    fail: bool = False,
+    fail_delete: bool = False,
+    after: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory() as d:
         pathlib.Path(d, "ifconfig").write_text(ifconfig)
         pathlib.Path(d, "netstat").write_text(netstat)
         if fail:
             pathlib.Path(d, "fail").write_text("")
+        if fail_delete:
+            pathlib.Path(d, "fail_delete").write_text("")
         if after is not None:
             pathlib.Path(d, "netstat_after").write_text(after)
         env = {"PATH": "/usr/bin:/bin", "FIX_VMNET_ROUTE_FIXTURE_DIR": d}
@@ -152,6 +160,58 @@ def test_failed_delete_other_writer_fixed_it():
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert drylines(r) == ["DRYRUN " + D64]
     assert "another writer" in r.stdout
+
+
+def test_failed_delete_other_writer_fixed_it_quiet():
+    r = run(ifc(bridge100="192.168.64.1"), BAD64, "-q", fail=True, after=OK64)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert drylines(r) == ["DRYRUN " + D64]
+    assert r.stderr == ""
+    assert [x for x in r.stdout.splitlines() if "another writer" in x] == [
+        "fix-vmnet-route: 192.168.64.0/24 already on bridge100 (fixed by another writer)"
+    ]
+
+
+def test_failed_add_other_writer_fixed_it_quiet():
+    r = run(ifc(bridge100="192.168.64.1"), ns(), "-q", fail=True, after=OK64)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert drylines(r) == ["DRYRUN " + A64]
+    assert r.stderr == ""
+    assert [x for x in r.stdout.splitlines() if not x.startswith("DRYRUN")] == [
+        "fix-vmnet-route: 192.168.64.0/24 already on bridge100 (fixed by another writer)"
+    ]
+
+
+def test_failed_delete_now_absent_continues_to_add():
+    r = run(ifc(bridge100="192.168.64.1"), BAD64, fail_delete=True, after=ns())
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert drylines(r) == ["DRYRUN " + D64, "DRYRUN " + A64]
+    assert "restored 192.168.64.0/24 -> bridge100" in r.stdout
+    assert r.stderr == ""
+
+
+def test_failed_delete_now_absent_and_add_fails_exits_3():
+    r = run(ifc(bridge100="192.168.64.1"), BAD64, fail=True, after=ns())
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert drylines(r) == ["DRYRUN " + D64, "DRYRUN " + A64]
+    assert "add failed" in r.stderr and "sudoers.d/container-route" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        BAD64,
+        ns(("192.168.64", "192.168.1.1", "UGSc", "en0")),
+        ns(("192.168.64", "link#9", "UC", "utun4")),
+        ns(("192.168.64/23", "192.168.68.1", "UGSc", "en0")),
+    ],
+    ids=["still_bad_gw", "other_en0_gw", "other_if", "wide"],
+)
+def test_failed_delete_still_wrong_does_not_add_and_exits_3(after):
+    r = run(ifc(bridge100="192.168.64.1"), BAD64, fail_delete=True, after=after)
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert drylines(r) == ["DRYRUN " + D64]
+    assert "delete failed" in r.stderr and "sudoers.d/container-route" in r.stderr
 
 
 def test_failed_delete_still_bad_exits_3_but_other_subnet_is_fixed():
