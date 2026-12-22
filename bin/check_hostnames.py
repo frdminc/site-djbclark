@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import unicodedata
 
 TARGET_MAC_NAME = "bigmac"
 ANDROID_TARGETS = {
@@ -27,6 +28,14 @@ def is_linux() -> bool:
     return sys.platform.startswith("linux")
 
 
+def _is_valid_hostname_arg(name: str) -> bool:
+    if not name or name.startswith("-"):
+        return False
+    return not any(
+        ch.isspace() or unicodedata.category(ch).startswith("C") for ch in name
+    )
+
+
 def audit_mac_hostname() -> bool:
     if not is_darwin():
         return True
@@ -39,11 +48,16 @@ def audit_mac_hostname() -> bool:
                 ["scutil", "--get", key],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
-            names[key] = result.stdout.strip() or "unknown"
-        except (OSError, subprocess.TimeoutExpired):
+            names[key] = (
+                result.stdout.strip() or "unknown"
+                if result.returncode == 0
+                else "unknown"
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             names[key] = "unknown"
         print(f"Current {key}: {names[key]}")
 
@@ -61,16 +75,25 @@ def audit_mac_hostname() -> bool:
 def audit_local_linux_hostname(expected_name: str) -> bool:
     if is_linux():
         print("=== Linux Local Hostname Audit ===")
+        if not _is_valid_hostname_arg(expected_name):
+            print(
+                f"⚠️ WARNING: Invalid expected Linux hostname {expected_name!r}; refusing to run hostnamectl."
+            )
+            return False
+
         try:
             r = subprocess.run(
                 ["hostname"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
-            current_name = r.stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
+            current_name = (
+                r.stdout.strip() or "unknown" if r.returncode == 0 else "unknown"
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             current_name = "unknown"
 
         print(f"Current Linux Hostname: {current_name}")
@@ -86,16 +109,17 @@ def audit_local_linux_hostname(expected_name: str) -> bool:
         )
         try:
             r = subprocess.run(
-                ["sudo", "-n", "hostnamectl", "set-hostname", expected_name],
+                ["sudo", "-n", "hostnamectl", "set-hostname", "--", expected_name],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
             if r.returncode == 0:
                 print(f"✓ Successfully reconciled Linux hostname to '{expected_name}'.")
                 return True
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             pass
 
         print(
@@ -119,11 +143,13 @@ def audit_remote_linux_hosts() -> None:
                     "ConnectTimeout=3",
                     "-o",
                     "BatchMode=yes",
+                    "--",
                     addr,
                     "hostname",
                 ],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -144,7 +170,7 @@ def audit_remote_linux_hosts() -> None:
                 print(
                     f"ℹ️ Remote Linux node {addr} ({expected_name}) unreachable or offline."
                 )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             print(f"ℹ️ Remote Linux node {addr} ({expected_name}) offline.")
 
 
@@ -165,6 +191,7 @@ def reconcile_android_hostnames() -> None:
                 ],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -174,8 +201,9 @@ def reconcile_android_hostnames() -> None:
                 )
                 continue
             current_name = r.stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            current_name = "unreachable"
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            print(f"❌ Unable to read device name for {addr}: {e}")
+            continue
 
         if current_name == expected_name:
             print(f"✓ Android device at {addr} is set to '{expected_name}'.")
@@ -198,6 +226,7 @@ def reconcile_android_hostnames() -> None:
                     ],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     timeout=5,
                     check=False,
                 )
@@ -207,24 +236,32 @@ def reconcile_android_hostnames() -> None:
                     print(
                         f"❌ Failed to reconcile {addr}: {result.stderr.strip() or 'adb failed'}"
                     )
-            except (OSError, subprocess.TimeoutExpired) as e:
+            except (OSError, subprocess.TimeoutExpired, ValueError) as e:
                 print(f"❌ Failed to reconcile {addr}: {e}")
 
 
 def main() -> int:
-    mac_ok = audit_mac_hostname()
-    expected_linux_hostname = os.environ.get("STAYTURGID_EXPECTED_HOST", "").strip()
-    if is_linux() and not expected_linux_hostname:
-        print(
-            "ℹ️ Linux hostname audit skipped; set STAYTURGID_EXPECTED_HOST to enable reconciliation."
-        )
-        linux_ok = True
-    else:
-        linux_ok = audit_local_linux_hostname(expected_linux_hostname)
-    audit_remote_linux_hosts()
-    reconcile_android_hostnames()
-    return 0 if (mac_ok and linux_ok) else 1
+    try:
+        mac_ok = audit_mac_hostname()
+        expected_linux_hostname = os.environ.get("STAYTURGID_EXPECTED_HOST", "").strip()
+        if is_linux() and not expected_linux_hostname:
+            print(
+                "ℹ️ Linux hostname audit skipped; set STAYTURGID_EXPECTED_HOST to enable reconciliation."
+            )
+            linux_ok = True
+        else:
+            linux_ok = audit_local_linux_hostname(expected_linux_hostname)
+        audit_remote_linux_hosts()
+        reconcile_android_hostnames()
+        return 0 if (mac_ok and linux_ok) else 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)
