@@ -1103,3 +1103,283 @@ class NativeDispatch(unittest.TestCase):
         with patch.object(SENDER.subprocess, "run", side_effect=FileNotFoundError("aiuse")):
             with self.assertRaises(SENDER.QuotaUnavailable):
                 SENDER.check_headroom(min_headroom=0)
+
+
+class SecurityHardeningGuards(unittest.TestCase):
+    def test_save_receipt_mode_0600_nan_refusal_symlink_fifo_and_path_guards(self):
+        import stat
+
+        with tempfile.TemporaryDirectory() as td:
+            receipt = Path(td) / "receipt.json"
+            SENDER.save_receipt(str(receipt), "sent")
+            self.assertEqual(stat.S_IMODE(os.lstat(receipt).st_mode), 0o600)
+            self.assertEqual(json.loads(receipt.read_text(encoding="utf-8")), {"status": "sent"})
+
+            for bad_status in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(bad_status=bad_status), self.assertRaises(ValueError):
+                    SENDER.save_receipt(str(receipt), bad_status)
+            self.assertEqual(json.loads(receipt.read_text(encoding="utf-8")), {"status": "sent"})
+
+            for bad_path in (f"{td}/a\x00b", f"{td}/a\nb", f"{td}/a\u202eb", f"{td}/a\x1bb", "   "):
+                with self.subTest(bad_path=bad_path), self.assertRaises(ValueError):
+                    SENDER.save_receipt(bad_path, "sent")
+
+            target = Path(td) / "target.json"
+            target.write_text('{"status":"old"}', encoding="utf-8")
+            link = Path(td) / "link.json"
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                SENDER.save_receipt(str(link), "sent")
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"status":"old"}')
+
+            if hasattr(os, "mkfifo"):
+                fifo = Path(td) / "fifo.json"
+                os.mkfifo(fifo)
+                with self.assertRaises(ValueError):
+                    SENDER.save_receipt(str(fifo), "sent")
+
+            subdir = Path(td) / "subdir"
+            subdir.mkdir()
+            with self.assertRaises(ValueError):
+                SENDER.save_receipt(str(subdir), "sent")
+
+            before_files = set(os.listdir(td))
+            with patch.object(SENDER.os, "replace", side_effect=KeyboardInterrupt("stop")), \
+                    self.assertRaises(KeyboardInterrupt):
+                SENDER.save_receipt(str(Path(td) / "interrupted.json"), "sending")
+            self.assertEqual(set(os.listdir(td)), before_files)
+
+    def test_call_guards_cli_args_timeout_rc_and_strict_json(self):
+        for bad_cli in ("", "   ", "pa\x00seo", "pa\nseo", "pa\u202eseo", 123):
+            with self.subTest(bad_cli=bad_cli), self.assertRaises(ValueError):
+                SENDER.call(bad_cli, "ls")
+
+        for bad_arg in ("a\x00b", 123):
+            with self.subTest(bad_arg=bad_arg), self.assertRaises(ValueError):
+                SENDER.call("paseo", bad_arg)
+
+        for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), 86400.1, 10**400, "20"):
+            with self.subTest(bad_timeout=bad_timeout), self.assertRaises(ValueError):
+                SENDER.call("paseo", "ls", timeout=bad_timeout)
+
+        for bad_rc in (True, False, 0.0, None, "0", MagicMock()):
+            proc = subprocess.CompletedProcess(["paseo", "ls"], bad_rc, "[]", "")
+            with self.subTest(bad_rc=bad_rc), \
+                    patch.object(SENDER.subprocess, "run", return_value=proc), \
+                    self.assertRaises(ValueError):
+                SENDER.call("paseo", "ls")
+
+        for bad_json in ("1e999", '{"a":1,"a":2}', "NaN", "Infinity", "[]\x00"):
+            proc = subprocess.CompletedProcess(["paseo", "ls"], 0, bad_json, "")
+            with self.subTest(bad_json=bad_json), \
+                    patch.object(SENDER.subprocess, "run", return_value=proc), \
+                    self.assertRaises(ValueError):
+                SENDER.call("paseo", "ls")
+
+        ok_proc = subprocess.CompletedProcess(["paseo", "ls"], 0, "[]", "")
+        with patch.object(SENDER.subprocess, "run", return_value=ok_proc) as run_mock, \
+                patch.object(SENDER.json, "loads", side_effect=RecursionError("too deep")):
+            with self.assertRaises(ValueError):
+                SENDER.call("paseo", "ls")
+            self.assertEqual(run_mock.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(run_mock.call_args.kwargs.get("encoding"), "utf-8")
+            self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
+
+        with self.assertRaises(ValueError):
+            SENDER._loads_strict_json("[" + " " * (SENDER.MAX_JSON_BYTES + 1) + "]")
+
+    def test_send_refuses_symlink_fifo_and_non_strict_json_receipt(self):
+        env = dict(CLEAN_TRANSPORT_ENV, ADE_PASEO_TRANSPORT="cli")
+        with tempfile.TemporaryDirectory() as td:
+            real_receipt = Path(td) / "real.json"
+            real_receipt.write_text('{"status":"sent"}', encoding="utf-8")
+            link = Path(td) / "link.json"
+            link.symlink_to(real_receipt)
+            dangling = Path(td) / "dangling.json"
+            dangling.symlink_to(Path(td) / "missing.json")
+            dup_receipt = Path(td) / "dup.json"
+            dup_receipt.write_text('{"status":"failed","status":"sent"}', encoding="utf-8")
+
+            cases = [link, dangling, dup_receipt]
+            if hasattr(os, "mkfifo"):
+                fifo = Path(td) / "fifo.json"
+                os.mkfifo(fifo)
+                cases.append(fifo)
+
+            for receipt in cases:
+                with self.subTest(receipt=receipt.name), patch.dict(os.environ, env), \
+                        patch.object(SENDER, "call") as call_mock:
+                    with self.assertRaises(SENDER.PendingDelivery):
+                        SENDER.send(AID, "notice", receipt_file=str(receipt))
+                    call_mock.assert_not_called()
+
+    def test_dispatch_refuses_symlink_fifo_oversized_brief_and_bad_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td) / "work"
+            workdir.mkdir()
+            real_brief = Path(td) / "real.md"
+            real_brief.write_text("hello", encoding="utf-8")
+            link_brief = Path(td) / "link.md"
+            link_brief.symlink_to(real_brief)
+            big_brief = Path(td) / "big.md"
+            big_brief.write_bytes(b"x" * (SENDER.MAX_BRIEF_BYTES + 1))
+
+            brief_cases = [link_brief, big_brief]
+            if hasattr(os, "mkfifo"):
+                fifo_brief = Path(td) / "fifo.md"
+                os.mkfifo(fifo_brief)
+                brief_cases.append(fifo_brief)
+
+            for brief_path in brief_cases:
+                with self.subTest(brief=brief_path.name), \
+                        patch.object(SENDER, "check_headroom"), \
+                        patch.object(SENDER.subprocess, "run") as run_mock:
+                    with self.assertRaises(ValueError):
+                        SENDER.dispatch(name="w1", brief=str(brief_path), cwd=str(workdir), min_headroom=0)
+                    run_mock.assert_not_called()
+
+            for field_name in ("name", "provider", "mode", "kind", "task", "lead"):
+                for bad_val in ("bad\x00val", "bad\nval", "bad\u202eval"):
+                    kwargs = {
+                        "name": "w1",
+                        "brief": str(real_brief),
+                        "cwd": str(workdir),
+                        "min_headroom": 0,
+                    }
+                    kwargs[field_name] = bad_val
+                    with self.subTest(field=field_name, bad_val=bad_val), \
+                            patch.object(SENDER, "check_headroom") as hr_mock:
+                        with self.assertRaises(ValueError):
+                            SENDER.dispatch(**kwargs)
+                        hr_mock.assert_not_called()
+
+            # Non-int rc and non-strict JSON stdout fail closed as LaunchUnknown.
+            for run_result in (
+                subprocess.CompletedProcess(["paseo", "run"], False, '{"agentId":"a1"}', ""),
+                subprocess.CompletedProcess(["paseo", "run"], 0, '{"agentId":"a1","agentId":"a2"}', ""),
+                subprocess.CompletedProcess(["paseo", "run"], 0, "1e999", ""),
+            ):
+                def run_side_effect(argv, outcome=run_result, **kwargs):
+                    if argv[1:3] == ["workspace", "ls"]:
+                        return subprocess.CompletedProcess(argv, 0, "[]", "")
+                    if argv[1] == "run":
+                        return outcome
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+                with self.subTest(run_result=run_result), \
+                        patch.object(SENDER, "check_headroom"), \
+                        patch.object(SENDER.subprocess, "run", side_effect=run_side_effect), \
+                        self.assertRaises(SENDER.LaunchUnknown):
+                    SENDER.dispatch(name="w1", brief=str(real_brief), cwd=str(workdir), min_headroom=0)
+
+    def test_check_headroom_guards_min_headroom_strict_json_and_non_int_rc(self):
+        pool = {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 50.0}
+        usable = json.dumps({"available": [pool]})
+        for bad_min in (True, False, float("nan"), float("inf"), float("-inf"), 10**400, "10"):
+            with self.subTest(bad_min=bad_min), patch.object(SENDER.subprocess, "run") as run_mock:
+                with self.assertRaises(SENDER.QuotaUnavailable):
+                    SENDER.check_headroom(min_headroom=bad_min)
+                run_mock.assert_not_called()
+
+        for outcome in (
+            subprocess.CompletedProcess(["aiuse"], False, usable, ""),
+            subprocess.CompletedProcess(["aiuse"], 0.0, usable, ""),
+            subprocess.CompletedProcess(["aiuse"], 0, '{"available":[],"available":[' + json.dumps(pool) + "]}", ""),
+            subprocess.CompletedProcess(["aiuse"], 0, '{"available":[{"provider":"claude","usable_now":true,"headroom_percent":1e999}]}', ""),
+            subprocess.CompletedProcess(["aiuse"], 0, usable + "\x00", ""),
+        ):
+            with self.subTest(outcome=outcome), patch.object(SENDER.subprocess, "run", return_value=outcome) as run_mock:
+                with self.assertRaises(SENDER.QuotaUnavailable):
+                    SENDER.check_headroom()
+                self.assertEqual(run_mock.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+                self.assertEqual(run_mock.call_args.kwargs.get("encoding"), "utf-8")
+                self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
+
+    def test_safe_home_rejects_bad_home_without_pwd_fallback(self):
+        import pwd
+
+        bad_homes = (None, "", "   ", " /abs", "/abs ", "rel/path", "/abs\x00x", "/abs\nx", "/abs\u202ex")
+        saved = sys.modules.pop("ade_paseo_client", None)
+        try:
+            with patch.object(pwd, "getpwuid", side_effect=AssertionError("pwd fallback used")), \
+                    patch.object(pwd, "getpwnam", side_effect=AssertionError("pwd fallback used")):
+                for bad_home in bad_homes:
+                    env = {} if bad_home is None else {"HOME": bad_home}
+                    with self.subTest(bad_home=bad_home):
+                        with self.assertRaises(ValueError):
+                            SENDER._safe_home(env)
+                        with self.assertRaises(ValueError):
+                            SENDER._expand_user_path("~/x", env=env)
+                        with self.assertRaises(ValueError):
+                            SENDER._resolve_paseo_home(env)
+                        self.assertIsNone(SENDER._load_paseo_client(forced=False, env=env))
+                        with self.assertRaises(SENDER._PaseoClientLoadError):
+                            SENDER._load_paseo_client(forced=True, env=env)
+                        with patch.object(SENDER.os, "environ", env):
+                            self.assertIsNone(SENDER._parse_local_endpoint("unix://~/p.sock"))
+                            self.assertIsNone(SENDER.resolve_workspace("paseo", "~/proj"))
+                            with patch.object(SENDER.shutil, "which", return_value=None), \
+                                    self.assertRaises(SENDER.QuotaUnavailable):
+                                SENDER.check_headroom(min_headroom=0)
+                with self.assertRaises(ValueError):
+                    SENDER._expand_user_path("~other/x", env={"HOME": "/valid/home"})
+        finally:
+            if saved is not None:
+                sys.modules["ade_paseo_client"] = saved
+
+    def test_parse_iso_epoch_and_age_seconds_guard_types_ctrl_bidi_and_overflow(self):
+        for bad_stamp in (123, None, "2020-01-01T00:00:00Z\n", "2020-01-01T00:00:00Z\u202e",
+                          "0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"):
+            with self.subTest(bad_stamp=bad_stamp):
+                self.assertIsNone(SENDER._parse_iso_epoch(bad_stamp))
+                self.assertIsNone(SENDER.age_seconds(bad_stamp))
+
+        class BadTz(datetime.tzinfo):
+            def utcoffset(self, dt):
+                raise OverflowError("offset overflow")
+
+            def dst(self, dt):
+                return datetime.timedelta(0)
+
+            def tzname(self, dt):
+                return "BAD"
+
+        bad_dt = datetime.datetime(2025, 1, 1, tzinfo=BadTz())
+        fake_dt_cls = MagicMock()
+        fake_dt_cls.fromisoformat.return_value = bad_dt
+        with patch.object(SENDER.datetime, "datetime", fake_dt_cls):
+            self.assertIsNone(SENDER._parse_iso_epoch("2025-01-01T00:00:00+00:00"))
+            self.assertIsNone(SENDER.age_seconds("2025-01-01T00:00:00+00:00"))
+
+    def test_upstream_busy_validates_max_age(self):
+        for bad_age in (True, False, 0, -5, float("nan"), float("inf"), 86400.0 * 365 + 1, "60"):
+            with self.subTest(bad_age=bad_age), patch.object(SENDER, "call") as call_mock:
+                with self.assertRaises(ValueError):
+                    SENDER.upstream_busy("upstream-pr", max_age=bad_age)
+                call_mock.assert_not_called()
+
+    def test_cli_keyboard_interrupt_recursion_overflow_and_stderr_sanitization(self):
+        import io
+
+        for argv, target_fn, err, expected_rc in (
+            (["x", AID, "hi"], "send", KeyboardInterrupt(), 130),
+            (["x", AID, "hi"], "send", RecursionError("\x1b[31mdeep\x1b[0m\u202e"), 1),
+            (["x", AID, "hi"], "send", OverflowError("\x1b]0;t\x07boom\x00"), 1),
+            (["x", "dispatch", "--name", "w", "--brief", "b"], "dispatch", KeyboardInterrupt(), 130),
+            (["x", "dispatch", "--name", "w", "--brief", "b"], "dispatch", RecursionError("\x1b[31mdeep\x1b[0m"), 1),
+            (["x", "dispatch", "--name", "w", "--brief", "b"], "dispatch", OverflowError("over\u202eflow"), 1),
+            (["x", "upstream-busy", "--task", "t"], "upstream_busy", KeyboardInterrupt(), 130),
+            (["x", "upstream-busy", "--task", "t"], "upstream_busy", OverflowError("\x1b[31mbad\x1b[0m"), 1),
+        ):
+            stderr_buf = io.StringIO()
+            with self.subTest(argv=argv, err=type(err).__name__), \
+                    patch.object(sys, "argv", argv), \
+                    patch.object(sys, "stderr", stderr_buf), \
+                    patch.object(SENDER, target_fn, side_effect=err):
+                rc = SENDER.main()
+            self.assertEqual(rc, expected_rc)
+            err_text = stderr_buf.getvalue()
+            self.assertNotIn("\x1b", err_text)
+            self.assertNotIn("\u202e", err_text)
+            self.assertNotIn("\x00", err_text)
+            self.assertNotIn("\x07", err_text)
