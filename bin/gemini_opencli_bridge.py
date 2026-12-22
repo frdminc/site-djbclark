@@ -37,8 +37,11 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -64,6 +67,11 @@ POST_ASK_POLL_INTERVAL = 0.1
 # opencli-side --timeout budget it passes through for `ask`, so opencli gets
 # a fair chance to hit its own timeout and report a clean error first.
 ASK_SUBPROCESS_MARGIN = 15.0
+_MAX_TIMEOUT_S = 86400.0
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 # Local response-content capture (audit log only; prompts are never
 # captured). Off by default. GEMINI_BRIDGE_CAPTURE_CONTENT_MAX_CHARS lets an
@@ -109,6 +117,159 @@ class CaptureConfigError(ValueError):
     """Invalid GEMINI_BRIDGE_CAPTURE_CONTENT_MAX_CHARS configuration."""
 
 
+def _has_ctrl(value: str) -> bool:
+    return bool(_CTRL_RE.search(value))
+
+
+def _sanitize_line(value: object, *, limit: int = 2000) -> str:
+    if limit <= 0:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        text = str(value)
+    cleaned = " ".join(_CTRL_RE.sub(" ", text).split())
+    if len(cleaned) > limit:
+        return cleaned[:limit]
+    return cleaned
+
+
+def _validate_timeout(value: object, *, allow_zero: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"timeout must be a finite number, got {type(value).__name__}")
+    try:
+        timeout = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("timeout must be a finite number") from exc
+    if not math.isfinite(timeout):
+        raise ValueError(f"timeout must be finite, got {value!r}")
+    if allow_zero:
+        if timeout < 0.0:
+            raise ValueError(f"timeout must be >= 0, got {timeout}")
+    elif timeout <= 0.0:
+        raise ValueError(f"timeout must be > 0, got {timeout}")
+    if timeout > _MAX_TIMEOUT_S:
+        raise ValueError(f"timeout must be <= {_MAX_TIMEOUT_S}, got {timeout}")
+    return 0.0 if timeout == 0.0 else timeout
+
+
+def _validate_profile(profile: object) -> str:
+    if not isinstance(profile, str) or not profile:
+        raise ValueError("profile must be a non-empty string")
+    if profile.startswith("-"):
+        raise ValueError("profile must not start with '-'")
+    if profile in (".", ".."):
+        raise ValueError("profile must not be '.' or '..'")
+    if "/" in profile or "\\" in profile:
+        raise ValueError("profile must not contain path separators")
+    if _has_ctrl(profile) or any(c.isspace() for c in profile):
+        raise ValueError("profile must not contain whitespace or control characters")
+    return profile
+
+
+def _validate_owner(owner: object) -> str:
+    if not isinstance(owner, str) or not owner.strip() or _has_ctrl(owner):
+        raise ValueError("owner must be a non-empty string without control characters")
+    return owner
+
+
+def _validate_prompt(prompt: object) -> str:
+    if not isinstance(prompt, str) or "\x00" in prompt:
+        raise BridgeError(ErrorType.UI_MISMATCH, "prompt must be a string without NUL bytes")
+    return prompt
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return value
+
+
+def _strict_json_loads(text: str) -> Any:
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _safe_home() -> Path | None:
+    raw = os.environ.get("HOME", "")
+    home = raw.strip()
+    if not home or _has_ctrl(raw):
+        return None
+    return Path(home)
+
+
+def _coerce_dir_path(raw: object) -> Path:
+    if isinstance(raw, os.PathLike):
+        raw = os.fspath(raw)
+    if not isinstance(raw, str):
+        raise ValueError("directory path must be a string")
+    if not raw or not raw.strip() or raw != raw.strip() or _has_ctrl(raw):
+        raise ValueError(
+            "directory path must be non-empty without control characters or outer whitespace"
+        )
+    if raw == "~" or raw.startswith("~/") or (os.sep != "/" and raw.startswith("~" + os.sep)):
+        home = _safe_home()
+        if home is None:
+            raise ValueError("HOME is unset or invalid; cannot expand '~'")
+        if raw == "~":
+            return home
+        suffix = raw[2:].lstrip("/") if raw.startswith("~/") else raw[2:].lstrip(os.sep)
+        return home / suffix if suffix else home
+    if raw.startswith("~"):
+        raise ValueError("unsupported '~user' directory path expansion")
+    return Path(raw)
+
+
+def _ensure_private_dir(directory: Path) -> None:
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink state directory: {directory}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, f"state directory is not a directory: {directory}")
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+
+
+def _open_regular_file(path: Path, flags: int) -> int:
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular file: {path}")
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _resolve_capture_max_chars() -> int | None:
     """Return the response-preview cap in chars, or None if content capture
     is disabled (the default). Never used for prompt text -- only opt-in
@@ -123,11 +284,15 @@ def _resolve_capture_max_chars() -> int | None:
     raw = os.environ.get(CAPTURE_CONTENT_MAX_CHARS_ENV)
     if raw is None:
         return DEFAULT_CAPTURE_PREVIEW_CHARS
+    if not raw.isascii() or not raw.isdigit():
+        raise CaptureConfigError(
+            f"{CAPTURE_CONTENT_MAX_CHARS_ENV}={raw!r} is not a positive ASCII integer"
+        )
     try:
         value = int(raw)
     except ValueError as exc:
         raise CaptureConfigError(
-            f"{CAPTURE_CONTENT_MAX_CHARS_ENV}={raw!r} is not an integer"
+            f"{CAPTURE_CONTENT_MAX_CHARS_ENV}={raw!r} is not a positive ASCII integer"
         ) from exc
     if value <= 0:
         raise CaptureConfigError(
@@ -227,6 +392,15 @@ def resolve_opencli_bin() -> str:
 
 def run_opencli(args: list[str], *, timeout: float) -> subprocess.CompletedProcess:
     """Invoke opencli as an argv list -- never shell=True, never string-joined."""
+    timeout = _validate_timeout(timeout)
+    if not isinstance(args, (list, tuple)) or not args:
+        raise BridgeError(ErrorType.UI_MISMATCH, "opencli args must be a non-empty list or tuple")
+    for idx, arg in enumerate(args):
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise BridgeError(
+                ErrorType.UI_MISMATCH,
+                f"opencli arg[{idx}] must be a string without NUL bytes",
+            )
     opencli_bin = resolve_opencli_bin()
     cmd = [opencli_bin, *args]
     env = os.environ.copy()
@@ -237,19 +411,30 @@ def run_opencli(args: list[str], *, timeout: float) -> subprocess.CompletedProce
     try:
         return subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             shell=False,
             env=env,
         )
-    except subprocess.TimeoutExpired as exc:
+    except (subprocess.TimeoutExpired, OverflowError) as exc:
         raise BridgeError(
-            ErrorType.TIMEOUT, f"opencli {' '.join(args[:3])} timed out after {timeout}s"
+            ErrorType.TIMEOUT,
+            f"opencli {_sanitize_line(' '.join(str(a) for a in args[:3]), limit=200)} "
+            f"timed out after {timeout}s",
         ) from exc
     except OSError as exc:
-        raise BridgeError(ErrorType.DAEMON_UNAVAILABLE, f"failed to invoke opencli: {exc}") from exc
+        raise BridgeError(
+            ErrorType.DAEMON_UNAVAILABLE, f"failed to invoke opencli: {_sanitize_line(exc)}"
+        ) from exc
+    except ValueError as exc:
+        raise BridgeError(
+            ErrorType.UI_MISMATCH, f"failed to invoke opencli: {_sanitize_line(exc)}"
+        ) from exc
 
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -281,21 +466,33 @@ def _build_gemini_args(
     return args
 
 
+def _coerce_output_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
 def _raise_if_failed(result: subprocess.CompletedProcess) -> None:
-    if result.returncode != 0:
-        combined = f"{result.stdout}\n{result.stderr}".strip()
-        raise BridgeError(classify_failure(combined), combined[:2000] or "opencli exited non-zero")
+    if type(result.returncode) is not int or result.returncode != 0:
+        combined = f"{_coerce_output_text(result.stdout)}\n{_coerce_output_text(result.stderr)}".strip()
+        sanitized = _sanitize_line(combined, limit=2000)
+        classify_text = sanitized if len(combined) <= 2000 else combined
+        raise BridgeError(classify_failure(classify_text), sanitized or "opencli exited non-zero")
 
 
 def _parse_json_output(stdout: str) -> Any:
+    if not isinstance(stdout, str):
+        raise BridgeError(ErrorType.UI_MISMATCH, "opencli returned empty output")
     text = stdout.strip()
     if not text:
         raise BridgeError(ErrorType.UI_MISMATCH, "opencli returned empty output")
     try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
+        return _strict_json_loads(text)
+    except ValueError as exc:
         raise BridgeError(
-            ErrorType.UI_MISMATCH, f"opencli returned non-JSON output: {exc}"
+            ErrorType.UI_MISMATCH, f"opencli returned non-JSON output: {_sanitize_line(exc)}"
         ) from exc
 
 
@@ -407,6 +604,14 @@ def do_ask(
     read_timeout: float,
     runner: Runner = run_opencli,
 ) -> BridgeResult:
+    profile = _validate_profile(profile)
+    ask_timeout = _validate_timeout(ask_timeout)
+    read_timeout = _validate_timeout(read_timeout)
+    if ask_timeout + ASK_SUBPROCESS_MARGIN > _MAX_TIMEOUT_S:
+        raise ValueError(
+            f"ask_timeout + ASK_SUBPROCESS_MARGIN must be <= {_MAX_TIMEOUT_S}"
+        )
+    prompt = _validate_prompt(prompt)
     # Response-ownership check (site-djbclark#105): fingerprint the
     # conversation before and after the ask, and only accept the reply if a
     # genuinely new assistant turn appeared -- otherwise a stale/prior
@@ -478,14 +683,37 @@ def do_ask(
 
 
 def _state_dir() -> Path:
-    if env := os.environ.get("GEMINI_BRIDGE_STATE_DIR"):
-        return Path(env).expanduser()
-    xdg_state = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
-    return Path(xdg_state) / "site-djbclark" / "gemini-bridge"
+    env = os.environ.get("GEMINI_BRIDGE_STATE_DIR")
+    if env is not None:
+        try:
+            return _coerce_dir_path(env)
+        except ValueError as exc:
+            raise BridgeError(
+                ErrorType.DAEMON_UNAVAILABLE,
+                f"invalid GEMINI_BRIDGE_STATE_DIR: {_sanitize_line(exc)}",
+            ) from exc
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    if xdg_state is not None and xdg_state != "":
+        try:
+            return _coerce_dir_path(xdg_state) / "site-djbclark" / "gemini-bridge"
+        except ValueError as exc:
+            raise BridgeError(
+                ErrorType.DAEMON_UNAVAILABLE,
+                f"invalid XDG_STATE_HOME: {_sanitize_line(exc)}",
+            ) from exc
+    home = _safe_home()
+    if home is None:
+        raise BridgeError(
+            ErrorType.DAEMON_UNAVAILABLE,
+            "HOME is unset or invalid; set GEMINI_BRIDGE_STATE_DIR or XDG_STATE_HOME",
+        )
+    return home / ".local" / "state" / "site-djbclark" / "gemini-bridge"
 
 
 def _lock_path(profile: str) -> Path:
-    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in profile) or "default"
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in str(profile))
+    if not safe or safe in (".", "..") or not safe.strip("."):
+        safe = "default"
     return _state_dir() / f"{safe}.lock"
 
 
@@ -498,51 +726,53 @@ class SessionLock:
     """
 
     def __init__(self, profile: str, timeout: float) -> None:
+        self.timeout = _validate_timeout(timeout, allow_zero=True)
         self.path = _lock_path(profile)
-        self.timeout = timeout
         self._fd: int | None = None
 
     def __enter__(self) -> "SessionLock":
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
-        flags = os.O_RDWR | os.O_CREAT
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(self.path, flags, 0o600)
+        _ensure_private_dir(self.path.parent)
+        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+        fd = _open_regular_file(self.path, flags)
         deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    os.close(fd)
-                    raise
-                if time.monotonic() >= deadline:
-                    os.close(fd)
-                    raise BridgeError(
-                        ErrorType.LOCK_BUSY,
-                        f"gemini session {self.path.stem!r} busy after {self.timeout}s",
-                    ) from exc
-                time.sleep(0.05)
         try:
-            os.ftruncate(fd, 0)
-            os.write(fd, f"pid={os.getpid()}\n".encode())
-        except OSError:
-            pass
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise BridgeError(
+                            ErrorType.LOCK_BUSY,
+                            f"gemini session {self.path.stem!r} busy after {self.timeout}s",
+                        ) from exc
+                    time.sleep(0.05)
+            try:
+                os.ftruncate(fd, 0)
+                os.write(fd, f"pid={os.getpid()}\n".encode())
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
         self._fd = fd
         return self
 
     def __exit__(self, *exc_info: object) -> bool:
         if self._fd is not None:
             try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             finally:
                 os.close(self._fd)
-            self._fd = None
+                self._fd = None
         return False
 
 
@@ -561,14 +791,24 @@ def _write_audit_entry(profile: str, result: BridgeResult) -> None:
     response."""
     try:
         audit_path = _state_dir() / "audit.jsonl"
-        audit_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _ensure_private_dir(audit_path.parent)
+        ts = time.time()
+        if not math.isfinite(ts):
+            ts = 0.0
+        latency_ms: int | float = result.latency_ms
+        if (
+            isinstance(latency_ms, bool)
+            or not isinstance(latency_ms, (int, float))
+            or not math.isfinite(latency_ms)
+        ):
+            latency_ms = 0
         entry: dict[str, Any] = {
-            "ts": time.time(),
+            "ts": ts,
             "profile": profile,
             "command": result.command,
             "ok": result.ok,
             "error_type": result.error_type,
-            "latency_ms": result.latency_ms,
+            "latency_ms": latency_ms,
         }
         data = result.data
         if isinstance(data, dict) and isinstance(data.get("response"), str):
@@ -580,16 +820,25 @@ def _write_audit_entry(profile: str, result: BridgeResult) -> None:
             except CaptureConfigError as exc:
                 capture_max = None
                 print(
-                    f"gemini_opencli_bridge: {exc}; response content capture "
+                    f"gemini_opencli_bridge: {_sanitize_line(exc)}; response content capture "
                     "disabled for this call",
                     file=sys.stderr,
                 )
             if capture_max is not None:
                 entry["response_preview"] = response[:capture_max]
-        with open(audit_path, "a", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), 0o600)
-            fh.write(json.dumps(entry) + "\n")
-    except OSError:
+        payload = (json.dumps(entry, allow_nan=False) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+        fd = _open_regular_file(audit_path, flags)
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    break
+                view = view[written:]
+        finally:
+            os.close(fd)
+    except (OSError, BridgeError, ValueError, TypeError):
         pass
 
 
@@ -645,35 +894,70 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str]) -> int:
-    args = build_parser().parse_args(argv)
-    start = time.monotonic()
     try:
-        with ProfileLease(
-            args.profile,
-            args.owner,
-            f"gemini-{args.command}",
-            args.lock_timeout,
-            state_dir=args.lease_state_dir,
-        ):
-            with SessionLock(args.profile, args.lock_timeout):
-                result = _run_command(args)
-    except LeaseBusy as exc:
-        result = BridgeResult(
-            ok=False,
-            command=args.command,
-            error_type=ErrorType.LOCK_BUSY,
-            error_message=str(exc),
-        )
-    except BridgeError as exc:
-        result = BridgeResult(
-            ok=False, command=args.command, error_type=exc.error_type, error_message=exc.message
-        )
-    result.latency_ms = int((time.monotonic() - start) * 1000)
-    _write_audit_entry(args.profile, result)
-    print(json.dumps(result.to_dict(), indent=2))
-    if result.ok:
-        return 0
-    return EXIT_CODES.get(result.error_type or "", 1)
+        args = build_parser().parse_args(argv)
+        try:
+            args.profile = _validate_profile(args.profile)
+            args.owner = _validate_owner(args.owner)
+            args.lock_timeout = _validate_timeout(args.lock_timeout, allow_zero=True)
+            if args.command == "ask":
+                args.timeout = _validate_timeout(args.timeout)
+                if args.timeout + ASK_SUBPROCESS_MARGIN > _MAX_TIMEOUT_S:
+                    raise ValueError(
+                        f"ask timeout + {ASK_SUBPROCESS_MARGIN}s margin must be <= {_MAX_TIMEOUT_S}s"
+                    )
+            if args.lease_state_dir is not None:
+                args.lease_state_dir = str(_coerce_dir_path(args.lease_state_dir))
+        except ValueError as exc:
+            print(f"gemini_opencli_bridge: {_sanitize_line(exc)}", file=sys.stderr)
+            return 2
+        start = time.monotonic()
+        try:
+            if args.command == "ask":
+                args.prompt = _validate_prompt(args.prompt)
+            with ProfileLease(
+                args.profile,
+                args.owner,
+                f"gemini-{args.command}",
+                args.lock_timeout,
+                state_dir=args.lease_state_dir,
+            ):
+                with SessionLock(args.profile, args.lock_timeout):
+                    result = _run_command(args)
+        except LeaseBusy as exc:
+            result = BridgeResult(
+                ok=False,
+                command=args.command,
+                error_type=ErrorType.LOCK_BUSY,
+                error_message=_sanitize_line(exc),
+            )
+        except BridgeError as exc:
+            result = BridgeResult(
+                ok=False,
+                command=args.command,
+                error_type=exc.error_type,
+                error_message=_sanitize_line(exc.message),
+            )
+        result.latency_ms = int((time.monotonic() - start) * 1000)
+        _write_audit_entry(args.profile, result)
+        try:
+            payload = json.dumps(result.to_dict(), indent=2, allow_nan=False)
+        except ValueError as exc:
+            result = BridgeResult(
+                ok=False,
+                command=args.command,
+                error_type=ErrorType.UI_MISMATCH,
+                error_message=_sanitize_line(f"result contains non-JSON-compliant value: {exc}"),
+                latency_ms=result.latency_ms,
+            )
+            _write_audit_entry(args.profile, result)
+            payload = json.dumps(result.to_dict(), indent=2, allow_nan=False)
+        print(payload)
+        if result.ok:
+            return 0
+        return EXIT_CODES.get(result.error_type or "", 1)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
