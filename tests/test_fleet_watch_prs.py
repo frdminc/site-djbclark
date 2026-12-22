@@ -1139,5 +1139,385 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         self.assertEqual(self.sent(), ["prs: https://github.com/o/r/pull/1 1 comment by alice"])
 
 
+class FleetWatchHardening(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("fleet_watch_prs_under_test", str(SCRIPT))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.mod = mod
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_atomic_write_mode_symlink_guards_nan_and_cleanup(self) -> None:
+        mod = self.mod
+        target = self.state / "prs.json"
+        mod.atomic_write(target, {"ok": True})
+        self.assertEqual(oct(target.stat().st_mode & 0o777), "0o600")
+        target.chmod(0o644)
+        mod.atomic_write(target, {"ok": 2})
+        self.assertEqual(oct(target.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(json.loads(target.read_text()), {"ok": 2})
+
+        # Symlinked parent directory is refused before creating any temp file.
+        real_dir = self.root / "real_dir"
+        real_dir.mkdir()
+        sym_dir = self.root / "sym_dir"
+        sym_dir.symlink_to(real_dir)
+        with self.assertRaises(OSError):
+            mod.atomic_write(sym_dir / "prs.json", {"bad": True})
+        self.assertEqual(list(real_dir.iterdir()), [])
+
+        # Symlink target is refused without touching outside file.
+        outside = self.root / "outside.json"
+        outside.write_text('{"keep": true}\n')
+        sym_target = self.state / "sym.json"
+        sym_target.symlink_to(outside)
+        with self.assertRaises(OSError):
+            mod.atomic_write(sym_target, {"overwrite": True})
+        self.assertEqual(json.loads(outside.read_text()), {"keep": True})
+
+        # Non-regular FIFO target is refused.
+        fifo = self.state / "fifo.json"
+        os.mkfifo(fifo)
+        with self.assertRaises(OSError):
+            mod.atomic_write(fifo, {"bad": True})
+
+        # allow_nan=False rejects NaN and Infinity without mutating existing file.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                mod.atomic_write(target, {"num": bad})
+        self.assertEqual(json.loads(target.read_text()), {"ok": 2})
+
+        # BaseException during os.replace unlinks temp file and keeps existing target.
+        from unittest import mock
+
+        with mock.patch.object(mod.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                mod.atomic_write(target, {"ok": 3})
+        self.assertEqual(json.loads(target.read_text()), {"ok": 2})
+        leftovers = [p.name for p in self.state.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_log_line_symlink_fifo_refusal_mode_and_sanitization(self) -> None:
+        mod = self.mod
+        outside = self.root / "outside.log"
+        outside.write_text("KEEP\n")
+        log_path = self.state / "fleet-watch.log"
+        log_path.symlink_to(outside)
+        mod.log_line(self.state, "injected")
+        self.assertEqual(outside.read_text(), "KEEP\n")
+        log_path.unlink()
+
+        os.mkfifo(log_path)
+        mod.log_line(self.state, "must not block")
+        log_path.unlink()
+
+        mod.log_line(self.state, "line1\nline2\r\t\x1b[31m\u202e\u2028\u2029end")
+        self.assertEqual(oct(log_path.stat().st_mode & 0o777), "0o600")
+        lines = log_path.read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        for bad in ("\r", "\t", "\x1b", "\u202e", "\u2028", "\u2029"):
+            self.assertNotIn(bad, lines[0])
+        self.assertIn("line1 line2", lines[0])
+        self.assertTrue(lines[0].endswith("end"))
+
+    def test_lockfile_symlink_fifo_refusal_and_mode(self) -> None:
+        mod = self.mod
+        # Symlinked state_dir refused (including dangling symlink).
+        dangling = self.root / "dangling_state"
+        dangling.symlink_to(self.root / "missing_target")
+        with self.assertRaises(OSError):
+            with mod.Watcher(dangling).locked():
+                pass
+
+        # Symlinked prs.lock refused without touching target.
+        outside = self.root / "outside.lock"
+        outside.write_text("ORIG")
+        lock_path = self.state / "prs.lock"
+        lock_path.symlink_to(outside)
+        with self.assertRaises(OSError):
+            with mod.Watcher(self.state).locked():
+                pass
+        self.assertEqual(outside.read_text(), "ORIG")
+        lock_path.unlink()
+
+        # FIFO prs.lock refused without blocking.
+        os.mkfifo(lock_path)
+        with self.assertRaises(OSError):
+            with mod.Watcher(self.state).locked():
+                pass
+        lock_path.unlink()
+
+        # Regular lockfile created with mode 0o600 and tightened from 0o644.
+        w = mod.Watcher(self.state)
+        with w.locked():
+            self.assertEqual(oct(lock_path.stat().st_mode & 0o777), "0o600")
+        lock_path.chmod(0o644)
+        with w.locked():
+            self.assertEqual(oct(lock_path.stat().st_mode & 0o777), "0o600")
+
+    def test_state_and_watch_d_symlink_fifo_and_strict_json(self) -> None:
+        from unittest import mock
+
+        mod = self.mod
+        w = mod.Watcher(self.state)
+        state_file = self.state / "prs.json"
+
+        # Valid and dangling symlink prs.json refused.
+        outside = self.root / "outside.json"
+        outside.write_text('{"version": 1, "prs": {}}')
+        state_file.symlink_to(outside)
+        with self.assertRaises(OSError):
+            w.load()
+        state_file.unlink()
+        state_file.symlink_to(self.root / "nonexistent.json")
+        with self.assertRaises(OSError):
+            w.load()
+        state_file.unlink()
+
+        # FIFO prs.json refused without blocking.
+        os.mkfifo(state_file)
+        with self.assertRaises(OSError):
+            w.load()
+        state_file.unlink()
+
+        # Strict JSON rejections: overflow float, NaN, duplicate key, non-dict, bad fetch.
+        bad_payloads = (
+            '{"version": 1, "prs": {}, "x": 1e999}',
+            '{"version": 1, "prs": {}, "x": NaN}',
+            '{"version": 1, "prs": {}, "prs": {}}',
+            '[{"prs": {}}]',
+            '{"version": 1, "prs": {}, "fetch": []}',
+        )
+        for text in bad_payloads:
+            state_file.write_text(text)
+            with self.assertRaises(ValueError):
+                w.load()
+
+        # Mocked RecursionError converted cleanly.
+        state_file.write_text('{"version": 1, "prs": {}}')
+        with mock.patch.object(mod.json, "loads", side_effect=RecursionError("deep")):
+            with self.assertRaises(ValueError):
+                w.load()
+
+        # watch.d strict JSON (1e999, duplicate key, mocked RecursionError) skipped cleanly.
+        wd = self.state / "watch.d"
+        wd.mkdir()
+        (wd / "01-inf.json").write_text('{"kind": "issues", "repo": "o/r", "number": 1, "x": 1e999}')
+        (wd / "02-dup.json").write_text('{"kind": "issues", "repo": "o/r", "number": 1, "number": 2}')
+        (wd / "03-ok.json").write_text('{"kind": "issues", "repo": "o/r", "number": 3}')
+        items = w.read_watch_dir(warn=False)
+        self.assertEqual(items, [("03-ok.json", "issues", "o/r", 3)])
+
+        with mock.patch.object(mod.json, "loads", side_effect=RecursionError("deep")):
+            self.assertEqual(w.read_watch_dir(warn=False), [])
+
+    def test_gh_timeout_validation(self) -> None:
+        from unittest import mock
+
+        mod = self.mod
+        self.assertEqual(mod._parse_gh_timeout(None), 30)
+        self.assertEqual(mod._parse_gh_timeout(""), 30)
+        self.assertEqual(mod._parse_gh_timeout("1"), 1)
+        self.assertEqual(mod._parse_gh_timeout("86400"), 86400)
+        for bad in ("0", "00", "-1", "86401", "9" * 10000, "abc", " 10", "10\n", "3.5", "\u0663\u0660", "   ", True, False):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                mod._parse_gh_timeout(bad)
+        with mock.patch.dict(os.environ, {"FLEET_WATCH_GH_TIMEOUT": "0"}):
+            with self.assertRaises(ValueError):
+                mod.Watcher(self.state)
+        env = dict(os.environ, FLEET_WATCH_GH_TIMEOUT="9" * 5000, PATH="/usr/bin:/bin")
+        r = subprocess.run([PY, str(SCRIPT), "--state-dir", str(self.state), "ls"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FLEET_WATCH_GH_TIMEOUT", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_subprocess_nul_non_int_rc_and_strict_json_responses(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        mod = self.mod
+        w = mod.Watcher(self.state)
+
+        # NUL in gh binary, arg, or env rejected.
+        w.gh_bin = "gh\x00bad"
+        with self.assertRaises(ValueError):
+            w.gh(["api", "user"])
+        w.gh_bin = "gh"
+        with self.assertRaises(ValueError):
+            w.gh(["api", "bad\x00arg"])
+        with self.assertRaises(ValueError):
+            mod._run_subprocess([PY, "-c", "pass"], env={"HERMES_BIN": "x\x00y"})
+
+        # _run_subprocess sets stdin=DEVNULL, encoding='utf-8', errors='replace'.
+        with mock.patch.object(mod.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as m_run:
+            mod._run_subprocess(["echo", "ok"])
+            kwargs = m_run.call_args[1]
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["encoding"], "utf-8")
+            self.assertEqual(kwargs["errors"], "replace")
+
+        # Non-int returncodes (bool/str/None) rejected across whoami/ping/graphql/advisory (incl 304).
+        for bad_rc in (False, True, "0", None):
+            with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=bad_rc, stdout="me\n", stderr="")):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("FLEET_WATCH_PRS_SELF", None)
+                    with self.assertRaises(ValueError):
+                        w.whoami({})
+            with mock.patch.object(w, "gh", return_value=SimpleNamespace(
+                returncode=bad_rc, stdout='{"data":{"repository":{}}}', stderr=""
+            )):
+                with self.assertRaises(ValueError):
+                    w.graphql_repository("o/r", "")
+            with mock.patch.object(w, "gh", return_value=SimpleNamespace(
+                returncode=bad_rc, stdout="HTTP/2.0 304 Not Modified\r\n\r\n", stderr="gh: HTTP 304\n"
+            )):
+                with self.assertRaises(ValueError):
+                    w.fetch_advisory("o/r", GHSA_ID)
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "FLEET_WATCH_TO": "telegram:0:0"}):
+            with mock.patch.object(mod, "_run_subprocess", return_value=SimpleNamespace(returncode=False, stdout="", stderr="")):
+                self.assertFalse(w.ping("hello"))
+            with mock.patch.object(mod, "_run_subprocess", side_effect=OverflowError("boom")):
+                self.assertFalse(w.ping("hello"))
+
+        # Strict GraphQL JSON checks: non-zero rc, 1e999, dup key, RecursionError, >16 MiB UTF-8 cap.
+        with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=1, stdout='{"data":{"repository":{}}}', stderr="err")):
+            with self.assertRaises(ValueError):
+                w.graphql_repository("o/r", "")
+        for bad_json in (
+            '{"data":{"repository":{"x":1e999}}}',
+            '{"data":{"repository":{"a":1,"a":2}}}',
+            '{"data":{"repository":[]}}',
+            '{"data":[]}',
+        ):
+            with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=0, stdout=bad_json, stderr="")):
+                with self.assertRaises(ValueError):
+                    w.graphql_repository("o/r", "")
+        with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=0, stdout='{"data":{"repository":{}}}', stderr="")):
+            with mock.patch.object(mod.json, "loads", side_effect=RecursionError("deep")):
+                with self.assertRaises(ValueError):
+                    w.graphql_repository("o/r", "")
+        big_utf8 = '{"data":{"repository":{"s":"' + ("\u00e9" * (mod.MAX_STATE_BYTES // 2 + 10)) + '"}}}'
+        with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=0, stdout=big_utf8, stderr="")):
+            with self.assertRaises(ValueError):
+                w.graphql_repository("o/r", "")
+
+        # Strict REST advisory JSON checks.
+        for bad_json in (
+            '{"state":"draft","x":1e999}',
+            '{"state":"draft","state":"published"}',
+            '["not-a-dict"]',
+        ):
+            with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=0, stdout=bad_json, stderr="")):
+                with self.assertRaises(ValueError):
+                    w.fetch_advisory("o/r", GHSA_ID)
+        with mock.patch.object(w, "gh", return_value=SimpleNamespace(returncode=0, stdout='{"state":"draft"}', stderr="")):
+            with mock.patch.object(mod.json, "loads", side_effect=RecursionError("deep")):
+                with self.assertRaises(ValueError):
+                    w.fetch_advisory("o/r", GHSA_ID)
+
+    def test_safe_home_without_pwd_fallback_and_explicit_state_dir(self) -> None:
+        from unittest import mock
+
+        mod = self.mod
+        bad_homes = [
+            None,
+            "",
+            "   ",
+            " /abs",
+            "/abs ",
+            "/abs\n",
+            "/abs\x00x",
+            "/abs\x1bx",
+            "/abs\u202ex",
+            "/abs\u2028x",
+            "/abs\u2029x",
+            "relative/home",
+        ]
+        import pwd
+
+        for bad in bad_homes:
+            env = {} if bad is None else {"HOME": bad}
+            with mock.patch.object(mod.os, "environ", env):
+                with mock.patch.object(mod.Path, "home", side_effect=AssertionError("Path.home must not be called")):
+                    with mock.patch.object(pwd, "getpwuid", side_effect=AssertionError("pwd.getpwuid must not be called")):
+                        with self.assertRaises(ValueError, msg=repr(bad)):
+                            mod._safe_home()
+
+        # Explicit --state-dir works when HOME is unset (without calling Path.home()).
+        env = {"PATH": "/usr/bin:/bin"}
+        r = subprocess.run([PY, str(SCRIPT), "--state-dir", str(self.state), "ls"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("nothing watched", r.stdout)
+
+        # Missing HOME without --state-dir fails cleanly without pwd fallback.
+        r_missing = subprocess.run([PY, str(SCRIPT), "ls"],
+                                   env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_missing.returncode, 1)
+        self.assertIn("HOME", r_missing.stderr)
+
+    def test_keyboard_interrupt_recursion_overflow_and_error_sanitization(self) -> None:
+        import io
+        from unittest import mock
+
+        mod = self.mod
+        # KeyboardInterrupt -> 130.
+        err_buf = io.StringIO()
+        with mock.patch.object(mod.Watcher, "run", side_effect=KeyboardInterrupt):
+            with mock.patch.object(sys, "stderr", err_buf):
+                rc = mod.main(["--state-dir", str(self.state), "check"])
+        self.assertEqual(rc, 130)
+        self.assertIn("interrupted", err_buf.getvalue())
+
+        # RecursionError & OverflowError handled cleanly, stripping ctrl/bidi & URL secrets.
+        hostile_msg = "bad \x1b[31m\u202e\u2028\u2029 https://user:pw@example.com/p?token=secret#frag\nnext"
+        for exc_cls in (RecursionError, OverflowError):
+            err_buf = io.StringIO()
+            with mock.patch.object(mod.Watcher, "run", side_effect=exc_cls(hostile_msg)):
+                with mock.patch.object(sys, "stderr", err_buf):
+                    rc = mod.main(["--state-dir", str(self.state), "check"])
+            self.assertEqual(rc, 1)
+            out = err_buf.getvalue()
+            self.assertNotIn("user:pw@", out)
+            self.assertNotIn("token=secret", out)
+            self.assertNotIn("#frag", out)
+            for bad in ("\x1b", "\u202e", "\u2028", "\u2029"):
+                self.assertNotIn(bad, out)
+            self.assertIn("https://example.com/p", out)
+
+        # dry-run failure does not write fleet-watch.log.
+        log_path = self.state / "fleet-watch.log"
+        if log_path.exists():
+            log_path.unlink()
+        err_buf = io.StringIO()
+        with mock.patch.object(mod.Watcher, "run", side_effect=OverflowError("boom")):
+            with mock.patch.object(sys, "stderr", err_buf):
+                rc = mod.main(["--state-dir", str(self.state), "check", "--dry-run"])
+        self.assertEqual(rc, 1)
+        self.assertFalse(log_path.exists())
+
+        # clean() strips URL userinfo/query/fragment and control/bidi chars.
+        cleaned = mod.clean("https://alice:secret@example.com/ok?a=1#f\u202e\x07")
+        self.assertNotIn("alice", cleaned)
+        self.assertNotIn("secret", cleaned)
+        self.assertNotIn("\u202e", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertIn("https://example.com/ok", cleaned)
+
+
 if __name__ == "__main__":
     unittest.main()
