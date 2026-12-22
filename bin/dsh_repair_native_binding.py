@@ -33,6 +33,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+_MAX_SHIM_BYTES = 65536
+_NODE_TIMEOUT = 30.0
+
 
 def _which_dsh() -> Path | None:
     found = shutil.which("dsh")
@@ -50,25 +53,34 @@ def _resolve_bin_js(shim: Path) -> Path | None:
     """
     candidates: list[Path] = []
     try:
-        text = shim.read_text(encoding="utf-8", errors="replace")
+        with shim.open("rb") as f:
+            text = f.read(_MAX_SHIM_BYTES).decode("utf-8", errors="replace")
     except OSError:
         text = ""
     for line in text.splitlines():
         if line.startswith("# cmd-shim-target="):
-            candidates.append(Path(line.split("=", 1)[1].strip()))
+            raw_target = line.split("=", 1)[1].strip()
+            if raw_target and "\x00" not in raw_target:
+                target = Path(raw_target)
+                if not target.is_absolute():
+                    target = shim.parent / target
+                candidates.append(target)
             break
     candidates.append(shim)
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
-        except OSError:
+            is_file = resolved.is_file()
+        except (OSError, ValueError, RuntimeError):
             continue
-        if resolved.is_file() and resolved.suffix == ".js":
+        if is_file and resolved.suffix == ".js":
             return resolved
     return None
 
 
-def _node_probe_and_repair(bin_js: Path) -> int:
+def _node_probe_and_repair(
+    bin_js: Path, *, node_search_path: str | None = None
+) -> int:
     """Run the Node-side probe/repair against bin_js. Return its exit status."""
     # Keep the JS inline so the helper stays a single file. argv[1] is bin.js.
     script = r"""
@@ -78,7 +90,6 @@ const {
   symlinkSync,
   lstatSync,
   unlinkSync,
-  existsSync,
   realpathSync,
 } = require("node:fs");
 const { dirname, join } = require("node:path");
@@ -137,16 +148,32 @@ const dest = join(destDir, pkgName);
 mkdirSync(destDir, { recursive: true });
 
 const want = realpathSync(platformPkg);
-if (existsSync(dest)) {
-  try {
-    if (lstatSync(dest).isSymbolicLink() && realpathSync(dest) === want) {
-      console.error(
-        "[dsh-repair] symlink already points at the platform package but require still fails",
-      );
-      process.exit(1);
+let st = null;
+try {
+  st = lstatSync(dest);
+} catch (e) {
+  if (!e || e.code !== "ENOENT") throw e;
+}
+if (st) {
+  if (!st.isSymbolicLink() && st.isDirectory()) {
+    console.error(
+      `[dsh-repair] refusing to remove non-symlink directory at ${dest}`,
+    );
+    process.exit(1);
+  }
+  let sameTarget = false;
+  if (st.isSymbolicLink()) {
+    try {
+      sameTarget = realpathSync(dest) === want;
+    } catch (_) {
+      // Broken symlink; fall through and replace it.
     }
-  } catch (_) {
-    // Replace a broken/wrong link or directory entry below.
+  }
+  if (sameTarget) {
+    console.error(
+      "[dsh-repair] symlink already points at the platform package but require still fails",
+    );
+    process.exit(1);
   }
   unlinkSync(dest);
 }
@@ -169,30 +196,50 @@ console.log(
   `[dsh-repair] repaired ${pkgName} -> ${info.bindingSource} (${info.abi || "?"})`,
 );
 """
-    node = shutil.which("node")
+    node = shutil.which("node", path=node_search_path)
     if not node:
         print("[dsh-repair] node not on PATH", file=sys.stderr)
         return 1
-    proc = subprocess.run(
-        [node, "-e", script, str(bin_js)],
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [node, "-e", script, str(bin_js)],
+            check=False,
+            timeout=_NODE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"[dsh-repair] node probe timed out after {_NODE_TIMEOUT:g}s",
+            file=sys.stderr,
+        )
+        return 1
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[dsh-repair] node probe failed: {exc}", file=sys.stderr)
+        return 1
     return int(proc.returncode)
 
 
 def main() -> int:
-    shim = _which_dsh()
-    if shim is None:
-        print("[dsh-repair] dsh not on PATH; nothing to repair", file=sys.stderr)
-        return 2
-    bin_js = _resolve_bin_js(shim)
-    if bin_js is None:
-        print(f"[dsh-repair] could not resolve bin.js from {shim}", file=sys.stderr)
-        return 1
-    # Ensure the shim's directory (and thus typical agent PATH) wins for node.
-    env_path = os.environ.get("PATH", "")
-    print(f"[dsh-repair] probing via {bin_js}")
-    return _node_probe_and_repair(bin_js)
+    try:
+        shim = _which_dsh()
+        if shim is None:
+            print("[dsh-repair] dsh not on PATH; nothing to repair", file=sys.stderr)
+            return 2
+        bin_js = _resolve_bin_js(shim)
+        if bin_js is None:
+            print(f"[dsh-repair] could not resolve bin.js from {shim}", file=sys.stderr)
+            return 1
+        # Ensure the shim's directory (and thus typical agent PATH) wins for node.
+        env_path = os.environ.get("PATH", "")
+        node_search_path = (
+            os.pathsep.join([str(shim.parent), env_path])
+            if env_path
+            else str(shim.parent)
+        )
+        print(f"[dsh-repair] probing via {bin_js}")
+        return _node_probe_and_repair(bin_js, node_search_path=node_search_path)
+    except KeyboardInterrupt:
+        print("[dsh-repair] interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
