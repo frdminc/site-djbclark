@@ -19,6 +19,7 @@ reports one idle transition and exits, it does not wrap a process.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -27,9 +28,51 @@ import sys
 import threading
 import time
 
-POLL_INTERVAL_SECONDS = float(os.environ.get("HERDR_AGENT_POLL_INTERVAL", "2.0"))
+
+_MAX_POLL_INTERVAL_SECONDS = 86_400.0
+
+
+def _parse_poll_interval(raw: object, default: float = 2.0) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val) or val <= 0 or val > _MAX_POLL_INTERVAL_SECONDS:
+        return default
+    return val
+
+
+def _valid_token(value: object) -> bool:
+    if not isinstance(value, str) or not value or value.startswith("-"):
+        return False
+    return not any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in value)
+
+
+def _clean_message(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    sanitized = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in value)
+    return " ".join(sanitized.split())[:200].rstrip()
+
+
+_SEQ_LOCK = threading.Lock()
+_LAST_SEQ = 0
+
+
+def _next_seq() -> str:
+    global _LAST_SEQ
+    with _SEQ_LOCK:
+        next_val = max(time.time_ns(), _LAST_SEQ + 1)
+        _LAST_SEQ = next_val
+        return str(next_val)
+
+
+POLL_INTERVAL_SECONDS = _parse_poll_interval(os.environ.get("HERDR_AGENT_POLL_INTERVAL"), 2.0)
 STABLE_POLLS_BEFORE_IDLE = 2
 READ_LINES = 40
+VALID_STATES = ("working", "idle", "blocked")
 
 # Best-effort confirm/permission-prompt detection, tuned against the actual
 # prompts observed live from the supported launcher (2026-07-29 empirical pass
@@ -55,7 +98,14 @@ def _in_herdr_pane() -> tuple[str, str] | None:
     pane_id = os.environ.get("HERDR_PANE_ID")
     socket_path = os.environ.get("HERDR_SOCKET_PATH")
     herdr_bin = _herdr_bin()
-    if not pane_id or not socket_path or not herdr_bin:
+    if (
+        not isinstance(pane_id, str)
+        or not _valid_token(pane_id)
+        or not isinstance(socket_path, str)
+        or not socket_path.strip()
+        or any(ord(c) < 32 or ord(c) == 127 for c in socket_path)
+        or not herdr_bin
+    ):
         return None
     return pane_id, herdr_bin
 
@@ -68,6 +118,13 @@ def _report_agent(
     state: str,
     message: str | None = None,
 ) -> None:
+    if (
+        not _valid_token(pane_id)
+        or not _valid_token(source)
+        or not _valid_token(agent)
+        or state not in VALID_STATES
+    ):
+        return
     # NOTE: `herdr pane report-agent` requires PANE_ID as the *first* argument,
     # before any --flags — passing it last (as the --help usage line shows)
     # is rejected with "unknown option: <value>" on herdr 0.7.5. Confirmed
@@ -84,17 +141,28 @@ def _report_agent(
         "--state",
         state,
         "--seq",
-        str(time.time_ns()),
+        _next_seq(),
     ]
-    if message:
-        cmd += ["--message", message[:200]]
+    cleaned = _clean_message(message)
+    if cleaned:
+        cmd.append(f"--message={cleaned}")
     try:
-        subprocess.run(cmd, capture_output=True, timeout=3, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
 
 def _release_agent(herdr_bin: str, pane_id: str, source: str, agent: str) -> None:
+    if not _valid_token(pane_id) or not _valid_token(source) or not _valid_token(agent):
+        return
     # --seq must be freshly monotonic: a release without a seq higher than the
     # last report-agent call's seq is silently ignored (last-write-by-seq-wins),
     # leaving a stale label on a pane whose agent already exited. Confirmed
@@ -109,20 +177,39 @@ def _release_agent(herdr_bin: str, pane_id: str, source: str, agent: str) -> Non
         "--agent",
         agent,
         "--seq",
-        str(time.time_ns()),
+        _next_seq(),
     ]
     try:
-        subprocess.run(cmd, capture_output=True, timeout=3, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
 
 def _read_pane(herdr_bin: str, pane_id: str) -> str:
     cmd = [herdr_bin, "pane", "read", pane_id, "--source", "recent", "--lines", str(READ_LINES)]
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=3, text=True, check=False)
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=3,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if result.returncode != 0 or result.stdout is None:
+            return ""
         return result.stdout
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ""
 
 
@@ -179,6 +266,8 @@ def _monitor(
 
 def run_notify_idle(agent: str) -> int:
     """Entry point for aider's `--notifications-command` hook: one idle report."""
+    if not _valid_token(agent):
+        return 0
     ctx = _in_herdr_pane()
     if ctx is None:
         return 0
@@ -188,14 +277,26 @@ def run_notify_idle(agent: str) -> int:
 
 
 def run_wrapped(agent: str, real_cmd: list[str]) -> int:
+    if not _valid_token(agent):
+        print(f"herdr_agent_wrapper: invalid agent label {agent!r}", file=sys.stderr)
+        return 2
+
+    if not real_cmd or not isinstance(real_cmd[0], str) or not real_cmd[0]:
+        print(f"herdr_agent_wrapper: no command given for {agent}", file=sys.stderr)
+        return 1
+
     ctx = _in_herdr_pane()
-    if ctx is None or not real_cmd:
-        # Not in a Herdr pane (or nothing to run) — transparent passthrough,
-        # never block the agent on Herdr being unavailable.
-        if not real_cmd:
-            print(f"herdr_agent_wrapper: no command given for {agent}", file=sys.stderr)
-            return 1
-        os.execvp(real_cmd[0], real_cmd)
+    if ctx is None:
+        # Not in a Herdr pane — transparent passthrough, never block the agent
+        # on Herdr being unavailable.
+        try:
+            os.execvp(real_cmd[0], real_cmd)
+        except FileNotFoundError as exc:
+            print(f"herdr_agent_wrapper: command not found: {real_cmd[0]!r}: {exc}", file=sys.stderr)
+            return 127
+        except OSError as exc:
+            print(f"herdr_agent_wrapper: failed to exec {real_cmd[0]!r}: {exc}", file=sys.stderr)
+            return 126
         return 1  # unreachable if exec succeeds
 
     pane_id, herdr_bin = ctx
@@ -210,8 +311,16 @@ def run_wrapped(agent: str, real_cmd: list[str]) -> int:
     )
     monitor_thread.start()
 
-    child = subprocess.Popen(real_cmd)
+    returncode = 1
     try:
+        try:
+            child = subprocess.Popen(real_cmd)
+        except FileNotFoundError as exc:
+            print(f"herdr_agent_wrapper: command not found: {real_cmd[0]!r}: {exc}", file=sys.stderr)
+            return 127
+        except OSError as exc:
+            print(f"herdr_agent_wrapper: failed to spawn {real_cmd[0]!r}: {exc}", file=sys.stderr)
+            return 126
         # Some agents swallow the first SIGINT for their own confirm-to-quit
         # UX and keep running. Ctrl+C reaches
         # both this wrapper and the child (same foreground process group),
