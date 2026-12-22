@@ -19,9 +19,13 @@ Usage (from repo root):
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import stat
 import sys
+import tempfile
 from collections import defaultdict
+from collections.abc import Hashable
 from pathlib import Path
 
 import yaml
@@ -29,6 +33,12 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 FRAGMENTS_DIR = REPO / "brew" / "fragments"
 OUT_PATH = REPO / "generated" / "Merged-Brewfile"
+
+_MAX_TEXT_BYTES = 4 * 1024 * 1024  # 4 MiB
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 # brew "name"  or  brew "name", restart_service: :changed
 BREWFILE_TOKEN_RE = re.compile(
@@ -46,42 +56,244 @@ GENERATED_HEADER = """\
 """
 
 
+def _has_control_chars(s: str) -> bool:
+    return any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in s)
+
+
+def _sanitize_comment(s: str) -> str:
+    out: list[str] = []
+    for ch in s:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif code < 32 or 0x7F <= code <= 0x9F:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out).strip()
+
+
 def die(msg: str, code: int = 2) -> None:
-    print(f"merged-brewfile: FAIL: {msg}", file=sys.stderr)
+    print(f"merged-brewfile: FAIL: {_sanitize_comment(str(msg))}", file=sys.stderr)
     raise SystemExit(code)
+
+
+def _validate_token_field(value: object, label: str) -> str:
+    if not isinstance(value, str):
+        die(f"{label}: expected string")
+    if not value or not value.strip():
+        die(f"{label}: must not be empty")
+    if '"' in value or "\\" in value:
+        die(f"{label}: must not contain quotes or backslashes: {value!r}")
+    if any(c.isspace() for c in value) or _has_control_chars(value):
+        die(f"{label}: must not contain whitespace or control characters: {value!r}")
+    return value
+
+
+def _validate_stack(value: object, path: Path) -> str:
+    if not isinstance(value, str) or not value.strip():
+        die(f"{path}: missing string field 'stack'")
+    if (
+        '"' in value
+        or "\\" in value
+        or any(c.isspace() for c in value)
+        or _has_control_chars(value)
+    ):
+        die(f"{path}: invalid 'stack' value: {value!r}")
+    return value
+
+
+def _read_regular_text(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    allow_symlink: bool = False,
+) -> str:
+    limit = _MAX_TEXT_BYTES if max_bytes is None else max_bytes
+    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC
+    if not allow_symlink:
+        flags |= _O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise ValueError(f"file exceeds {limit} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"file exceeds {limit} bytes: {path}")
+            chunks.append(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks).decode("utf-8")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            die(f"refusing to write through symlink: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            die(f"refusing to overwrite non-regular file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    fd_owned = False
+    fd = -1
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        fd_owned = True
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd_owned = False
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        dir_fd = os.open(path.parent, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+    finally:
+        if fd_owned and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects duplicate keys in YAML mappings."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        if sum(1 for k, _v in node.value if k.tag == "tag:yaml.org,2002:merge") > 1:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found duplicate merge key '<<'",
+                node.start_mark,
+            )
+        self.flatten_mapping(node)
+        mapping: dict = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
 
 
 def load_fragments() -> list[dict]:
     if not FRAGMENTS_DIR.is_dir():
         die(f"missing fragments dir: {FRAGMENTS_DIR}")
-    paths = sorted(FRAGMENTS_DIR.glob("*.yml")) + sorted(FRAGMENTS_DIR.glob("*.yaml"))
+    paths = list(
+        dict.fromkeys(
+            sorted(FRAGMENTS_DIR.glob("*.yml")) + sorted(FRAGMENTS_DIR.glob("*.yaml"))
+        )
+    )
     if not paths:
         die(f"no fragment files in {FRAGMENTS_DIR}")
     fragments: list[dict] = []
+    seen_stacks: dict[str, Path] = {}
     for path in paths:
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError) as exc:
+            raw = _read_regular_text(path, allow_symlink=False)
+            data = yaml.load(raw, Loader=_StrictSafeLoader)
+        except (yaml.YAMLError, UnicodeError, OSError, RecursionError, ValueError) as exc:
             die(f"cannot parse {path}: {exc}")
+        if data is None:
+            data = {}
         if not isinstance(data, dict):
             die(f"{path}: root must be a mapping")
-        stack = data.get("stack")
-        if not stack or not isinstance(stack, str):
-            die(f"{path}: missing string field 'stack'")
-        data["_path"] = str(path.relative_to(REPO))
-        fragments.append(data)
+        stack = _validate_stack(data.get("stack"), path)
+        if stack in seen_stacks:
+            die(
+                f"{path}: duplicate stack {stack!r} "
+                f"(already defined in {seen_stacks[stack]})"
+            )
+        seen_stacks[stack] = path
+        desc = data.get("description")
+        if desc is not None and not isinstance(desc, str):
+            die(f"{path}: 'description' must be a string")
+        try:
+            rel_path = str(path.relative_to(REPO))
+        except ValueError:
+            rel_path = str(path)
+        if _has_control_chars(rel_path):
+            die(f"{path}: fragment path must not contain control characters")
+        normalized = dict(data)
+        normalized["stack"] = stack
+        normalized["_path"] = rel_path
+        fragments.append(normalized)
     return fragments
 
 
 def _entries(kind_list: object) -> list[dict]:
-    if not kind_list:
+    if kind_list is None:
         return []
+    if not isinstance(kind_list, (list, tuple)):
+        die(f"invalid entry list {kind_list!r} (want list)")
     out: list[dict] = []
     for item in kind_list:
         if isinstance(item, str):
-            out.append({"name": item})
+            out.append({"name": _validate_token_field(item, "entry name")})
         elif isinstance(item, dict) and "name" in item:
-            out.append(item)
+            entry = dict(item)
+            entry["name"] = _validate_token_field(item["name"], "entry name")
+            url = item.get("url")
+            if url is not None:
+                entry["url"] = _validate_token_field(url, "entry url")
+            note = item.get("note")
+            if note is not None:
+                if not isinstance(note, str):
+                    die(f"entry note must be a string: {note!r}")
+                entry["note"] = _sanitize_comment(note)
+            out.append(entry)
         else:
             die(f"invalid entry {item!r} (want string or {{name: ...}})")
     return out
@@ -113,6 +325,9 @@ def collect_claims(fragments: list[dict]) -> dict[str, dict[str, dict]]:
     for frag in fragments:
         stack = frag["stack"]
         src = frag["_path"]
+        raw_desc = frag.get("description")
+        if raw_desc is not None and not isinstance(raw_desc, str):
+            die(f"{src}: 'description' must be a string")
         for tap in _entries(frag.get("taps")):
             name = tap["name"]
             key = name  # taps keep full name
@@ -120,7 +335,7 @@ def collect_claims(fragments: list[dict]) -> dict[str, dict[str, dict]]:
                 "name": name,
                 "stack": stack,
                 "source": src,
-                "note": tap.get("note") or frag.get("description") or "",
+                "note": _sanitize_comment(tap.get("note") or raw_desc or ""),
                 "url": tap.get("url"),
             }
             prev = claims["tap"].get(key)
@@ -134,11 +349,13 @@ def collect_claims(fragments: list[dict]) -> dict[str, dict[str, dict]]:
             aliases = formula.get("also_match") or formula.get("aliases") or []
             if isinstance(aliases, str):
                 aliases = [aliases]
+            elif not isinstance(aliases, (list, tuple)):
+                die(f"formula {name!r}: invalid aliases {aliases!r} (want string or list)")
             meta = {
                 "name": name,
                 "stack": stack,
                 "source": src,
-                "note": formula.get("note") or "",
+                "note": _sanitize_comment(formula.get("note") or ""),
                 "also_match": [str(a) for a in aliases],
             }
             prev = claims["brew"].get(key)
@@ -159,7 +376,7 @@ def collect_claims(fragments: list[dict]) -> dict[str, dict[str, dict]]:
                 "name": name,
                 "stack": stack,
                 "source": src,
-                "note": cask.get("note") or "",
+                "note": _sanitize_comment(cask.get("note") or ""),
             }
             prev = claims["cask"].get(key)
             if prev and prev["stack"] != stack:
@@ -171,7 +388,7 @@ def collect_claims(fragments: list[dict]) -> dict[str, dict[str, dict]]:
 
     for c in collisions:
         # Formula overlap is expected/harmless; print as notice, not fail.
-        print(f"merged-brewfile: note: {c}", file=sys.stderr)
+        print(f"merged-brewfile: note: {_sanitize_comment(c)}", file=sys.stderr)
     return claims
 
 
@@ -184,40 +401,67 @@ def render_brewfile(fragments: list[dict], claims: dict[str, dict[str, dict]]) -
     )
     stack_order: list[str] = []
     for frag in fragments:
-        st = frag["stack"]
+        raw_path = frag.get("_path", "")
+        if not isinstance(raw_path, str) or _has_control_chars(raw_path):
+            die(f"invalid fragment path: {raw_path!r}")
+        st = _validate_stack(frag.get("stack"), Path(raw_path or "<fragment>"))
         if st not in stack_order:
             stack_order.append(st)
 
     for kind in ("tap", "brew", "cask"):
         for meta in claims[kind].values():
-            by_stack[meta["stack"]][kind].append(meta)
+            st = _validate_stack(meta.get("stack"), Path(str(meta.get("source") or "<claim>")))
+            by_stack[st][kind].append(meta)
 
     for stack in stack_order:
         groups = by_stack.get(stack)
         if not groups:
             continue
         frag = next(f for f in fragments if f["stack"] == stack)
-        desc = (frag.get("description") or "").strip().replace("\n", " ")
+        raw_desc = frag.get("description")
+        if raw_desc is not None and not isinstance(raw_desc, str):
+            die(f"{frag.get('_path', stack)}: 'description' must be a string")
+        desc = _sanitize_comment(raw_desc or "")
+        frag_path = frag.get("_path", "")
+        if not isinstance(frag_path, str) or _has_control_chars(frag_path):
+            die(f"invalid fragment path: {frag_path!r}")
         lines.append(f"# === stack: {stack} ===")
         if desc:
             lines.append(f"# {desc}")
-        lines.append(f"# fragment: {frag['_path']}")
+        lines.append(f"# fragment: {frag_path}")
         lines.append("")
 
-        for meta in sorted(groups["tap"], key=lambda m: m["name"].lower()):
-            note = f"  # {meta['note']}" if meta.get("note") else ""
-            if meta.get("url"):
-                lines.append(f'tap "{meta["name"]}", "{meta["url"]}"{note}')
+        for meta in sorted(groups["tap"], key=lambda m: str(m.get("name", "")).lower()):
+            t_name = _validate_token_field(meta.get("name"), "tap name")
+            raw_url = meta.get("url")
+            t_url = _validate_token_field(raw_url, "tap url") if raw_url is not None else None
+            raw_note = meta.get("note")
+            if raw_note is not None and not isinstance(raw_note, str):
+                die(f"tap {t_name!r}: 'note' must be a string")
+            t_note = _sanitize_comment(raw_note or "")
+            note = f"  # {t_note}" if t_note else ""
+            if t_url:
+                lines.append(f'tap "{t_name}", "{t_url}"{note}')
             else:
-                lines.append(f'tap "{meta["name"]}"{note}')
+                lines.append(f'tap "{t_name}"{note}')
 
-        for meta in sorted(groups["brew"], key=lambda m: m["name"].lower()):
-            note = f"  # [{stack}] {meta['note']}".rstrip() if meta.get("note") else f"  # [{stack}]"
-            lines.append(f'brew "{meta["name"]}"{note}')
+        for meta in sorted(groups["brew"], key=lambda m: str(m.get("name", "")).lower()):
+            b_name = _validate_token_field(meta.get("name"), "brew name")
+            raw_note = meta.get("note")
+            if raw_note is not None and not isinstance(raw_note, str):
+                die(f"brew {b_name!r}: 'note' must be a string")
+            b_note = _sanitize_comment(raw_note or "")
+            note = f"  # [{stack}] {b_note}".rstrip() if b_note else f"  # [{stack}]"
+            lines.append(f'brew "{b_name}"{note}')
 
-        for meta in sorted(groups["cask"], key=lambda m: m["name"].lower()):
-            note = f"  # [{stack}] {meta['note']}".rstrip() if meta.get("note") else f"  # [{stack}]"
-            lines.append(f'cask "{meta["name"]}"{note}')
+        for meta in sorted(groups["cask"], key=lambda m: str(m.get("name", "")).lower()):
+            c_name = _validate_token_field(meta.get("name"), "cask name")
+            raw_note = meta.get("note")
+            if raw_note is not None and not isinstance(raw_note, str):
+                die(f"cask {c_name!r}: 'note' must be a string")
+            c_note = _sanitize_comment(raw_note or "")
+            note = f"  # [{stack}] {c_note}".rstrip() if c_note else f"  # [{stack}]"
+            lines.append(f'cask "{c_name}"{note}')
 
         lines.append("")
 
@@ -237,36 +481,76 @@ def cmd_project() -> int:
     fragments = load_fragments()
     claims = collect_claims(fragments)
     text = render_brewfile(fragments, claims)
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    prev = OUT_PATH.read_text(encoding="utf-8") if OUT_PATH.exists() else None
-    OUT_PATH.write_text(text, encoding="utf-8")
+    prev: str | None = None
+    try:
+        prev = _read_regular_text(OUT_PATH, allow_symlink=False)
+    except FileNotFoundError:
+        prev = None
+    except (OSError, UnicodeError, ValueError) as exc:
+        die(f"cannot read existing {OUT_PATH}: {exc}")
+    try:
+        _atomic_write_text(OUT_PATH, text)
+    except OSError as exc:
+        die(f"cannot write {OUT_PATH}: {exc}")
     status = "unchanged" if prev == text else ("updated" if prev is not None else "created")
+    try:
+        out_label = OUT_PATH.relative_to(REPO)
+    except ValueError:
+        out_label = OUT_PATH
     print(
-        f"merged-brewfile: {status} {OUT_PATH.relative_to(REPO)} "
+        f"merged-brewfile: {status} {out_label} "
         f"({len(claims['tap'])} taps, {len(claims['brew'])} formulae, "
         f"{len(claims['cask'])} casks)"
     )
     return 0
 
 
-def resolve_snapshot() -> Path:
-    import os
+def _expand_user_path(raw: str, label: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        die(f"invalid {label}: must not be empty")
+    if _has_control_chars(raw):
+        die(f"invalid {label}: must not contain control characters")
+    if raw.lstrip().startswith("~") and not raw.startswith("~"):
+        die(f"invalid {label}: leading whitespace before '~' is not allowed")
+    if raw.startswith("~"):
+        if raw == "~" or raw.startswith("~/"):
+            home_env = os.environ.get("HOME", "")
+            if not home_env.strip():
+                die(f"invalid {label}: HOME is unset or empty for '~' expansion")
+        try:
+            expanded = Path(raw).expanduser()
+        except (RuntimeError, ValueError, OSError) as exc:
+            die(f"invalid {label}: cannot expand path {raw!r}: {exc}")
+        if str(expanded).startswith("~"):
+            die(f"invalid {label}: unexpanded '~' path {raw!r}")
+        return expanded
+    return Path(raw)
 
+
+def resolve_snapshot() -> Path:
     override = os.environ.get("SITE_BREW_SNAPSHOT")
-    candidates = []
-    if override:
-        candidates.append(Path(override).expanduser())
-    home = Path.home()
+    candidates: list[Path] = []
+    if override is not None:
+        candidates.append(_expand_user_path(override, "SITE_BREW_SNAPSHOT"))
+    try:
+        home_env = os.environ.get("HOME", "")
+        if home_env.strip() and not _has_control_chars(home_env):
+            home = Path.home()
+            candidates.append(home / "system-state" / "Brewfile")
+    except (RuntimeError, ValueError, OSError):
+        pass
     candidates.extend(
         [
-            home / "system-state" / "Brewfile",
             Path("/opt/homebrew/var/system-state/Brewfile"),
             Path("/usr/local/var/system-state/Brewfile"),
         ]
     )
     for p in candidates:
-        if p.is_file():
-            return p
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
     die(
         "no live Brewfile snapshot found; looked for "
         + ", ".join(str(c) for c in candidates)
@@ -299,7 +583,10 @@ def cmd_diff(*, strict: bool) -> int:
     fragments = load_claims_and_project()
     claims = collect_claims(fragments)
     snap_path = resolve_snapshot()
-    snap_text = snap_path.read_text(encoding="utf-8")
+    try:
+        snap_text = _read_regular_text(snap_path, allow_symlink=True)
+    except (OSError, UnicodeError, ValueError) as exc:
+        die(f"cannot read snapshot {snap_path}: {exc}")
     live = parse_brewfile_tokens(snap_text)
 
     missing: list[str] = []
@@ -320,8 +607,9 @@ def cmd_diff(*, strict: bool) -> int:
                 present.append(f"  OK  {label} {meta['name']} [{meta['stack']}]")
             else:
                 missing.append(
-                    f"  MISSING  {label} {meta['name']} [{meta['stack']}] "
-                    f"— {meta.get('note') or meta['source']}"
+                    f"  MISSING  {label} {_sanitize_comment(meta['name'])} "
+                    f"[{_sanitize_comment(meta['stack'])}] "
+                    f"— {_sanitize_comment(meta.get('note') or meta['source'])}"
                 )
 
     # Live-only (informational): tokens in snapshot not in any claim
@@ -354,9 +642,9 @@ def cmd_diff(*, strict: bool) -> int:
         kind, name = m.group(1), m.group(2)
         candidates = {name, normalize_name(name)}
         if not (candidates & claimed_norm[kind]):
-            live_only.append(f"  live-only  {kind} {name}")
+            live_only.append(f"  live-only  {kind} {_sanitize_comment(name)}")
 
-    print(f"merged-brewfile: diff vs {snap_path}")
+    print(f"merged-brewfile: diff vs {_sanitize_comment(str(snap_path))}")
     print(f"merged-brewfile: claimed present on live: {len(present)}")
     print(f"merged-brewfile: claimed missing on live: {len(missing)}")
     print(f"merged-brewfile: live-only (unclaimed) lines: {len(live_only)}")
@@ -386,12 +674,14 @@ def load_claims_and_project() -> list[dict]:
     fragments = load_fragments()
     claims = collect_claims(fragments)
     text = render_brewfile(fragments, claims)
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_text(text, encoding="utf-8")
+    try:
+        _atomic_write_text(OUT_PATH, text)
+    except OSError as exc:
+        die(f"cannot write {OUT_PATH}: {exc}")
     return fragments
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
@@ -403,17 +693,19 @@ def main() -> int:
         action="store_true",
         help="with diff: exit 1 if any claimed package is missing from the live snapshot",
     )
-    args = parser.parse_args()
-
-    if args.command == "project":
-        return cmd_project()
-    if args.command == "diff":
+    try:
+        args = parser.parse_args(argv)
+        if args.command == "project":
+            return cmd_project()
+        if args.command == "diff":
+            return cmd_diff(strict=args.strict)
+        # both
+        rc = cmd_project()
+        if rc != 0:
+            return rc
         return cmd_diff(strict=args.strict)
-    # both
-    rc = cmd_project()
-    if rc != 0:
-        return rc
-    return cmd_diff(strict=args.strict)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
