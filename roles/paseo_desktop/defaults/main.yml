@@ -3,6 +3,8 @@
 # own daemon; this role only sets that daemon's config.json and publishes it on the tailnet. The Linux
 # hosts run the daemon from forgejo.mit.edu/djbclark/paseo-nix instead (docs/paseo.md).
 paseo_desktop_cli: /opt/homebrew/bin/paseo
+paseo_desktop_ade_checkout: "{{ ansible_facts.user_dir }}/src/djbclark-ade"
+paseo_desktop_ade_claude_accounts: []
 paseo_desktop_tailnet_hostname: bigmac.greyhound-sidemirror.ts.net
 paseo_desktop_app: /Applications/Paseo.app
 paseo_desktop_label: com.djbclark.paseo-desktop
