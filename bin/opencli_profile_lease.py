@@ -19,6 +19,7 @@ import argparse
 import errno
 import fcntl
 import json
+import math
 import os
 import subprocess
 import sys
@@ -65,7 +66,7 @@ def canonical_profile(name: str) -> str:
 
     try:
         data = json.loads(_browser_profiles_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return name
     aliases = data.get("aliases") if isinstance(data, dict) else None
     if not isinstance(aliases, dict):
@@ -100,7 +101,7 @@ def _read_metadata(fd: int) -> dict[str, Any]:
         raw = os.read(fd, 8192).decode("utf-8", errors="replace").strip()
         value = json.loads(raw) if raw else {}
         return value if isinstance(value, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -131,7 +132,15 @@ class ProfileLease:
         self.profile = _safe_metadata_text(canonical_profile(self.requested_profile), "profile")
         self.owner = _safe_metadata_text(owner, "owner")
         self.purpose = _safe_metadata_text(purpose, "purpose")
-        self.timeout = max(0.0, timeout)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("lock timeout must be a finite number")
+        try:
+            timeout_value = float(timeout)
+        except OverflowError as exc:
+            raise ValueError("lock timeout must be a finite number") from exc
+        if not math.isfinite(timeout_value):
+            raise ValueError("lock timeout must be a finite number")
+        self.timeout = max(0.0, timeout_value)
         self.path = _lease_path(self.profile, state_dir)
         self._fd: int | None = None
 
@@ -145,36 +154,46 @@ class ProfileLease:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(self.path, flags, 0o600)
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    os.close(fd)
-                    raise
-                if time.monotonic() >= deadline:
-                    owner = _read_busy_metadata(fd)
-                    os.close(fd)
-                    raise LeaseBusy(self.profile, owner, self.timeout) from exc
-                time.sleep(0.05)
-        metadata = {
-            "profile": self.profile,
-            "requested_profile": self.requested_profile,
-            "owner": self.owner,
-            "purpose": self.purpose,
-            "pid": os.getpid(),
-            "acquired_at": time.time(),
-        }
         try:
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if time.monotonic() >= deadline:
+                        owner = _read_busy_metadata(fd)
+                        raise LeaseBusy(self.profile, owner, self.timeout) from exc
+                    time.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            metadata = {
+                "profile": self.profile,
+                "requested_profile": self.requested_profile,
+                "owner": self.owner,
+                "purpose": self.purpose,
+                "pid": os.getpid(),
+                "acquired_at": time.time(),
+            }
+            encoded = json.dumps(metadata, sort_keys=True).encode("utf-8")
             os.ftruncate(fd, 0)
-            os.write(fd, json.dumps(metadata, sort_keys=True).encode("utf-8"))
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to profile lease metadata")
+                view = view[written:]
             os.fsync(fd)
             os.fchmod(fd, 0o600)
-        except OSError:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+        except BaseException:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
             raise
         self._fd = fd
         return self
@@ -263,6 +282,8 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError) as exc:
         print(f"opencli_profile_lease: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
