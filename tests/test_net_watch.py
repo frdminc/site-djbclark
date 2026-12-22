@@ -1595,7 +1595,6 @@ def test_curl_transport_failures_map_to_what_sent_then_dropped_expects(deco, tmp
 # ---------------------------------------------------------------- install copies the repo's plist
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent install uses launchctl")
 def test_install_copies_the_repo_plist_whose_program_is_this_sites_net_watch_tick(nw, tmp_path, monkeypatch):
     import plistlib
 
@@ -1603,12 +1602,17 @@ def test_install_copies_the_repo_plist_whose_program_is_this_sites_net_watch_tic
     monkeypatch.setattr(nw, "run", lambda argv, timeout, env=None: calls.append(list(argv)) or nw.Res(0))
     monkeypatch.setattr(nw, "cmd_warm", lambda a, cfg, deps: 0)
     monkeypatch.setattr(nw, "HOME", tmp_path / "home")
-    assert nw.main(["install"], cfg=C(nw)) == 0
+    old_umask = os.umask(0o077)
+    try:
+        assert nw.main(["install"], cfg=C(nw)) == 0
+    finally:
+        os.umask(old_umask)
     repo_plist = BIN.parent.parent / "macos" / "net-watch" / f"{nw.LABEL}.plist"
     dest = tmp_path / "home" / "Library/LaunchAgents" / f"{nw.LABEL}.plist"
     assert dest.read_bytes() == repo_plist.read_bytes()
     prog = plistlib.loads(dest.read_bytes())["ProgramArguments"]
-    assert prog[0].endswith(f"{BIN.parent.parent.name}/bin/net-watch-tick") and "tick" in prog[1:]
+    # The tracked plist targets the shared deployment checkout, not whichever worktree runs pytest.
+    assert Path(prog[0]).is_absolute() and prog[0].endswith("/site-public-djbclark/bin/net-watch-tick") and "tick" in prog[1:]
     assert [c[:2] for c in calls] == [["launchctl", "bootout"], ["launchctl", "bootstrap"]] and calls[1][3] == str(dest)
 
 
