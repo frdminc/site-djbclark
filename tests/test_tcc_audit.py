@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 import sys
 import tempfile
@@ -49,7 +50,7 @@ class TccAuditTest(unittest.TestCase):
     def run_audit(self, rows, existing, satisfied):
         """existing: paths that exist; satisfied: paths whose csreq check passes."""
         db = self.make_db(rows)
-        with mock.patch.object(tcc, "path_exists", lambda p: p in existing), \
+        with mock.patch.object(tcc, "path_exists", lambda p: p == db or p in existing), \
              mock.patch.object(tcc, "csreq_text", lambda b: "req" if b else None), \
              mock.patch.object(tcc, "satisfies", lambda p, r: p in satisfied), \
              mock.patch.object(tcc, "bundle_paths", lambda b: [p for p in existing if p.endswith(f"/{b}.app")]), \
@@ -97,7 +98,7 @@ class TccAuditTest(unittest.TestCase):
     def test_cleanup_script_handles_apostrophes(self):
         db = self.make_db([(FDA, "/it's/gone", 1, 2, b"x")])
         with mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
-             mock.patch.object(tcc, "path_exists", lambda p: False), \
+             mock.patch.object(tcc, "path_exists", lambda p: p == db), \
              mock.patch.object(tcc, "missing_expected", lambda rows: []):
             _, problems = tcc.gather([db])
         r = self.run_script(tcc.cleanup_script(problems, False, False))
@@ -123,10 +124,9 @@ class TccAuditTest(unittest.TestCase):
         marker = Path(tempfile.mkdtemp()) / "pwned"
         evil = f"/x/$(touch {marker})/`touch {marker}`/'q\"\ntouch {marker}\n#"
         db = self.make_db([(FDA, evil, 1, 2, b"x"), (FDA, "/keep", 1, 2, b"x")])
-        with mock.patch.object(tcc.os.path, "exists", lambda p: True), \
-             mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
+        with mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
              mock.patch.object(tcc, "satisfies", lambda p, r: p == "/keep"), \
-             mock.patch.object(tcc, "path_exists", lambda p: p == "/keep"), \
+             mock.patch.object(tcc, "path_exists", lambda p: p in (db, "/keep")), \
              mock.patch.object(tcc, "missing_expected", lambda rows: []):
             _, problems = tcc.gather([db])
         script = tcc.cleanup_script(problems, False, False)
@@ -143,7 +143,7 @@ class TccAuditTest(unittest.TestCase):
         con.commit(); con.close()
         rows_before = 2
         with mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
-             mock.patch.object(tcc, "path_exists", lambda p: False), \
+             mock.patch.object(tcc, "path_exists", lambda p: p == db), \
              mock.patch.object(tcc, "missing_expected", lambda rows: []):
             _, problems = tcc.gather([db])
         self.assertEqual(len(problems), rows_before)  # distinct keys, not collapsed
@@ -159,7 +159,7 @@ class TccAuditTest(unittest.TestCase):
     def test_row_changed_since_audit_is_not_deleted(self):
         db = self.make_db([(FDA, "/gone", 1, 2, b"x")])
         with mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
-             mock.patch.object(tcc, "path_exists", lambda p: False), \
+             mock.patch.object(tcc, "path_exists", lambda p: p == db), \
              mock.patch.object(tcc, "missing_expected", lambda rows: []):
             _, problems = tcc.gather([db])
         script = tcc.cleanup_script(problems, False, False)
@@ -179,7 +179,7 @@ class TccAuditTest(unittest.TestCase):
                     "BEGIN SELECT RAISE(ABORT,'no'); END")
         con.commit(); con.close()
         with mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
-             mock.patch.object(tcc, "path_exists", lambda p: False), \
+             mock.patch.object(tcc, "path_exists", lambda p: p == db), \
              mock.patch.object(tcc, "missing_expected", lambda rows: []):
             _, problems = tcc.gather([db])
         r = self.run_script(tcc.cleanup_script(problems, False, False))
@@ -222,7 +222,7 @@ class TccAuditTest(unittest.TestCase):
         db = self.make_db([(FDA, "/old/path", 1, 2, b"x"), (FDA, "/other/gone", 1, 2, b"x")])
         d = Path(tempfile.mkdtemp())
         with mock.patch.object(tcc, "csreq_text", lambda b: "req"), \
-             mock.patch.object(tcc, "path_exists", lambda p: False), \
+             mock.patch.object(tcc, "path_exists", lambda p: p == db), \
              mock.patch.object(tcc, "missing_expected", lambda rows: []), \
              mock.patch.object(tcc, "IGNORE_PATH", d / "ignore.json"), \
              mock.patch.object(tcc, "STATE_PATH", d / "state.json"):
@@ -250,13 +250,141 @@ class TccAuditTest(unittest.TestCase):
             self.assertEqual(tcc.classify(row)[0], "unknown")
 
     def test_unreadable_db_is_reported_not_silent(self):
+        db = self.make_db([])
         with mock.patch.object(tcc, "missing_expected", lambda rows: []):  # ignore the real expected.json
             _, problems = tcc.gather(["/nonexistent-dir/TCC.db"])  # missing db is skipped, not an error
             self.assertEqual(problems, {})
-            with mock.patch.object(tcc, "read_rows", side_effect=sqlite3.OperationalError("authorization denied")), \
-                 mock.patch.object(tcc.os.path, "exists", lambda p: True):
-                _, problems = tcc.gather(["/x/TCC.db"])
+            with mock.patch.object(tcc, "read_rows", side_effect=sqlite3.OperationalError("authorization denied")):
+                _, problems = tcc.gather([db])
         self.assertEqual([p["kind"] for p in problems.values()], ["health"])
+
+    def _make_expected(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        target = d / "tool"
+        target.write_text("#!/bin/sh\n")
+        expected = d / "expected.json"
+        expected.write_text(json.dumps([{"path": str(target), "services": ["SystemPolicyAllFiles"]}]))
+        return expected, str(target)
+
+    def test_missing_suppressed_when_system_db_unreadable(self):
+        import os
+
+        expected, _ = self._make_expected()
+        user_db = self.make_db([])
+
+        # 1. Real filesystem PermissionError on os.stat / os.lstat (no os.path.exists monkeypatch!).
+        if os.geteuid() != 0:
+            protected_root = Path(tempfile.mkdtemp())
+            protected_dir = protected_root / "com.apple.TCC"
+            protected_dir.mkdir(mode=0o700)
+            sys_db = str(protected_dir / "TCC.db")
+            sqlite3.connect(sys_db).close()
+            protected_dir.chmod(0o000)
+            self.addCleanup(lambda: (protected_dir.chmod(0o700), __import__("shutil").rmtree(protected_root, ignore_errors=True)))
+
+            with self.assertRaises(PermissionError):
+                os.stat(sys_db)
+            self.assertFalse(os.path.exists(sys_db))  # proves os.path.exists would have swallowed PermissionError
+
+            with mock.patch.object(tcc, "EXPECTED_PATH", expected):
+                _, problems = tcc.gather([sys_db, user_db])
+            self.assertIn(f"health|{sys_db}", problems)
+            self.assertFalse(any(k.startswith("missing|") for k in problems))
+            self.assertEqual([p["kind"] for p in problems.values()], ["health"])
+
+        # 2. SQLite authorization denied when DB file exists and is stat-able.
+        stat_ok_sys_db = self.make_db([])
+        orig_read_rows = tcc.read_rows
+
+        def fake_read_rows(db):
+            if db == stat_ok_sys_db:
+                raise sqlite3.OperationalError("authorization denied")
+            return orig_read_rows(db)
+
+        with mock.patch.object(tcc, "EXPECTED_PATH", expected), \
+             mock.patch.object(tcc, "read_rows", fake_read_rows):
+            _, problems = tcc.gather([stat_ok_sys_db, user_db])
+        self.assertIn(f"health|{stat_ok_sys_db}", problems)
+        self.assertFalse(any(k.startswith("missing|") for k in problems))
+        self.assertEqual([p["kind"] for p in problems.values()], ["health"])
+
+    def test_missing_reported_when_all_dbs_readable(self):
+        expected, target = self._make_expected()
+        db = self.make_db([])
+        with mock.patch.object(tcc, "EXPECTED_PATH", expected):
+            _, problems = tcc.gather([db])
+        key = f"missing|SystemPolicyAllFiles|{target}"
+        self.assertIn(key, problems)
+        self.assertEqual(problems[key]["kind"], "missing")
+        self.assertFalse(any(k.startswith("health|") for k in problems))
+
+    def test_transient_unreadable_db_does_not_evict_known_missing_grants(self):
+        import contextlib
+        import io
+
+        expected, target = self._make_expected()
+        sys_db = self.make_db([])
+        user_db = self.make_db([])
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        state_file = d / "state.json"
+        ignore_file = d / "ignore.json"
+        missing_key = f"missing|SystemPolicyAllFiles|{target}"
+        health_key = f"health|{sys_db}"
+        orig_read_rows = tcc.read_rows
+        unreadable_now = False
+
+        def maybe_fail_read(db):
+            if unreadable_now and db == sys_db:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_read_rows(db)
+
+        def run_cron(*extra):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                tcc.main(["--db", sys_db, "--db", user_db, *extra])
+            return buf.getvalue()
+
+        with mock.patch.object(tcc, "EXPECTED_PATH", expected), \
+             mock.patch.object(tcc, "STATE_PATH", state_file), \
+             mock.patch.object(tcc, "IGNORE_PATH", ignore_file), \
+             mock.patch.object(tcc, "read_rows", maybe_fail_read):
+            # Tick 1: both DBs readable -> missing grant alerts once and enters state["known"].
+            out1 = run_cron()
+            self.assertIn("1 new problem(s)", out1)
+            self.assertIn(target, out1)
+            self.assertIn(missing_key, json.loads(state_file.read_text())["known"])
+
+            # Tick 2: sys_db transiently unreadable -> health alerts, missing|* stays in state["known"].
+            unreadable_now = True
+            out2 = run_cron()
+            self.assertIn("1 new problem(s)", out2)
+            self.assertIn("TCC database unreadable", out2)
+            known2 = json.loads(state_file.read_text())["known"]
+            self.assertIn(health_key, known2)
+            self.assertIn(missing_key, known2)
+
+            # Even if health is acknowledged, an unreadable tick still does not evict missing|*.
+            run_cron("--ack", "health")
+            self.assertEqual(run_cron(), "")
+            self.assertIn(missing_key, json.loads(state_file.read_text())["known"])
+
+            # Tick 3: sys_db readable again -> no duplicate re-alert storm for pre-existing missing grant.
+            unreadable_now = False
+            out3 = run_cron()
+            self.assertEqual(out3, "")
+            known3 = json.loads(state_file.read_text())["known"]
+            self.assertIn(missing_key, known3)
+            self.assertNotIn(health_key, known3)
+
+            # Tick 4: grant is actually added -> missing|* is genuinely resolved and evicted.
+            con = sqlite3.connect(user_db)
+            con.execute("INSERT INTO access VALUES (?,?,?,?,?,7,'UNUSED')", (FDA, target, 1, 2, None))
+            con.commit()
+            con.close()
+            self.assertEqual(run_cron(), "")
+            self.assertNotIn(missing_key, json.loads(state_file.read_text())["known"])
 
 
 if __name__ == "__main__":
