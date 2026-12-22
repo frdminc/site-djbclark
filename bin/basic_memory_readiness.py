@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -46,16 +47,23 @@ RECENT_THRESHOLD = 8
 
 def git_recent(root: Path, days: int) -> int:
     """Markdown files touched in the last `days`, via git so edits count."""
+    if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+        return 0
     try:
         out = subprocess.run(
             ["git", "-C", str(root), "log", f"--since={days}.days", "--name-only",
              "--pretty=format:", "--", "."],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, timeout=30,
         )
-        if out.returncode != 0:
+        if out.returncode != 0 or out.stdout is None:
             return 0
-        return len({l for l in out.stdout.split() if l.endswith(".md")})
-    except (OSError, subprocess.SubprocessError):
+        return len({
+            path
+            for line in out.stdout.splitlines()
+            if (path := line.strip()) and path.endswith(".md")
+        })
+    except (OSError, subprocess.SubprocessError, ValueError):
         return 0
 
 
@@ -65,15 +73,36 @@ def survey() -> dict[str, Any]:
     recent = 0
     per_root = {}
     for root in DOC_ROOTS:
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
             continue
-        docs = [p for p in root.rglob("*.md") if p.is_file()]
-        size = sum(p.stat().st_size for p in docs)
-        files += len(docs)
+        root_files = 0
+        size = 0
+        try:
+            for dirpath, _dirnames, filenames in os.walk(
+                root, onerror=lambda _exc: None, followlinks=False
+            ):
+                base = Path(dirpath)
+                for name in filenames:
+                    if not name.endswith(".md"):
+                        continue
+                    try:
+                        st = (base / name).lstat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    root_files += 1
+                    size += st.st_size
+        except OSError:
+            pass
+        files += root_files
         total += size
         r = git_recent(root, RECENT_DAYS)
         recent += r
-        per_root[str(root)] = {"files": len(docs), "bytes": size, "recent": r}
+        per_root[str(root)] = {"files": root_files, "bytes": size, "recent": r}
     return {"files": files, "bytes": total, "recent": recent, "roots": per_root}
 
 
@@ -93,29 +122,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--force-notify", action="store_true",
                         help="print the notification regardless (for testing delivery)")
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+        s = survey()
+        ready, why = verdict(s)
+        if args.json:
+            print(json.dumps({**s, "ready": ready, "why": why}, indent=2, ensure_ascii=True))
+            return 10 if ready else 0
 
-    s = survey()
-    ready, why = verdict(s)
-    if args.json:
-        print(json.dumps({**s, "ready": ready, "why": why}, indent=2))
-        return 10 if ready else 0
-
-    if ready or args.force_notify:
-        print(
-            "📚 Time to install Basic Memory — the curated memory layer has outgrown "
-            f"reading pointers. Trigger: {why or 'forced'}.\n"
-            "   brew-free install:  uv tool install basic-memory\n"
-            "   then register MCP:  claude mcp add --scope user basic-memory -- uvx basic-memory mcp\n"
-            "   Rationale and the comparison against Link: "
-            "~/src/djbclark-ade/docs/ai-memory-landscape.md"
-        )
-        return 10
-    print(f"Basic Memory not needed yet — {s['files']} pages, {s['bytes'] // 1024}KB, "
-          f"{s['recent']} changed in {RECENT_DAYS}d "
-          f"(thresholds {FILE_THRESHOLD} / {BYTES_THRESHOLD // 1024}KB / {RECENT_THRESHOLD}).")
-    return 0
+        if ready or args.force_notify:
+            print(
+                "📚 Time to install Basic Memory — the curated memory layer has outgrown "
+                f"reading pointers. Trigger: {why or 'forced'}.\n"
+                "   brew-free install:  uv tool install basic-memory\n"
+                "   then register MCP:  claude mcp add --scope user basic-memory -- uvx basic-memory mcp\n"
+                "   Rationale and the comparison against Link: "
+                "~/src/djbclark-ade/docs/ai-memory-landscape.md"
+            )
+            return 10
+        print(f"Basic Memory not needed yet — {s['files']} pages, {s['bytes'] // 1024}KB, "
+              f"{s['recent']} changed in {RECENT_DAYS}d "
+              f"(thresholds {FILE_THRESHOLD} / {BYTES_THRESHOLD // 1024}KB / {RECENT_THRESHOLD}).")
+        return 0
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
