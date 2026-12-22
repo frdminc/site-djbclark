@@ -24,8 +24,10 @@ import argparse
 import base64
 import hashlib
 import json
+import signal
 import sqlite3
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,8 +39,22 @@ from s1_evidence import EvidenceStore, SourceMutated, now_iso
 
 PRODUCER = "crush"
 ADAPTER_VERSION = "crush-sqlite-1"
+DEFAULT_CHECKPOINT_EVERY = 200
+SIGTERM_EXIT_CODE = 128 + int(signal.SIGTERM)
 REGISTRY_ROOT = Path.home() / ".local" / "share"
 GLOBAL_DB = Path.home() / ".config" / "crush" / ".crush" / "crush.db"
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
+
+
 ALLOWED_TABLES = frozenset(
     {
         "sessions",
@@ -458,7 +474,11 @@ def _scan_database(
     *,
     batch: str,
     dry_run: bool,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(checkpoint_every, bool) or checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     result: dict[str, Any] = {
         "files": 0,
         "tables": 0,
@@ -472,6 +492,9 @@ def _scan_database(
         "event_kinds": {},
         "failed": 0,
     }
+    if should_stop is not None and should_stop():
+        result["interrupted"] = True
+        return result
     try:
         connection = open_source(source)
     except (sqlite3.Error, OSError, PermissionError):
@@ -481,16 +504,25 @@ def _scan_database(
             "Crush database missing, locked, corrupt, or outside the path allow-list; retry next scan",
             dry_run=dry_run,
         )
+        if should_stop is not None and should_stop():
+            result["interrupted"] = True
         return result
 
-    result["files"] = 1
+    interrupted = False
     try:
+        if should_stop is not None and should_stop():
+            interrupted = True
+            return result
+        result["files"] = 1
         present = {
             str(row[0])
             for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             )
         }
+        if should_stop is not None and should_stop():
+            interrupted = True
+            return result
         absent = sorted(REQUIRED_TABLES - present)
         if absent:
             result["gaps"] += _record_gap(
@@ -500,7 +532,57 @@ def _scan_database(
                 from_locator=",".join(absent),
                 dry_run=dry_run,
             )
+        cp_uri = ""
+        table_fingerprint: dict[str, Any] = {}
+        table_count = 0
+        unsaved = 0
+        last_committed_index = 0
+        last_row_hash = ""
+        table_incomplete = False
+        table_checkpointed_complete = False
+
+        def flush_checkpoint(*, complete: bool = False) -> None:
+            nonlocal unsaved, table_checkpointed_complete
+            if dry_run or table_incomplete:
+                return
+            if complete:
+                if table_checkpointed_complete:
+                    return
+                store.set_checkpoint(
+                    PRODUCER,
+                    cp_uri,
+                    source_fingerprint=json.dumps(
+                        table_fingerprint, sort_keys=True, separators=(",", ":")
+                    ),
+                    committed_locator=f"count={table_count}",
+                    adapter_version=ADAPTER_VERSION,
+                )
+                unsaved = 0
+                table_checkpointed_complete = True
+                return
+            if unsaved <= 0 or last_committed_index <= 0:
+                return
+            partial_fingerprint = {
+                "count": last_committed_index,
+                "partial": True,
+                "row_sha256": last_row_hash,
+                "total": table_count,
+            }
+            store.set_checkpoint(
+                PRODUCER,
+                cp_uri,
+                source_fingerprint=json.dumps(
+                    partial_fingerprint, sort_keys=True, separators=(",", ":")
+                ),
+                committed_locator=f"partial={last_committed_index}/{table_count}",
+                adapter_version=ADAPTER_VERSION,
+            )
+            unsaved = 0
+
         for table in sorted(present):
+            if should_stop is not None and should_stop():
+                interrupted = True
+                break
             info = table_info(connection, table)
             columns = [str(row[1]) for row in info]
             if table not in ALLOWED_TABLES or _table_is_sensitive(table, columns):
@@ -523,12 +605,8 @@ def _scan_database(
                 )
                 continue
 
-            result["tables"] += 1
-            previous = (
-                None
-                if dry_run
-                else store.checkpoint(PRODUCER, _checkpoint_uri(source, table))
-            )
+            cp_uri = _checkpoint_uri(source, table)
+            previous = None if dry_run else store.checkpoint(PRODUCER, cp_uri)
             old_fingerprint: dict[str, Any] = {}
             if previous is not None:
                 try:
@@ -543,13 +621,27 @@ def _scan_database(
             digest = hashlib.sha256()
             count = 0
             rows: list[tuple[str, bytes]] = []
+            table_counted = False
+            if should_stop is not None and should_stop():
+                interrupted = True
+                break
             for row in connection.execute(statement):
+                if should_stop is not None and should_stop():
+                    interrupted = True
+                    break
+                if not table_counted:
+                    result["tables"] += 1
+                    table_counted = True
                 count += 1
                 result["read"] += 1
                 canonical = canonical_row_bytes(table, columns, row)
                 row_hash = hashlib.sha256(canonical).hexdigest()
                 digest.update(bytes.fromhex(row_hash))
                 rows.append((_primary_key(row, primary_keys), canonical))
+            if interrupted:
+                break
+            if not table_counted:
+                result["tables"] += 1
 
             fingerprint = {
                 "count": count,
@@ -559,6 +651,10 @@ def _scan_database(
             if unchanged:
                 result["skipped"] += count
                 continue
+
+            if should_stop is not None and should_stop():
+                interrupted = True
+                break
 
             if old_fingerprint and count < int(old_fingerprint.get("count", 0)):
                 result["gaps"] += _record_gap(
@@ -570,9 +666,20 @@ def _scan_database(
                     dry_run=dry_run,
                 )
 
+            table_fingerprint = fingerprint
+            table_count = count
+            unsaved = 0
+            last_committed_index = 0
+            last_row_hash = ""
+            table_incomplete = False
+            table_checkpointed_complete = False
+
             # The first pass hashes every row cheaply into the table fingerprint.
             # Only a changed table needs row payloads for envelope emission.
-            for primary_key, canonical in rows:
+            for row_index, (primary_key, canonical) in enumerate(rows, start=1):
+                if should_stop is not None and should_stop():
+                    interrupted = True
+                    break
                 row_hash = hashlib.sha256(canonical).hexdigest()
                 locator = (
                     f"project:{quote(str(source.project_path), safe='/')}"
@@ -604,6 +711,7 @@ def _scan_database(
                     params,
                 ).fetchone()
                 if live_row is None:
+                    table_incomplete = True
                     result["gaps"] += _record_gap(
                         store,
                         source.source_uri,
@@ -614,6 +722,7 @@ def _scan_database(
                     continue
                 current = canonical_row_bytes(table, columns, live_row)
                 if current != canonical:
+                    table_incomplete = True
                     result["gaps"] += _record_gap(
                         store,
                         source.source_uri,
@@ -637,6 +746,7 @@ def _scan_database(
                         dry_run=dry_run,
                     )
                 except SourceMutated:
+                    table_incomplete = True
                     result["gaps"] += _record_gap(
                         store,
                         source.source_uri,
@@ -650,18 +760,20 @@ def _scan_database(
                 if created:
                     _, _, kind = _event_fields(table, live_row)
                     result["event_kinds"][kind] = result["event_kinds"].get(kind, 0) + 1
+                if not dry_run and not table_incomplete:
+                    last_committed_index = row_index
+                    last_row_hash = row_hash
+                    unsaved += 1
+                    if checkpoint_every > 0 and unsaved >= checkpoint_every:
+                        flush_checkpoint(complete=(row_index == count))
 
-            if not dry_run:
-                store.set_checkpoint(
-                    PRODUCER,
-                    _checkpoint_uri(source, table),
-                    source_fingerprint=json.dumps(
-                        fingerprint, sort_keys=True, separators=(",", ":")
-                    ),
-                    committed_locator=f"count={count}",
-                    adapter_version=ADAPTER_VERSION,
-                )
-        if not source.db_path.is_file():
+            if not interrupted and not table_incomplete:
+                flush_checkpoint(complete=True)
+            else:
+                flush_checkpoint(complete=False)
+            if interrupted:
+                break
+        if not interrupted and not source.db_path.is_file():
             result["gaps"] += _record_gap(
                 store,
                 source.source_uri,
@@ -677,6 +789,8 @@ def _scan_database(
         )
     finally:
         connection.close()
+        if interrupted:
+            result["interrupted"] = True
     return result
 
 
@@ -688,8 +802,12 @@ def scan(
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Capture rows from registered per-project DBs and the optional global DB."""
+    if isinstance(checkpoint_every, bool) or checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     totals: dict[str, Any] = {
         "files": 0,
         "tables": 0,
@@ -703,14 +821,28 @@ def scan(
         "event_kinds": {},
         "failed": 0,
     }
+    if should_stop is not None and should_stop():
+        totals["interrupted"] = True
+        return totals
     sources, missing = discover_sources(
         registry_paths=registry_paths, global_db=global_db
     )
     if limit is not None:
         sources = sources[: max(0, limit)]
     batch = batch or f"{PRODUCER}:{now_iso()}"
+    interrupted = False
     for source in sources:
-        current = _scan_database(store, source, batch=batch, dry_run=dry_run)
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
+        current = _scan_database(
+            store,
+            source,
+            batch=batch,
+            dry_run=dry_run,
+            checkpoint_every=checkpoint_every,
+            should_stop=should_stop,
+        )
         for key in (
             "files",
             "tables",
@@ -728,8 +860,14 @@ def scan(
         for kind, count in current["event_kinds"].items():
             totals["event_kinds"][kind] = totals["event_kinds"].get(kind, 0) + count
         totals["failed"] += current["failed"]
+        if current.get("interrupted"):
+            interrupted = True
+            break
 
-    if limit is None:
+    if not interrupted and should_stop is not None and should_stop():
+        interrupted = True
+
+    if not interrupted and limit is None:
         for project in missing:
             uri = source_uri(project / ".crush" / "crush.db")
             totals["gaps"] += _record_gap(
@@ -763,6 +901,8 @@ def scan(
                     base_uri,
                     "previously checkpointed Crush database is no longer registered or present",
                 )
+    if interrupted:
+        totals["interrupted"] = True
     return totals
 
 
@@ -792,6 +932,15 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=None, help="maximum source databases"
     )
     command.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed rows "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of table only)"
+        ),
+    )
+    command.add_argument(
         "--registry", action="append", default=None, help="projects.json (repeatable)"
     )
     command.add_argument(
@@ -803,8 +952,17 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
     try:
+        store = EvidenceStore(**kwargs)
         result = scan(
             store,
             registry_paths=[Path(path).expanduser() for path in args.registry]
@@ -813,11 +971,24 @@ def main(argv: list[str] | None = None) -> int:
             global_db=None if args.no_global else GLOBAL_DB,
             dry_run=args.dry_run,
             limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
         )
-        print(json.dumps({"dry_run": int(args.dry_run), **result}, sort_keys=True))
-        return 1 if result["failed"] else 0
+        interrupted = bool(result.get("interrupted") or stop_requested)
+        if interrupted:
+            result["interrupted"] = True
+        print(
+            json.dumps({"dry_run": int(args.dry_run), **result}, sort_keys=True),
+            flush=True,
+        )
+        return SIGTERM_EXIT_CODE if interrupted else (1 if result["failed"] else 0)
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":
