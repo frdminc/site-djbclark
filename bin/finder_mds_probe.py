@@ -19,10 +19,13 @@ when top could not be run or parsed. Usage: finder_mds_probe.py [--finder PCT]
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 
 EX_TEMPFAIL = 75
+_MAX_SAMPLES = 100
+_MAX_INTERVAL = 300
 
 
 def parse_top(text: str) -> list[dict[str, float]]:
@@ -36,14 +39,25 @@ def parse_top(text: str) -> list[dict[str, float]]:
             current = {}
             samples.append(current)
             continue
-        if current is None or len(words) < 3 or not words[0].isdigit():
+        # Allow PID 0 (macOS kernel_task) while rejecting non-ASCII or signed digits.
+        if (
+            current is None
+            or len(words) < 3
+            or not (words[0].isascii() and words[0].isdigit())
+        ):
             continue
         try:
             cpu = float(words[-1])
         except ValueError:
             continue
+        if not math.isfinite(cpu) or cpu < 0.0:
+            continue
+        cpu = 0.0 if cpu == 0.0 else cpu
         name = " ".join(words[1:-1])
-        current[name] = current.get(name, 0.0) + cpu
+        total = current.get(name, 0.0) + cpu
+        if not math.isfinite(total):
+            continue
+        current[name] = total
     return samples
 
 
@@ -51,6 +65,8 @@ def averages(samples: list[dict[str, float]], names: tuple[str, ...]) -> dict[st
     """Mean CPU per name over every sample after the first (all of them when
     only one was taken); a name absent from a sample counts as 0."""
     used = samples[1:] or samples
+    if not used:
+        return {n: 0.0 for n in names}
     return {n: sum(s.get(n, 0.0) for s in used) / len(used) for n in names}
 
 
@@ -65,24 +81,62 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mds", type=float, default=20.0)
     ap.add_argument("--samples", type=int, default=3)
     ap.add_argument("--interval", type=int, default=6)
-    a = ap.parse_args(argv)
-    cmd = ["/usr/bin/top", "-l", str(a.samples), "-s", str(a.interval),
-           "-n", "30", "-o", "cpu", "-stats", "pid,command,cpu"]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=a.samples * (a.interval + 10)).stdout
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print(f"top failed: {e}")
-        return EX_TEMPFAIL
-    samples = parse_top(out)
-    if len(samples) < a.samples:
-        print(f"top gave {len(samples)} of {a.samples} samples")
-        return EX_TEMPFAIL
-    pinned, text = verdict(averages(samples, ("Finder", "mds")), a.finder, a.mds)
-    window = (len(samples) - 1) * a.interval
-    print(f"{'PINNED' if pinned else 'ok'}: {text} over ~{window} s")
-    return 1 if pinned else 0
+        a = ap.parse_args(argv)
+        if not math.isfinite(a.finder) or a.finder < 0.0:
+            ap.error("--finder must be a finite non-negative number")
+        if not math.isfinite(a.mds) or a.mds < 0.0:
+            ap.error("--mds must be a finite non-negative number")
+        if not 1 <= a.samples <= _MAX_SAMPLES:
+            ap.error(f"--samples must be an integer between 1 and {_MAX_SAMPLES}")
+        if not 1 <= a.interval <= _MAX_INTERVAL:
+            ap.error(f"--interval must be an integer between 1 and {_MAX_INTERVAL}")
+        finder = 0.0 if a.finder == 0.0 else a.finder
+        mds = 0.0 if a.mds == 0.0 else a.mds
+        cmd = [
+            "/usr/bin/top",
+            "-l",
+            str(a.samples),
+            "-s",
+            str(a.interval),
+            "-n",
+            "30",
+            "-o",
+            "cpu",
+            "-stats",
+            "pid,command,cpu",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=a.samples * (a.interval + 10),
+            )
+        except (OSError, subprocess.SubprocessError, ValueError, OverflowError) as e:
+            print(f"top failed: {type(e).__name__}", file=sys.stderr)
+            return EX_TEMPFAIL
+        if proc.returncode != 0:
+            print(f"top exited with status {proc.returncode}", file=sys.stderr)
+            return EX_TEMPFAIL
+        out = proc.stdout if isinstance(proc.stdout, str) else ""
+        samples = parse_top(out)
+        if len(samples) < a.samples:
+            print(f"top gave {len(samples)} of {a.samples} samples")
+            return EX_TEMPFAIL
+        pinned, text = verdict(averages(samples, ("Finder", "mds")), finder, mds)
+        window = (len(samples) - 1) * a.interval
+        print(f"{'PINNED' if pinned else 'ok'}: {text} over ~{window} s")
+        return 1 if pinned else 0
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
