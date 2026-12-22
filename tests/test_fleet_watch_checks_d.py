@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import stat
 import subprocess
@@ -359,3 +360,393 @@ def test_repeated_budget_exhaustion_still_delivers_deferred_alert(tmp_path: Path
     pings = hermes_log.read_text(encoding="utf-8").splitlines()
     assert len(pings) == 1
     assert "checks.d: 10-hang.sh failed 1x (timeout)" in pings[0]
+
+
+def _read_state(state_dir: Path) -> dict:
+    return json.loads((state_dir / "checks-d-state.json").read_text(encoding="utf-8"))["scripts"]
+
+
+def test_exit_2_uncheckable_does_not_alert_and_escalates_once(tmp_path: Path):
+    """Issue #335: exit 2 is reported as uncheckable, does not send a finding alert, and escalates once at 3x."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+    mode_file = tmp_path / "mode"
+    mode_file.write_text("2", encoding="utf-8")
+
+    _make_script(
+        checks_dir / "10-probe.sh",
+        f'm=$(cat {str(mode_file)!r})\nif [[ "$m" == "2" ]]; then echo "SECRET_UNCHECK_XYZ" >&2; exit 2; fi\nexit "$m"',
+        mode=0o700,
+    )
+    env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "1",
+    }
+
+    # Pass 1 (scheduled): visible as uncheckable + summary, no raw output, no finding alert, exit 0.
+    r1 = _run(["--state-dir", str(state_dir), "--scheduled"], env=env)
+    assert r1.returncode == 0, r1.stderr
+    assert "checks.d: 10-probe.sh uncheckable" in r1.stderr
+    assert "SECRET_UNCHECK_XYZ" not in r1.stderr
+    assert "checks.d: summary: 0 ok, 1 uncheckable, 0 failed (uncheckable: 10-probe.sh)" in r1.stderr
+    assert not hermes_log.exists()
+    s1 = _read_state(state_dir)["10-probe.sh"]
+    assert s1["last_status"] == "uncheckable"
+    assert s1["failures"] == 0
+    assert s1["alerted"] is False
+    assert s1["uncheckable_streak"] == 1
+    assert s1["uncheckable_alerted"] is False
+
+    # Pass 2 (manual --show-output): surfaces sanitized detail, still exit 0 and no alert.
+    r2 = _run(["--state-dir", str(state_dir), "run", "--show-output"], env=env)
+    assert r2.returncode == 0, r2.stderr
+    assert "checks.d: 10-probe.sh uncheckable: SECRET_UNCHECK_XYZ" in r2.stderr
+    assert "checks.d: summary: 0 ok, 1 uncheckable, 0 failed (uncheckable: 10-probe.sh)" in r2.stderr
+    assert not hermes_log.exists()
+    assert _read_state(state_dir)["10-probe.sh"]["uncheckable_streak"] == 2
+
+    # Pass 3 (scheduled): 3rd consecutive uncheckable escalates once and exits 1.
+    r3 = _run(["--state-dir", str(state_dir), "--scheduled"], env=env)
+    assert r3.returncode == 1
+    assert "SECRET_UNCHECK_XYZ" not in r3.stderr
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 1
+    assert "checks.d: 10-probe.sh uncheckable 3x" in pings[0]
+    assert "SECRET_UNCHECK_XYZ" not in pings[0]
+    s3 = _read_state(state_dir)["10-probe.sh"]
+    assert s3["failures"] == 0
+    assert s3["alerted"] is False
+    assert s3["uncheckable_streak"] == 3
+    assert s3["uncheckable_alerted"] is True
+
+    # Pass 4 (scheduled): stays escalated without duplicate alert.
+    r4 = _run(["--state-dir", str(state_dir), "--scheduled"], env=env)
+    assert r4.returncode == 1
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert _read_state(state_dir)["10-probe.sh"]["uncheckable_streak"] == 4
+
+    # Pass 5 (exit 0): clears uncheckable escalation with a recovery ping.
+    mode_file.write_text("0", encoding="utf-8")
+    r5 = _run(["--state-dir", str(state_dir), "--scheduled"], env=env)
+    assert r5.returncode == 0, r5.stderr
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 2
+    assert "checks.d: 10-probe.sh recovered (was uncheckable)" in pings[1]
+    s5 = _read_state(state_dir)["10-probe.sh"]
+    assert s5["last_status"] == "ok"
+    assert s5["failures"] == 0
+    assert s5["alerted"] is False
+    assert s5["uncheckable_streak"] == 0
+    assert s5["uncheckable_alerted"] is False
+
+    # Brief uncheckable (1x) followed by exit 0 emits no recovery ping.
+    mode_file.write_text("2", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    mode_file.write_text("0", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 2
+    assert _read_state(state_dir)["10-probe.sh"]["uncheckable_streak"] == 0
+
+
+def test_exit_2_preserves_failure_counts_and_recovery_state(tmp_path: Path):
+    """Transitions across failure <-> uncheckable <-> recovery hold failure counts and alerted state."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+    mode_file = tmp_path / "mode"
+
+    _make_script(
+        checks_dir / "10-flaky.sh",
+        f'exit "$(cat {str(mode_file)!r})"',
+        mode=0o700,
+    )
+    env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "2",
+    }
+
+    # Unalerted failure (1/2) -> uncheckable holds failures=1, returns 1, sends no alert.
+    mode_file.write_text("7", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert not hermes_log.exists()
+
+    mode_file.write_text("2", encoding="utf-8")
+    r_hold = _run(["--state-dir", str(state_dir), "--scheduled"], env=env)
+    assert r_hold.returncode == 1
+    assert "10-flaky.sh uncheckable" in r_hold.stderr
+    assert not hermes_log.exists()
+    s_hold = _read_state(state_dir)["10-flaky.sh"]
+    assert s_hold["failures"] == 1
+    assert s_hold["alerted"] is False
+    assert s_hold["last_status"] == "uncheckable"
+    assert s_hold["last_failure_status"] == "exit 7"
+    assert s_hold["uncheckable_streak"] == 1
+
+    # Next finding (exit 1) advances preserved count 1 -> 2, triggers finding alert, clears uncheckable streak.
+    mode_file.write_text("1", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 1
+    assert "checks.d: 10-flaky.sh failed 2x (exit 1)" in pings[0]
+    s_fail = _read_state(state_dir)["10-flaky.sh"]
+    assert s_fail["failures"] == 2
+    assert s_fail["alerted"] is True
+    assert s_fail["uncheckable_streak"] == 0
+    assert s_fail["uncheckable_alerted"] is False
+
+    # Alerted failure -> uncheckable preserves alerted=True and failures=2 without duplicate alert or recovery.
+    mode_file.write_text("2", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 1
+    s_alerted_hold = _read_state(state_dir)["10-flaky.sh"]
+    assert s_alerted_hold["failures"] == 2
+    assert s_alerted_hold["alerted"] is True
+    assert s_alerted_hold["last_status"] == "uncheckable"
+
+    # Recovery after uncheckable still fires because alerted=True was preserved.
+    mode_file.write_text("0", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 2
+    assert "checks.d: 10-flaky.sh recovered" in pings[1]
+    assert "(was uncheckable)" not in pings[1]
+    s_rec = _read_state(state_dir)["10-flaky.sh"]
+    assert s_rec["failures"] == 0
+    assert s_rec["alerted"] is False
+    assert "last_failure_status" not in s_rec
+
+    # Alerted failure -> 3x uncheckable -> exit 0 sends a single recovery ping and clears both flags.
+    mode_file.write_text("1", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 3
+
+    mode_file.write_text("2", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 3
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 4
+    assert "checks.d: 10-flaky.sh uncheckable 3x" in pings[3]
+
+    mode_file.write_text("0", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 5
+    assert "checks.d: 10-flaky.sh recovered" in pings[4]
+    s_both = _read_state(state_dir)["10-flaky.sh"]
+    assert s_both["failures"] == 0
+    assert s_both["alerted"] is False
+    assert s_both["uncheckable_streak"] == 0
+    assert s_both["uncheckable_alerted"] is False
+
+
+def test_exit_2_mixed_results_and_other_exit_codes(tmp_path: Path):
+    """Mixed pass with exit 0, exit 2, exit 1, exit 3, and skipped preserves per-status handling and summary."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+
+    _make_script(checks_dir / "10-ok.sh", "exit 0", mode=0o700)
+    _make_script(checks_dir / "20-uncheckable.sh", "exit 2", mode=0o700)
+    _make_script(checks_dir / "30-exit1.sh", "exit 1", mode=0o700)
+    _make_script(checks_dir / "40-exit3.sh", "exit 3", mode=0o700)
+    _make_script(checks_dir / "50-nonexec.sh", "exit 0", mode=0o600)
+
+    env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "1",
+    }
+    r = _run(["--state-dir", str(state_dir), "run"], env=env)
+    assert r.returncode == 1
+    assert "ok\t10-ok.sh" in r.stdout
+    assert "checks.d: 20-uncheckable.sh uncheckable" in r.stderr
+    assert "checks.d: 30-exit1.sh exit 1" in r.stderr
+    assert "checks.d: 40-exit3.sh exit 3" in r.stderr
+    assert "checks.d: skip 50-nonexec.sh" in r.stderr
+    assert "checks.d: summary: 1 ok, 1 uncheckable, 2 failed, 1 skipped (uncheckable: 20-uncheckable.sh)" in r.stderr
+
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 2
+    assert any("30-exit1.sh failed 1x (exit 1)" in p for p in pings)
+    assert any("40-exit3.sh failed 1x (exit 3)" in p for p in pings)
+
+    # Clean + uncheckable only returns 0 while keeping summary visible.
+    clean_mix = tmp_path / "clean-mix"
+    clean_mix.mkdir(mode=0o700)
+    state2, checks2 = _setup_state(clean_mix)
+    _make_script(checks2 / "10-ok.sh", "exit 0", mode=0o700)
+    _make_script(checks2 / "20-uncheckable.sh", "exit 2", mode=0o700)
+    r_clean = _run(["--state-dir", str(state2), "run"], env=env)
+    assert r_clean.returncode == 0, r_clean.stderr
+    assert "ok\t10-ok.sh" in r_clean.stdout
+    assert "checks.d: summary: 1 ok, 1 uncheckable, 0 failed (uncheckable: 20-uncheckable.sh)" in r_clean.stderr
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_exit_2_legacy_state_and_deferred_alerts_preserved(tmp_path: Path):
+    """Legacy v1 state entries load cleanly and deferred failure/uncheckable alerts preserve accurate labels."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+    _make_script(checks_dir / "10-legacy.sh", "exit 2", mode=0o700)
+
+    state_file = state_dir / "checks-d-state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "scripts": {
+                    "10-legacy.sh": {"failures": 1, "alerted": False, "last_status": "exit 9"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    state_file.chmod(0o600)
+
+    no_hermes_env = {
+        "HERMES_BIN": str(tmp_path / "missing-hermes"),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "1",
+    }
+    # Pass 1: hermes unavailable, script exits 2 -> preserves last_failure_status="exit 9".
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=no_hermes_env).returncode == 1
+    s1 = _read_state(state_dir)["10-legacy.sh"]
+    assert s1["failures"] == 1
+    assert s1["alerted"] is False
+    assert s1["last_status"] == "uncheckable"
+    assert s1["last_failure_status"] == "exit 9"
+    assert s1["uncheckable_streak"] == 1
+
+    # Pass 2: hermes returns -> deferred failure alert uses "exit 9", never "uncheckable".
+    hermes_env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "1",
+    }
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=hermes_env).returncode == 1
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 1
+    assert "checks.d: 10-legacy.sh failed 1x (exit 9)" in pings[0]
+    s2 = _read_state(state_dir)["10-legacy.sh"]
+    assert s2["alerted"] is True
+    assert s2["uncheckable_streak"] == 2
+    assert s2["uncheckable_alerted"] is False
+
+    # Pass 3: hermes unavailable on 3x uncheckable -> escalation stays deferred.
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=no_hermes_env).returncode == 1
+    s3 = _read_state(state_dir)["10-legacy.sh"]
+    assert s3["uncheckable_streak"] == 3
+    assert s3["uncheckable_alerted"] is False
+
+    # Pass 4: hermes returns -> deferred uncheckable escalation flushes once (no duplicate on pass 4 exit 2).
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=hermes_env).returncode == 1
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 2
+    assert "checks.d: 10-legacy.sh uncheckable 3x" in pings[1]
+    s4 = _read_state(state_dir)["10-legacy.sh"]
+    assert s4["uncheckable_streak"] == 4
+    assert s4["uncheckable_alerted"] is True
+
+    # Pass 5: transition from escalated uncheckable to exit 1 increments preserved failures and clears uncheckable state.
+    _make_script(checks_dir / "10-legacy.sh", "exit 1", mode=0o700)
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=hermes_env).returncode == 1
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 2
+    s5 = _read_state(state_dir)["10-legacy.sh"]
+    assert s5["failures"] == 2
+    assert s5["alerted"] is True
+    assert s5["last_status"] == "exit 1"
+    assert s5["last_failure_status"] == "exit 1"
+    assert s5["uncheckable_streak"] == 0
+    assert s5["uncheckable_alerted"] is False
+
+
+def test_unalerted_failure_after_uncheckable_escalation_preserves_recovery_and_dedup(tmp_path: Path):
+    """[F-13] 2,2,2 -> 1 -> 0 still sends 'recovered (was uncheckable)' and 2,2,2 -> 1 -> 2,2,2 does not duplicate alert."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+    mode_file = tmp_path / "mode"
+    _make_script(checks_dir / "10-probe.sh", f'exit "$(cat {str(mode_file)!r})"', mode=0o700)
+
+    env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "3",
+    }
+
+    # Sequence A: 2, 2, 2 -> 1 (unalerted failure 1/3) -> 0 delivers "recovered (was uncheckable)".
+    mode_file.write_text("2", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 1
+    assert "checks.d: 10-probe.sh uncheckable 3x" in pings[0]
+
+    mode_file.write_text("1", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    s_mid = _read_state(state_dir)["10-probe.sh"]
+    assert s_mid["failures"] == 1
+    assert s_mid["alerted"] is False
+    assert s_mid["uncheckable_streak"] == 0
+    assert s_mid["uncheckable_alerted"] is True
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    mode_file.write_text("0", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 2
+    assert "checks.d: 10-probe.sh recovered (was uncheckable)" in pings[1]
+    assert _read_state(state_dir)["10-probe.sh"]["uncheckable_alerted"] is False
+
+    # Sequence B: 2, 2, 2 -> 1 -> 2, 2, 2 does NOT spam a duplicate "uncheckable 3x" alert.
+    mode_file.write_text("2", encoding="utf-8")
+    for _ in range(3):
+        _run(["--state-dir", str(state_dir), "--scheduled"], env=env)
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 3
+    assert "checks.d: 10-probe.sh uncheckable 3x" in pings[2]
+
+    mode_file.write_text("1", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    assert _read_state(state_dir)["10-probe.sh"]["uncheckable_alerted"] is True
+
+    mode_file.write_text("2", encoding="utf-8")
+    for _ in range(3):
+        assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1
+    # Still 3 total pings — no duplicate uncheckable 3x alert!
+    assert len(hermes_log.read_text(encoding="utf-8").splitlines()) == 3
+
+    # Escalating to 3 total failures sends the failure alert and clears uncheckable_alerted.
+    mode_file.write_text("1", encoding="utf-8")
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1  # failures=2
+    assert _read_state(state_dir)["10-probe.sh"]["uncheckable_alerted"] is True
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 1  # failures=3 -> alert
+    s_esc = _read_state(state_dir)["10-probe.sh"]
+    assert s_esc["alerted"] is True
+    assert s_esc["uncheckable_alerted"] is False
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 4
+    assert "checks.d: 10-probe.sh failed 3x (exit 1)" in pings[3]
+
+
+def test_uncheckable_after_env_var_wiring(tmp_path: Path):
+    """[F-14] FLEET_WATCH_CHECKS_D_UNCHECKABLE_AFTER configures escalation threshold in main()."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+    _make_script(checks_dir / "10-probe.sh", "exit 2", mode=0o700)
+
+    env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_UNCHECKABLE_AFTER": "2",
+    }
+    assert _run(["--state-dir", str(state_dir), "--scheduled"], env=env).returncode == 0
+    assert not hermes_log.exists()
+    assert _run(["--state-dir", str(state_dir), "run"], env=env).returncode == 1
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 1
+    assert "checks.d: 10-probe.sh uncheckable 2x" in pings[0]
+
