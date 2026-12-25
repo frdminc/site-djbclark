@@ -52,21 +52,215 @@ Everything kept is printed with its reason.
 bigteam-prune.py [--apply]     (without --apply: dry run, prints the plan)
 """
 import errno
-import json
-import os
+import fcntl
 import ipaddress
+import json
+import math
+import os
+import re
 import shutil
 import socket
-import fcntl
-import re
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-B = Path.home() / ".local/state/bigteam"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_MAX_TEXT_BYTES = 4 * 1024 * 1024
+_MAX_JSON_BYTES = 4 * 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_MAX_TIMEOUT_SECS = 86400.0
+_UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+_ANSI_RE = re.compile(
+    r"(?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c|$)"
+    r"|\x1b[P^_X][^\x1b]*(?:\x1b\\|$)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_])"
+)
+
+
+def _has_unsafe_chars(s):
+    return "\x00" in s or any(unicodedata.category(ch) in _UNSAFE_CATEGORIES for ch in s)
+
+
+def _sanitize_text(text):
+    """Strip ANSI escape sequences (OSC/CSI/DCS/etc.) and Cc/Cf/Cs/Zl/Zp characters."""
+    if not isinstance(text, str):
+        text = str(text)
+    cleaned = _ANSI_RE.sub("", text)
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) not in _UNSAFE_CATEGORIES)
+
+
+def _safe_home():
+    """Return validated HOME as a Path, or None without falling back to pwd."""
+    home = os.environ.get("HOME")
+    if not isinstance(home, str) or not home or not home.strip() or home != home.strip():
+        return None
+    if _has_unsafe_chars(home) or not os.path.isabs(home):
+        return None
+    return Path(home)
+
+
+def _safe_expanduser(path):
+    """Expand `~` or `~/...` via _safe_home() without pwd fallback; None on invalid/unexpandable input."""
+    if not isinstance(path, str) or _has_unsafe_chars(path):
+        return None
+    if not path.startswith("~"):
+        return path
+    if path != "~" and not path.startswith("~/"):
+        return None
+    home = _safe_home()
+    if home is None:
+        return None
+    if path == "~":
+        return str(home)
+    rest = path[2:]
+    return os.path.join(str(home), rest) if rest else str(home)
+
+
+def _read_regular_text(path, max_bytes=_MAX_TEXT_BYTES, errors="replace"):
+    """Read a regular file without following symlinks or blocking on FIFOs, capped at max_bytes."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("invalid max_bytes")
+    pstr = str(path)
+    if "\x00" in pstr:
+        raise ValueError("path contains NUL")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(pstr, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", pstr)
+        if st.st_size > max_bytes:
+            raise OSError(errno.EFBIG, "file exceeds byte limit", pstr)
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(errno.EFBIG, "file exceeds byte limit", pstr)
+            chunks.append(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks).decode("utf-8", errors=errors)
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"disallowed JSON constant: {token}")
+
+
+def _parse_finite_float(token):
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return val
+
+
+def _no_dup_pairs(pairs):
+    obj = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = val
+    return obj
+
+
+def _has_surrogate(s):
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in s)
+
+
+def _loads_strict_json(raw, max_bytes=_MAX_JSON_BYTES, max_depth=_MAX_JSON_DEPTH):
+    """Parse JSON strictly with byte cap, depth cap, no NaN/Infinity/overflow, no dup keys, and no lone surrogates."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("invalid max_bytes")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError("invalid max_depth")
+    if isinstance(raw, bytes):
+        if len(raw) > max_bytes:
+            raise ValueError("JSON exceeds byte limit")
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid UTF-8 in JSON") from exc
+    elif isinstance(raw, str):
+        if len(raw) > max_bytes:
+            raise ValueError("JSON exceeds byte limit")
+        try:
+            encoded_len = len(raw.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("invalid UTF-8 or lone surrogate in JSON") from exc
+        if encoded_len > max_bytes:
+            raise ValueError("JSON exceeds byte limit")
+        text = raw
+    else:
+        raise TypeError("JSON input must be str or bytes")
+    try:
+        data = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+            object_pairs_hook=_no_dup_pairs,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
+    stack = [(data, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, str):
+            if _has_surrogate(cur):
+                raise ValueError("lone surrogate in JSON string")
+        elif isinstance(cur, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+            for item in cur:
+                if isinstance(item, (str, list, dict)):
+                    stack.append((item, next_depth))
+        elif isinstance(cur, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+            for key, val in cur.items():
+                if isinstance(key, str) and _has_surrogate(key):
+                    raise ValueError("lone surrogate in JSON key")
+                if isinstance(val, (str, list, dict)):
+                    stack.append((val, next_depth))
+    return data
+
+
+def _valid_timeout(timeout):
+    """Return validated finite float timeout in (0, _MAX_TIMEOUT_SECS], or None."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    try:
+        val = float(timeout)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0.0 or val > _MAX_TIMEOUT_SECS:
+        return None
+    return val
+
+
+def _has_nul_in_args(args):
+    return any(not isinstance(a, str) or "\x00" in a for a in args)
+
+
+_HOME = _safe_home()
+B = (_HOME / ".local/state/bigteam") if _HOME is not None else None
 MIN_AGE = 7 * 86400
 GENERATED = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 STATE_PATHS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
@@ -81,19 +275,31 @@ def git_env():
 
 def git(d, *a, timeout=120, stdin=None):
     """(returncode, stdout); 124 on timeout, 127 when git cannot run. Never raises."""
+    valid_timeout = _valid_timeout(timeout)
+    if valid_timeout is None:
+        return 127, ""
+    if stdin is not None and not isinstance(stdin, str):
+        return 127, ""
     cmd = ["git", "-c", "status.showUntrackedFiles=all", "-c", "core.fsmonitor=false", "-C", str(d), *a]
+    if _has_nul_in_args(cmd):
+        return 127, ""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="surrogateescape", timeout=timeout, env=git_env(),
-                           input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="surrogateescape", timeout=valid_timeout,
+                           env=git_env(), input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
+                           check=False)
+        if type(r.returncode) is not int or not isinstance(r.stdout, str):
+            return 127, ""
         return r.returncode, r.stdout
     except subprocess.TimeoutExpired:
         return 124, ""
-    except OSError:
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         return 127, ""
 
 
 def root_resolved():
-    return B.resolve()
+    if B is None:
+        raise OSError("HOME is unset or invalid; bigteam root is unavailable")
+    return Path(B).resolve()
 
 
 def inside_root(p):
@@ -105,9 +311,11 @@ def inside_root(p):
 
 def task_dirs():
     """Real directories directly under B: a symlink, or anything resolving elsewhere, is skipped."""
+    if B is None:
+        return []
     root = root_resolved()
     out = []
-    for p in sorted(B.iterdir()):
+    for p in sorted(Path(B).iterdir()):
         if p.is_symlink() or not p.is_dir():
             continue
         try:
@@ -160,9 +368,11 @@ def unclaimed_and_jobs_done(d):
             return False
         if os.path.lexists(jobs):
             for j in sorted(os.listdir(jobs)):
-                if j.endswith(".json") and not job_record_done(json.loads((jobs / j).read_text())):
-                    return False
-    except (OSError, ValueError, AttributeError):
+                if j.endswith(".json"):
+                    raw = _read_regular_text(jobs / j, max_bytes=_MAX_JSON_BYTES, errors="strict")
+                    if not job_record_done(_loads_strict_json(raw, max_bytes=_MAX_JSON_BYTES)):
+                        return False
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         return False
     return True
 
@@ -215,7 +425,7 @@ def nested_repo(c):
             if "HEAD" in files and "objects" in dirs and "refs" in dirs:
                 return f"nested bare repository at {here.relative_to(c)}"
     except OSError as e:
-        return f"checkout tree unreadable ({e})"
+        return f"checkout tree unreadable ({_sanitize_text(e)})"
     return None
 
 
@@ -250,7 +460,7 @@ def non_commit_ids(c, ids):
 
 
 def _log_file_ids(p, ids):
-    for ln in p.read_text(errors="replace").splitlines():
+    for ln in _read_regular_text(p, errors="replace").splitlines():
         for tok in ln.split(None, 2)[:2]:
             if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tok) and set(tok) != {"0"}:
                 ids.add(tok)
@@ -260,23 +470,37 @@ def reflog_ids(c, every_ref=False):
     """Every non-zero object id on either side of reflog entries (`<old> <new> <who>\\t<msg>`): the worktree's own
     HEAD reflog, or with every_ref=True every reflog file of the git dir (HEAD, branches, tags, remote-tracking refs,
     stash). None when a file cannot be read (a missing file or directory is an empty reflog)."""
+    rc_gd, gd_out = git(c, "rev-parse", "--absolute-git-dir")
+    if rc_gd or not gd_out.strip():
+        return None
+    logs_dir = Path(gd_out.strip()) / "logs"
+    if logs_dir.is_symlink():
+        return None
+    target = logs_dir if every_ref else logs_dir / "HEAD"
+    if target.is_symlink():
+        return None
     p = git_path(c, "logs" if every_ref else "logs/HEAD")
-    if p is None:
+    if p is None or p.is_symlink():
         return None
     ids = set()
     try:
         if not every_ref:
-            _log_file_ids(p, ids)
+            _log_file_ids(target, ids)
         else:
+            if not os.path.lexists(target):
+                return []
+            if not target.is_dir():
+                return None
+
             def fail(e):
                 raise e
 
-            for root, _dirs, files in os.walk(p, onerror=fail):
+            for root, _dirs, files in os.walk(target, onerror=fail):
                 for f in files:
                     _log_file_ids(Path(root) / f, ids)
     except FileNotFoundError:
         return []
-    except OSError:
+    except (OSError, ValueError):
         return None
     return sorted(ids)
 
@@ -287,12 +511,12 @@ def pseudo_ref_commits(gitdir):
     out = []
     try:
         for e in Path(gitdir).iterdir():
-            if e.name != "HEAD" and re.fullmatch(r"[A-Z][A-Z_]*HEAD", e.name) and e.is_file():
-                for ln in e.read_text(errors="replace").splitlines():
+            if e.name != "HEAD" and re.fullmatch(r"[A-Z][A-Z_]*HEAD", e.name):
+                for ln in _read_regular_text(e, errors="replace").splitlines():
                     tok = ln.split(None, 1)[0] if ln.strip() else ""
                     if tok:
                         out.append(tok)
-    except OSError:
+    except (OSError, ValueError):
         return None
     return out
 
@@ -352,16 +576,46 @@ def is_local_address(family, sockaddr):
     return True
 
 
-def ssh_real_host(host, user=None, port=None):
+def _valid_ssh_token(val):
+    if not isinstance(val, str) or not val or val.startswith("-"):
+        return False
+    return not (_has_unsafe_chars(val) or any(ch.isspace() for ch in val))
+
+
+def ssh_real_host(host, user=None, port=None, timeout=10):
     """The HostName `ssh -G` resolves an alias to (config only, no connection), for the remote user and port the URL
     names (a `Match user git` block can route the same host elsewhere); None when it cannot be established (ssh
     missing, failing, timing out or printing no hostname), which keeps the checkout."""
-    cmd = ["ssh", "-G"] + (["-l", user] if user else []) + (["-p", str(port)] if port else []) + ["--", host]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=git_env(), stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+    valid_timeout = _valid_timeout(timeout)
+    if valid_timeout is None or not _valid_ssh_token(host):
         return None
-    if r.returncode:
+    if user is not None and (not isinstance(user, str) or (user and not _valid_ssh_token(user))):
+        return None
+    port_str = None
+    if port is not None:
+        if isinstance(port, bool):
+            return None
+        if isinstance(port, int):
+            if not (1 <= port <= 65535):
+                return None
+            port_str = str(port)
+        elif isinstance(port, str):
+            if not _valid_ssh_token(port) or not re.fullmatch(r"[0-9]+", port):
+                return None
+            if not (1 <= int(port) <= 65535):
+                return None
+            port_str = port
+        else:
+            return None
+    cmd = ["ssh", "-G"] + (["-l", user] if user else []) + (["-p", port_str] if port_str else []) + ["--", host]
+    if _has_nul_in_args(cmd):
+        return None
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=valid_timeout, env=git_env(), stdin=subprocess.DEVNULL, check=False)
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+    if type(r.returncode) is not int or r.returncode != 0 or not isinstance(r.stdout, str):
         return None
     name = None
     for ln in r.stdout.splitlines():
@@ -371,6 +625,8 @@ def ssh_real_host(host, user=None, port=None):
             return None  # traffic may be routed anywhere, this machine included: not resolvable
         if key == "hostname" and val and name is None:
             name = val
+    if name is not None and not _valid_ssh_token(name):
+        return None
     return name
 
 
@@ -430,22 +686,25 @@ def redact(url):
     BEFORE ordinary URL parsing, since `https::https://user:TOKEN@h/r` parses as a URL with the token in its path) show
     only the helper name; network URLs show scheme, host and port only (no userinfo, path, query or fragment); `file://`
     and plain paths are shown as they are (they hold no credentials); scp-like URLs lose their user."""
+    if not isinstance(url, str):
+        return "(unparsable URL)"
+    url = _sanitize_text(url)
     head = url.split("/", 1)[0]
     k = url.find("::")
     if k > 0 and not head.startswith("[") and (url.find("://") < 0 or k < url.find("://")):
-        return url[:k] + "::(arguments hidden)"
+        return _sanitize_text(url[:k] + "::(arguments hidden)")
     try:
         if "://" in url:
             p = urlsplit(url)
             if p.scheme.lower() == "file":
-                return f"file://{p.hostname or ''}{p.path}"  # never the authority: it can carry user:password@
+                return _sanitize_text(f"file://{p.hostname or ''}{p.path}")  # never the authority: it can carry user:password@
             host = p.hostname or ""
             if ":" in host:
                 host = f"[{host}]"
-            return f"{p.scheme}://{host}{':' + str(p.port) if p.port else ''}/(path hidden)"
+            return _sanitize_text(f"{p.scheme}://{host}{':' + str(p.port) if p.port else ''}/(path hidden)")
     except ValueError:
         return "(unparsable URL)"
-    return re.sub(r"^[^@/]*@", "", url)
+    return _sanitize_text(re.sub(r"^[^@/]*@", "", url))
 
 
 def classify_url(url, ssh_ok=True, net_ok=True):
@@ -453,7 +712,7 @@ def classify_url(url, ssh_ok=True, net_ok=True):
     this machine (a plain path, `file://` with git's percent-decoding); ('unknown', None) for anything else: helper
     transports `x::y`, odd schemes, unparsable URLs, a host that is this machine or does not resolve. The caller keeps
     the clone on 'unknown'."""
-    if not url:
+    if not isinstance(url, str) or not url or _has_unsafe_chars(url):
         return "unknown", None
     try:
         if "://" in url:
@@ -514,7 +773,10 @@ def local_remote_inside_root(c):
     rc, names = git(c, "remote")
     if rc:
         return "unreadable"
-    root = str(root_resolved())
+    try:
+        root = str(root_resolved())
+    except (OSError, RuntimeError):
+        return "bigteam root unavailable (cannot be resolved)"
     helper = remote_with_helper(c)
     if helper:
         return f"remote {helper}: configured with a custom helper or program (vcs, uploadpack, receivepack) (cannot be resolved)"
@@ -534,8 +796,10 @@ def local_remote_inside_root(c):
                     return f"remote {name}: {redact(url) or '(empty)'} (cannot be resolved)"
                 for path in paths:
                     try:
-                        path = os.path.expanduser(path)
-                        cands = {os.path.realpath(path), os.path.realpath(os.path.join(str(c), path))}
+                        expanded = _safe_expanduser(path)
+                        if expanded is None:
+                            return f"remote {name}: {redact(url)} (cannot be resolved)"
+                        cands = {os.path.realpath(expanded), os.path.realpath(os.path.join(str(c), expanded))}
                     except (OSError, ValueError):
                         return f"remote {name}: {redact(url)} (cannot be resolved)"
                     if any(cand == root or cand.startswith(root + os.sep) for cand in cands):
@@ -588,10 +852,13 @@ def odd_gitdir(gitdir):
                 if e.name not in ("exclude", "refs"):
                     return f"git dir holds a non-standard info entry ({e.name!r})"
             ex = g / "info/exclude"
-            if ex.exists() and any(ln.strip() and not ln.lstrip().startswith("#") for ln in ex.read_text(errors="replace").splitlines()):
+            if os.path.lexists(ex) and any(
+                ln.strip() and not ln.lstrip().startswith("#")
+                for ln in _read_regular_text(ex, errors="replace").splitlines()
+            ):
                 return "git dir has a customised info/exclude"
-    except OSError as e:
-        return f"git dir unreadable ({e})"
+    except (OSError, ValueError) as e:
+        return f"git dir unreadable ({_sanitize_text(e)})"
     return None
 
 
@@ -780,68 +1047,137 @@ def _remove(c):
     try:
         shutil.rmtree(c)
     except OSError as e:
-        return False, f"rmtree failed part way (left half deleted; it was clean and pushed): {e}"
+        return False, f"rmtree failed part way (left half deleted; it was clean and pushed): {_sanitize_text(e)}"
     return True, "clone deleted"
 
 
 def take_lock():
     """An exclusive, non-blocking flock on a file beside the root, held until the process ends; None when not taken."""
-    try:
-        fd = os.open(str(B.parent / "bigteam-prune.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError:
+    if B is None:
         return None
+    dir_fd = None
+    fd = None
     try:
+        parent = Path(B).parent
+        if _has_unsafe_chars(str(parent)):
+            return None
+        for anc in (parent, *parent.parents):
+            if anc.is_symlink():
+                return None
+        if not os.path.lexists(parent):
+            parent.mkdir(parents=True, exist_ok=True)
+        dir_fd = os.open(str(parent), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            return None
+        lock_flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+        fd = os.open("bigteam-prune.lock", lock_flags, 0o600, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "lock file is not a regular file")
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
+    except (OSError, ValueError):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return None
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
     return fd
 
 
-def size_kb(c):
+def size_kb(c, timeout=120):
     """Size in KiB with `dust` (never du/find on these trees), niced, bounded to 120 s; 0 when unknown. Only called for
     checkouts that are about to be removed: the size is informational and nothing depends on it."""
+    valid_timeout = _valid_timeout(timeout)
+    if valid_timeout is None:
+        return 0
+    cmd = ["nice", "-n", "19", "dust", "-d", "0", "-o", "b", "-j", "--", str(c)]
+    if _has_nul_in_args(cmd):
+        return 0
     try:
-        r = subprocess.run(["nice", "-n", "19", "dust", "-d", "0", "-o", "b", "-j", str(c)], capture_output=True, text=True,
-                           timeout=120, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL)
-        if r.returncode:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=valid_timeout, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL, check=False)
+        if type(r.returncode) is not int or r.returncode != 0 or not isinstance(r.stdout, str):
             return 0
-        size = json.loads(r.stdout[r.stdout.index("{"):])["size"]
-        return int(size.rstrip("B")) // 1024
-    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+        data = _loads_strict_json(r.stdout[r.stdout.index("{"):], max_bytes=_MAX_JSON_BYTES)
+        if not isinstance(data, dict) or "size" not in data:
+            return 0
+        size = data["size"]
+        if isinstance(size, bool):
+            return 0
+        if isinstance(size, int):
+            return size // 1024 if size >= 0 else 0
+        if isinstance(size, float):
+            return int(size) // 1024 if math.isfinite(size) and size >= 0 else 0
+        if isinstance(size, str):
+            raw = size.removesuffix("B")
+            if not re.fullmatch(r"[0-9]+", raw):
+                return 0
+            return int(raw) // 1024
+        return 0
+    except (OSError, ValueError, OverflowError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
         return 0
 
 
-def main():
-    apply = "--apply" in sys.argv
+def _run_main():
+    if B is None:
+        print(_sanitize_text("HOME is unset or invalid; refusing to run"), file=sys.stderr)
+        sys.exit(2)
+    apply = "--apply" in sys.argv[1:]
     lock = None
-    if apply:
-        lock = take_lock()
-        if lock is None:
-            print("another bigteam-prune --apply holds the lock (or it cannot be taken); nothing done", file=sys.stderr)
-            sys.exit(3)
-    plan, kept, freed = [], [], 0
-    baseline = {}  # task dir -> its mtime when it was judged finished
-    for d in task_dirs():
-        if not finished_dir(d):
-            continue
-        try:
-            baseline[d] = d.stat().st_mtime
-        except OSError:
-            continue
-        for c in checkouts(d):
-            ok, why = safe(c)
-            (plan if ok else kept).append((c, d, size_kb(c) if ok else 0, why))
-    for c, d, size, why in plan:
-        ok, res = remove(c, d, baseline) if apply else (True, "would remove")
-        if ok and apply:
-            freed += size
-        print(f"{'REMOVED' if apply and ok else ('KEPT' if apply else 'PLAN')} {size/1024:7.1f} MB {c} ({res})")
-    for c, d, size, why in kept:
-        print(f"KEEP    {'':>10} {c} ({why})")
-    print(f"{'freed' if apply else 'would free'}: {freed/1048576 if apply else sum(p[2] for p in plan)/1048576:.2f} GB; kept {len(kept)} checkout(s)")
-    if lock is not None:
-        os.close(lock)
+    try:
+        if apply:
+            lock = take_lock()
+            if lock is None:
+                print(_sanitize_text("another bigteam-prune --apply holds the lock (or it cannot be taken); nothing done"),
+                      file=sys.stderr)
+                sys.exit(3)
+        plan, kept, freed = [], [], 0
+        baseline = {}  # task dir -> its mtime when it was judged finished
+        for d in task_dirs():
+            if not finished_dir(d):
+                continue
+            try:
+                baseline[d] = d.stat().st_mtime
+            except OSError:
+                continue
+            for c in checkouts(d):
+                ok, why = safe(c)
+                (plan if ok else kept).append((c, d, size_kb(c) if ok else 0, why))
+        for c, d, size, why in plan:
+            ok, res = remove(c, d, baseline) if apply else (True, "would remove")
+            if ok and apply:
+                freed += size
+            print(_sanitize_text(f"{'REMOVED' if apply and ok else ('KEPT' if apply else 'PLAN')} {size/1024:7.1f} MB {c} ({res})"))
+        for c, d, size, why in kept:
+            print(_sanitize_text(f"KEEP    {'':>10} {c} ({why})"))
+        print(_sanitize_text(
+            f"{'freed' if apply else 'would free'}: {freed/1048576 if apply else sum(p[2] for p in plan)/1048576:.2f} GB; "
+            f"kept {len(kept)} checkout(s)"
+        ))
+    finally:
+        if lock is not None:
+            try:
+                os.close(lock)
+            except OSError:
+                pass
+
+
+def main():
+    try:
+        _run_main()
+    except KeyboardInterrupt:
+        print(_sanitize_text("interrupted; stopping"), file=sys.stderr)
+        sys.exit(130)
+    except (OSError, OverflowError, RecursionError) as exc:
+        print(_sanitize_text(f"bigteam-prune failed safely: {exc}"), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

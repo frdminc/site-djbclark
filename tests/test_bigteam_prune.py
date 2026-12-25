@@ -1227,3 +1227,390 @@ def test_size_kb_real_dust_if_installed(prune, tmp_path):
         pytest.skip("dust not installed")
     (tmp_path / "f").write_bytes(b"x" * 200_000)
     assert prune.size_kb(tmp_path) >= 100
+
+
+# ---- hardening: HOME, bounded I/O, strict JSON, lock, subprocess, sanitization, CLI --------------------------------
+
+
+def _load_fresh_prune():
+    spec = importlib.util.spec_from_file_location("bigteam_prune_fresh", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("bad_home", [
+    None,
+    "",
+    "   ",
+    " /valid",
+    "/valid ",
+    "relative/path",
+    "/a\x00b",
+    "/a\nb",
+    "/a\u202eb",
+    "/a\ud800b",
+    "/a\u2028b",
+    "/a\u2029b",
+])
+def test_safe_home_rejects_invalid_values_and_never_uses_pwd(monkeypatch, capsys, bad_home):
+    import pwd
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: (_ for _ in ()).throw(AssertionError("pwd fallback forbidden")))
+    if bad_home is None:
+        monkeypatch.delenv("HOME", raising=False)
+    elif "\x00" in bad_home or any(0xD800 <= ord(ch) <= 0xDFFF for ch in bad_home):
+        monkeypatch.setattr(os, "environ", {"HOME": bad_home})
+    else:
+        monkeypatch.setenv("HOME", bad_home)
+    mod = _load_fresh_prune()
+    assert mod._safe_home() is None
+    assert mod.B is None
+    assert mod.task_dirs() == []
+    assert mod.take_lock() is None
+    with pytest.raises(OSError):
+        mod.root_resolved()
+    monkeypatch.setattr(sys, "argv", ["bigteam-prune.py"])
+    with pytest.raises(SystemExit) as exc:
+        mod.main()
+    assert exc.value.code == 2
+    assert "HOME" in capsys.readouterr().err
+
+
+def test_safe_expanduser_and_tilde_remotes_fail_closed(prune, tmp_path, world, monkeypatch):
+    import pwd
+
+    monkeypatch.setattr(pwd, "getpwnam", lambda _name: (_ for _ in ()).throw(AssertionError("pwd fallback forbidden")))
+    c = make_clone(tmp_path, world, task="t1", name="a")
+    sib = make_clone(tmp_path, world, task="t1", name="b")
+    assert prune._safe_expanduser("~nobody/repo") is None
+    assert prune._safe_expanduser("~/\x00bad") is None
+    assert prune._safe_expanduser("~/\u202ebad") is None
+
+    g(c, "remote", "add", "tildeuser", "~nobody/repo")
+    why = prune.local_remote_inside_root(c)
+    assert why and "cannot be resolved" in why
+    g(c, "remote", "remove", "tildeuser")
+
+    monkeypatch.delenv("HOME", raising=False)
+    assert prune._safe_expanduser("~/bt/t1/b") is None
+    g(c, "remote", "add", "tildeself", "~/bt/t1/b")
+    why = prune.local_remote_inside_root(c)
+    assert why and "cannot be resolved" in why
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert prune._safe_expanduser("~/bt/t1/b") == str(sib)
+    why = prune.local_remote_inside_root(c)
+    assert why and "tildeself" in why
+
+    monkeypatch.setattr(prune, "B", None)
+    assert prune.local_remote_inside_root(c) == "bigteam root unavailable (cannot be resolved)"
+
+
+def test_read_regular_text_rejects_symlink_fifo_oversized(prune, tmp_path):
+    target = tmp_path / "target.txt"
+    target.write_text("ok\n", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    broken = tmp_path / "broken.txt"
+    broken.symlink_to(tmp_path / "missing.txt")
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    empty = tmp_path / "empty.txt"
+    empty.write_bytes(b"")
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"x" * 16)
+
+    assert prune._read_regular_text(target, max_bytes=16) == "ok\n"
+    assert prune._read_regular_text(empty, max_bytes=0) == ""
+    for p in (link, broken, fifo):
+        with pytest.raises(OSError):
+            prune._read_regular_text(p, max_bytes=64)
+    with pytest.raises(OSError):
+        prune._read_regular_text(big, max_bytes=8)
+    with pytest.raises(ValueError):
+        prune._read_regular_text(target, max_bytes=True)
+    with pytest.raises(ValueError):
+        prune._read_regular_text(str(target) + "\x00", max_bytes=64)
+
+
+@pytest.mark.parametrize("raw,kwargs", [
+    ('{"a": 1, "a": 2}', {}),
+    ("NaN", {}),
+    ('{"x": Infinity}', {}),
+    ('{"x": -Infinity}', {}),
+    ('{"x": 1e999}', {}),
+    ('{"x": -1e999}', {}),
+    ('"' + "\\ud800" + '"', {}),
+    ('{"k": "' + "\\udc00" + '"}', {}),
+    ('{"' + "\\ud800" + '": 1}', {}),
+    ('{"k": "' + "\ud800" + '"}', {}),
+    ("[" * 65 + "0" + "]" * 65, {}),
+    ("[" * 1200 + "0" + "]" * 1200, {}),
+    ("\u00e9" * 6, {"max_bytes": 10}),
+    (b"\xff\xfe", {}),
+    (b"{}", {"max_bytes": True}),
+    (b"{}", {"max_bytes": False}),
+    (b"{}", {"max_depth": True}),
+    (b'{"a":1}', {"max_bytes": 4}),
+])
+def test_loads_strict_json_rejections(prune, raw, kwargs):
+    with pytest.raises(ValueError):
+        prune._loads_strict_json(raw, **kwargs)
+
+
+def test_loads_strict_json_accepts_valid_surrogate_pair_and_depth_64(prune):
+    assert prune._loads_strict_json('"' + "\\ud83d\\ude00" + '"') == "\U0001f600"
+    nested = "[" * 64 + "1" + "]" * 64
+    assert isinstance(prune._loads_strict_json(nested), list)
+
+
+def test_unclaimed_and_jobs_done_rejects_symlink_fifo_oversized_and_malformed_json(prune, tmp_path, world):
+    c = make_clone(tmp_path, world, task="t_jobs")
+    jobs = c.parent / "jobs"
+    jobs.mkdir()
+    good = tmp_path / "good.json"
+    good.write_text('{"finished": 1.0, "status": "done"}', encoding="utf-8")
+
+    jf = jobs / "j.json"
+    jf.symlink_to(good)
+    assert prune.unclaimed_and_jobs_done(c.parent) is False
+    jf.unlink()
+
+    os.mkfifo(jf)
+    assert prune.unclaimed_and_jobs_done(c.parent) is False
+    jf.unlink()
+
+    jf.write_bytes(b'{"finished":1.0,"status":"done","pad":"' + b"a" * (prune._MAX_JSON_BYTES + 1) + b'"}')
+    assert prune.unclaimed_and_jobs_done(c.parent) is False
+    jf.unlink()
+
+    for payload in (b'{"finished": NaN}', b'{"finished": 1.0, "finished": 2.0}', b"\xff"):
+        jf.write_bytes(payload)
+        assert prune.unclaimed_and_jobs_done(c.parent) is False
+
+
+def test_reflog_pseudo_ref_and_info_exclude_reject_symlink_fifo_oversized(prune, tmp_path, world):
+    c = make_clone(tmp_path, world)
+    gd = c / ".git"
+    commit_sha = g(c, "rev-parse", "origin/main")
+    real_sha = tmp_path / "sha.txt"
+    real_sha.write_text(commit_sha + "\n", encoding="utf-8")
+
+    head_log = gd / "logs/HEAD"
+    head_log.unlink()
+    head_log.symlink_to(real_sha)
+    assert prune.reflog_ids(c) is None
+    head_log.unlink()
+    os.mkfifo(head_log)
+    assert prune.reflog_ids(c) is None
+    head_log.unlink()
+    head_log.write_bytes(b"0" * (prune._MAX_TEXT_BYTES + 1))
+    assert prune.reflog_ids(c) is None
+    head_log.unlink()
+
+    orig = gd / "ORIG_HEAD"
+    orig.symlink_to(real_sha)
+    assert prune.pseudo_ref_commits(gd) is None
+    orig.unlink()
+    orig.symlink_to(tmp_path / "does-not-exist")
+    assert prune.pseudo_ref_commits(gd) is None
+    orig.unlink()
+    os.mkfifo(orig)
+    assert prune.pseudo_ref_commits(gd) is None
+    orig.unlink()
+    orig.write_bytes(b"a" * (prune._MAX_TEXT_BYTES + 1))
+    assert prune.pseudo_ref_commits(gd) is None
+    orig.unlink()
+
+    ex = gd / "info/exclude"
+    empty = tmp_path / "empty"
+    empty.write_text("", encoding="utf-8")
+    ex.unlink()
+    ex.symlink_to(empty)
+    assert "unreadable" in (prune.odd_gitdir(gd) or "")
+    ex.unlink()
+    ex.symlink_to(tmp_path / "missing-exclude")
+    assert "unreadable" in (prune.odd_gitdir(gd) or "")
+    ex.unlink()
+    os.mkfifo(ex)
+    assert "unreadable" in (prune.odd_gitdir(gd) or "")
+    ex.unlink()
+    ex.write_bytes(b"#" * (prune._MAX_TEXT_BYTES + 1))
+    assert "unreadable" in (prune.odd_gitdir(gd) or "")
+
+
+def test_reflog_ids_every_ref_rejects_symlinked_logs_dir(prune, tmp_path, world):
+    c = make_clone(tmp_path, world)
+    gd = c / ".git"
+    moved = tmp_path / "moved_logs"
+    (gd / "logs").rename(moved)
+    (gd / "logs").symlink_to(moved)
+    assert prune.reflog_ids(c, every_ref=True) is None
+
+
+def test_take_lock_hardening(prune, tmp_path, monkeypatch):
+    monkeypatch.setattr(prune, "B", None)
+    assert prune.take_lock() is None
+
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(real_parent)
+    monkeypatch.setattr(prune, "B", link_parent / "missing_child" / "bt")
+    assert prune.take_lock() is None
+    assert not (real_parent / "missing_child").exists()
+
+    target = tmp_path / "target_lock"
+    target.write_text("", encoding="utf-8")
+    lock_dir = tmp_path / "lock_dir"
+    lock_dir.mkdir()
+    lock_path = lock_dir / "bigteam-prune.lock"
+    lock_path.symlink_to(target)
+    monkeypatch.setattr(prune, "B", lock_dir / "bt")
+    assert prune.take_lock() is None
+    lock_path.unlink()
+
+    os.mkfifo(lock_path)
+    assert prune.take_lock() is None
+    lock_path.unlink()
+
+    lock_path.write_text("", encoding="utf-8")
+    lock_path.chmod(0o644)
+    fd = prune.take_lock()
+    assert fd is not None
+    try:
+        assert (lock_path.stat().st_mode & 0o777) == 0o600
+        assert prune.take_lock() is None
+    finally:
+        os.close(fd)
+
+    fresh_parent = tmp_path / "fresh" / "state"
+    monkeypatch.setattr(prune, "B", fresh_parent / "bt")
+    fd2 = prune.take_lock()
+    assert fd2 is not None
+    try:
+        assert (fresh_parent / "bigteam-prune.lock").is_file()
+    finally:
+        os.close(fd2)
+
+
+def test_subprocess_guards_git_ssh_and_size_kb(prune, tmp_path, monkeypatch):
+    for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), 86400.1, 10**400):
+        assert prune.git(tmp_path, "status", timeout=bad_timeout) == (127, "")
+        assert prune.ssh_real_host("example.org", timeout=bad_timeout) is None
+        assert prune.size_kb(tmp_path, timeout=bad_timeout) == 0
+
+    assert prune.git(tmp_path, "status\x00bad") == (127, "")
+    assert prune.size_kb(str(tmp_path) + "\x00bad") == 0
+
+    class BoolRC:
+        returncode = True
+        stdout = "hostname example.org\n"
+
+    monkeypatch.setattr(prune.subprocess, "run", lambda *a, **k: BoolRC())
+    assert prune.git(tmp_path, "status") == (127, "")
+    assert prune.ssh_real_host("example.org") is None
+    assert prune.size_kb(tmp_path) == 0
+
+    def raise_overflow(*a, **k):
+        raise OverflowError("boom")
+
+    monkeypatch.setattr(prune.subprocess, "run", raise_overflow)
+    assert prune.git(tmp_path, "status") == (127, "")
+    assert prune.ssh_real_host("example.org") is None
+    assert prune.size_kb(tmp_path) == 0
+
+    for bad_host in ("-oProxyCommand=id", "a b", "a\x00b", "a\nb", "a\u202eb", "a\ud800b"):
+        assert prune.ssh_real_host(bad_host) is None
+    for bad_user in ("-bad", "u name", "u\x00x", "u\u200bx", "u\ud800x"):
+        assert prune.ssh_real_host("example.org", user=bad_user) is None
+    for bad_port in (True, False, 0, 65536, "-22", "22\n", "22a", " 22"):
+        assert prune.ssh_real_host("example.org", port=bad_port) is None
+
+    seen = []
+
+    class OKSSH:
+        returncode = 0
+        stdout = "hostname example.org\n"
+
+    monkeypatch.setattr(prune.subprocess, "run", lambda cmd, *a, **k: seen.append((cmd, k)) or OKSSH())
+    assert prune.ssh_real_host("example.org", user="git", port="2222") == "example.org"
+    assert seen[-1][1]["encoding"] == "utf-8" and seen[-1][1]["errors"] == "replace"
+
+    class BadSSHHost:
+        returncode = 0
+        stdout = "hostname -evil\n"
+
+    monkeypatch.setattr(prune.subprocess, "run", lambda *a, **k: BadSSHHost())
+    assert prune.ssh_real_host("example.org") is None
+
+    for bad_out in (
+        '{"size": true}',
+        '{"size": NaN}',
+        '{"size": 1e999}',
+        '{"size": -1024}',
+        '{"size": "-1024B"}',
+        '{"size": "1024BB"}',
+        '{"size": "1B", "size": "2B"}',
+    ):
+        class SizeResp:
+            returncode = 0
+            stdout = bad_out
+
+        monkeypatch.setattr(prune.subprocess, "run", lambda *a, **k: SizeResp())
+        assert prune.size_kb(tmp_path) == 0
+
+    class GoodSize:
+        returncode = 0
+        stdout = '{"size":"2048B"}'
+
+    size_calls = []
+    monkeypatch.setattr(prune.subprocess, "run", lambda cmd, *a, **k: size_calls.append((cmd, k)) or GoodSize())
+    assert prune.size_kb("-weird-dir") == 2
+    cmd, kw = size_calls[0]
+    assert cmd[-2:] == ["--", "-weird-dir"]
+    assert kw["encoding"] == "utf-8" and kw["errors"] == "replace"
+
+
+def test_redact_classify_and_main_sanitization_and_signal_guards(prune, tmp_path, world, monkeypatch, capsys):
+    dirty_url = "\x1b]0;title\x07\x1b[31mhttps://u:tok@host.example/p\u202e\x00\u2028\u2029\ud800"
+    red = prune.redact(dirty_url)
+    assert red == "https://host.example/(path hidden)"
+    assert prune.redact(123) == "(unparsable URL)"
+    for bad_url in ("https://example.org/\x00r", "https://example.org/\nr", "https://example.org/\u202er", "https://example.org/\ud800r"):
+        assert prune.classify_url(bad_url) == ("unknown", None)
+
+    make_clone(tmp_path, world, task="t1", name="c1")
+    monkeypatch.setattr(prune, "safe", lambda _c: (False, "\x1b]0;evil\x07\x1b[31mbad\u202ereason\nline"))
+    monkeypatch.setattr(sys, "argv", ["bigteam-prune.py"])
+    prune.main()
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\u202e" not in out and "badreasonline" in out
+
+    monkeypatch.setattr(prune, "safe", lambda _c: (True, "ok"))
+    monkeypatch.setattr(prune, "size_kb", lambda _c: 0)
+    monkeypatch.setattr(sys, "argv", ["--apply"])
+    prune.main()
+    out = capsys.readouterr().out
+    assert "PLAN" in out and "REMOVED" not in out
+
+    closed = []
+    real_close = prune.os.close
+    monkeypatch.setattr(prune.os, "close", lambda fd: closed.append(fd) or real_close(fd))
+    monkeypatch.setattr(prune, "task_dirs", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(sys, "argv", ["bigteam-prune.py", "--apply"])
+    with pytest.raises(SystemExit) as exc:
+        prune.main()
+    assert exc.value.code == 130
+    assert closed
+
+    for err_cls in (OverflowError, RecursionError):
+        closed.clear()
+        monkeypatch.setattr(prune, "task_dirs", lambda e=err_cls: (_ for _ in ()).throw(e("\x1b[31mboom\u202e")))
+        with pytest.raises(SystemExit) as exc:
+            prune.main()
+        assert exc.value.code == 1
+        err_out = capsys.readouterr().err
+        assert "\x1b" not in err_out and "\u202e" not in err_out and "boom" in err_out
+        assert closed
