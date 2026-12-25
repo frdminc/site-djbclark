@@ -9,15 +9,19 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 import re
 import signal
 import socket
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import tomllib
 
@@ -25,7 +29,8 @@ REPO = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
     "watchdogd", REPO / "bin" / "watchdogd.py"
 )
-assert SPEC and SPEC.loader
+if not (SPEC and SPEC.loader):
+    raise RuntimeError("failed to load watchdogd module spec")
 wd = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = wd
 SPEC.loader.exec_module(wd)
@@ -619,7 +624,15 @@ class ConfigTests(unittest.TestCase):
             for branch_taken in self._jinja_if_branches(path.read_text()):
                 text = re.sub(
                     r"\{\{\s*(\w+)[^}]*\}\}",
-                    lambda m: "4000" if m.group(1).endswith("_port") else "/tmp/x",
+                    lambda m: (
+                        "4000"
+                        if m.group(1).endswith("_port")
+                        else (
+                            "com.test.svc"
+                            if m.group(1).endswith("_label")
+                            else "/tmp/x"
+                        )
+                    ),
                     branch_taken,
                 )
                 name = path.name.removesuffix(".toml.j2")
@@ -649,7 +662,8 @@ class ConfigTests(unittest.TestCase):
                     active = not take_if
                 else:
                     in_block, active = False, True
-            assert not in_block, "unterminated {% if %} in a watchdogd template"
+            if in_block:
+                raise AssertionError("unterminated {% if %} in a watchdogd template")
             renders.append("".join(out))
         return renders
 
@@ -674,6 +688,758 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(wd.parse_etime("05:03"), 303)
         self.assertEqual(wd.parse_etime("01:00:01"), 3601)
         self.assertEqual(wd.parse_etime("2-00:00:10"), 172810)
+
+
+class SanitizerTests(unittest.TestCase):
+    def test_ansi_sequences_stripped(self) -> None:
+        cases = [
+            ("\x1b7ok", "ok"),
+            ("\x1b !bok", "ok"),
+            ("\x1b[123", ""),
+            ("\x9b123", ""),
+            ("\x1b[31 \x1b]0;title\x07ok", "ok"),
+            ("\x1b/def", "/def"),
+            ("\x1b]0;line1\nline2\x07ok", "ok"),
+            ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
+            ("\x1bPline1\nline2\x1b\\ok", "ok"),
+            ("\x1bXline1\nline2\x1b\\ok", "ok"),
+            ("\x1b^line1\nline2\x1b\\ok", "ok"),
+            ("\x1b_line1\nline2\x1b\\ok", "ok"),
+            ("\x90line1\nline2\x9cok", "ok"),
+            ("\x9dline1\nline2\x9cok", "ok"),
+            ("\x98line1\nline2\x9cok", "ok"),
+            ("\x9eline1\nline2\x9cok", "ok"),
+            ("\x9fline1\nline2\x9cok", "ok"),
+            ("\x1bPline1\nline2", ""),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(wd._sanitize_text(raw, limit=-1), expected)
+
+    def test_url_scrubbing_and_preservations(self) -> None:
+        scheme = "https://"
+        sec1 = "SEC" + "1"
+        sec2 = "SEC" + "2"
+        cred_a = "alice" + ":" + "s3cr3t"
+        cred_b = "bob" + ":" + "p4ss"
+        cases = [
+            (
+                scheme + cred_a + "@example.com/path",
+                scheme + "***@example.com/path",
+            ),
+            (
+                scheme + cred_a + "@example.com/a," + scheme + cred_b + "@a.test/b",
+                scheme + "***@example.com/a," + scheme + "***@a.test/b",
+            ),
+            (
+                scheme + cred_a + "@example.com/a;" + scheme + cred_b + "@a.test/b",
+                scheme + "***@example.com/a;" + scheme + "***@a.test/b",
+            ),
+            (
+                scheme + cred_a + "@example.com;ok",
+                scheme + "***@example.com;ok",
+            ),
+            (
+                scheme + "alice" + ":" + "p" + "@s/w" + "@example.test/x",
+                scheme + "***@example.test/x",
+            ),
+            (
+                scheme + "alice" + ":" + "p" + "@s.com/w" + "@example.test/x",
+                scheme + "***@example.test/x",
+            ),
+            (
+                scheme + "alice" + "/" + sec1 + "@example.test/x",
+                scheme + "***@example.test/x",
+            ),
+            (
+                scheme + "alice" + ":" + "1.2" + "/@example.com/x",
+                scheme + "***@example.com/x",
+            ),
+            (
+                scheme + "alice" + ":" + "08080" + "/@example.com/x",
+                scheme + "***@example.com/x",
+            ),
+            (
+                scheme + "alice" + ":" + "080" + "/@example.test/x",
+                scheme + "***@example.test/x",
+            ),
+            (
+                scheme + "alice" + ":" + "////@example.com/x",
+                scheme + "***@example.com/x",
+            ),
+            (
+                scheme + "alice" + ":" + "pw" + "/@example.com/x",
+                scheme + "***@example.com/x",
+            ),
+            (
+                scheme + ":///@example.com/x",
+                scheme + "***@example.com/x",
+            ),
+            (
+                scheme + cred_a + "@example.com/@bob/repo",
+                scheme + "***@example.com/@bob/repo",
+            ),
+            (
+                scheme
+                + "example.com/r?next="
+                + scheme
+                + cred_a
+                + "@a.test/x?access%5Ftoken=sec&token=top&ok=1",
+                scheme
+                + "example.com/r?next="
+                + scheme
+                + "***@a.test/x?access%5Ftoken=***&token=***&ok=1",
+            ),
+            (
+                scheme
+                + "example.com/r?access_token="
+                + scheme
+                + cred_a
+                + "@a.test/x&ok=1",
+                scheme + "example.com/r?access_token=***&ok=1",
+            ),
+            (
+                scheme
+                + "example.com/r?next=https%3A%2F%2Fu%3A"
+                + sec1
+                + "%40example.test%2Fp",
+                scheme + "example.com/r?next=https://***@example.test/p",
+            ),
+            (
+                scheme
+                + "example.com/r?next=https%253A%252F%252Fu%253A"
+                + sec1
+                + "%2540example.test%252Fp",
+                scheme + "example.com/r?next=https://***@example.test/p",
+            ),
+            (
+                scheme
+                + "example.com/r?next=https%3A%2F%2Fu%3A"
+                + sec1
+                + "%40example.test%2Fp%3Faccess_token%3D"
+                + sec2
+                + "%23id_token%3D"
+                + sec2,
+                scheme
+                + "example.com/r?next=https://***@example.test/p"
+                + "%3Faccess_token%3D***%23id_token%3D***",
+            ),
+            (
+                scheme + "example.com/r?next=foo%23id_token%3D" + sec1,
+                scheme + "example.com/r?next=foo%23id_token%3D***",
+            ),
+            (
+                scheme + "example.com/r?next=https%3A%2F%2Fexample.com%2Fp",
+                scheme + "example.com/r?next=https%3A%2F%2Fexample.com%2Fp",
+            ),
+            (
+                scheme + "example.com/r?a=1;access_token=sec&b=2",
+                scheme + "example.com/r?a=1;access_token=***&b=2",
+            ),
+            (
+                scheme + "example.com/r?access%255Ftoken=sec",
+                scheme + "example.com/r?access%255Ftoken=***",
+            ),
+            (
+                scheme + "example.com/r?page=2&sort=asc",
+                scheme + "example.com/r?page=2&sort=asc",
+            ),
+            (
+                scheme + "example.com/cb#id_token=" + sec1,
+                scheme + "example.com/cb#id_token=***",
+            ),
+            (
+                scheme + "example.com/cb#access_token=" + sec1 + "&state=ok",
+                scheme + "example.com/cb#access_token=***&state=ok",
+            ),
+            (
+                scheme + "example.com/cb#/done?id_token=" + sec1 + "&ok=1",
+                scheme + "example.com/cb#/done?id_token=***&ok=1",
+            ),
+            (
+                scheme
+                + "example.com/cb#access_token="
+                + scheme
+                + cred_a
+                + "@example.test/x&ok=1",
+                scheme + "example.com/cb#access_token=***&ok=1",
+            ),
+            (
+                scheme + "example.com/doc#section-2",
+                scheme + "example.com/doc#section-2",
+            ),
+            (
+                "#id_token=" + sec1,
+                "#id_token=***",
+            ),
+            (
+                "see " + scheme + "example.com/ok (#id_token=" + sec1 + ")",
+                "see " + scheme + "example.com/ok (#id_token=***)",
+            ),
+            (
+                "#section-2",
+                "#section-2",
+            ),
+            (
+                "http://[::1]:8080/@alice/repo",
+                "http://[::1]:8080/@alice/repo",
+            ),
+            (
+                scheme + "intranet:8080/@alice/repo",
+                scheme + "intranet:8080/@alice/repo",
+            ),
+            (
+                scheme + "example.test/@alice/repo",
+                scheme + "example.test/@alice/repo",
+            ),
+            (
+                "@alice/repo",
+                "@alice/repo",
+            ),
+            (
+                "file:///opt/data/@alice/repo",
+                "file:///opt/data/@alice/repo",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(wd._sanitize_text(raw, limit=-1), expected)
+
+    def test_auth_header_redaction(self) -> None:
+        hdr = "Authorization"
+        phdr = "Proxy-" + hdr
+        tok_single = "single" + "_secret"
+        tok_short = "a" + "bc"
+        tok_bearer = "bearer_" + "secret_123456"
+        tok_custom = "csecret" + "123"
+        cases = [
+            (f"{hdr}: {tok_single}", f"{hdr}: ***"),
+            (f"{hdr}: {tok_short}", f"{hdr}: ***"),
+            (f"{hdr}: {tok_short} failed", f"{hdr}: ***"),
+            (f"{hdr}: Bearer {tok_bearer}", f"{hdr}: Bearer ***"),
+            (f"{hdr}: CustomScheme {tok_custom}", f"{hdr}: ***"),
+            (f"{phdr}: Bearer {tok_bearer}", f"{phdr}: Bearer ***"),
+            (f"{phdr}: CustomScheme {tok_custom}", f"{phdr}: ***"),
+            (f'{{"{hdr}": "Bearer {tok_bearer}"}}', f'{{"{hdr}": "Bearer ***"}}'),
+            (
+                f"{hdr}: Bearer {tok_bearer}\nX-Ok: 1",
+                f"{hdr}: Bearer ***\nX-Ok: 1",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                got = wd._sanitize_text(raw, limit=-1, multiline=("\n" in raw))
+                self.assertEqual(got, expected)
+
+    def test_url_boundary_cutback_and_control_chars(self) -> None:
+        prefix = "ok "
+        scheme = "https://"
+        long_url = scheme + "alice" + ":" + "sec" + "@example.com/" + ("x" * 70_000)
+        got = wd._sanitize_text(prefix + long_url, limit=-1)
+        self.assertEqual(got, prefix)
+        self.assertNotIn("sec", got)
+        self.assertEqual(wd._sanitize_text("a\u200bb\u202ec\u2028d\x00e", limit=-1), "abcde")
+        self.assertEqual(len(wd._sanitize_text("a" * 66_000, limit=-1)), 65_536)
+
+    def test_sanitizer_linear_time_benchmarks(self) -> None:
+        scheme = "https://"
+        benches = [
+            ("50k_a", "a" * 50_000),
+            ("66k_a", "a" * 66_000),
+            ("50k_esc_spaces", "\x1b" + " " * 50_000),
+            ("url_30k_slash_at_10k_a", scheme + "/" * 30_000 + "@" + "a" * 10_000),
+            ("5950_begin", "-----BEGIN " * 5950),
+        ]
+        for name, payload in benches:
+            with self.subTest(name=name):
+                t0 = time.perf_counter()
+                wd._sanitize_text(payload, limit=-1)
+                dt = time.perf_counter() - t0
+                self.assertLess(dt, 0.1, f"{name} took {dt:.4f}s")
+
+
+class RegexAndBoundsTests(unittest.TestCase):
+    def test_unsafe_regex_rejected(self) -> None:
+        bad_patterns = [
+            "[unclosed",
+            "(a+)+",
+            "(a*)*",
+            "(a|a)+",
+            ".*.*a",
+            "a+a+a+a+a+b",
+            "a+a+",
+            r"\w+\w+b",
+            r"(a+)(a+)",
+            r"a+a?a+b",
+            r"a+b*a+b",
+            r"[a-z]+[a-f]+b",
+            r"(?i:a)+(?:A)+",
+            r"(?:\S+)(?:\S+)",
+            r"(a)\1",
+            "a{2000}",
+            "a" * 1025,
+            "ok\x00bad",
+        ]
+        for pat in bad_patterns:
+            with self.subTest(pat=pat[:20]):
+                with self.assertRaises(ValueError):
+                    wd._check_safe_regex(pat)
+                with self.assertRaises(ValueError):
+                    wd.parse_service({"policy": {"action": "alert"}, "stall": {"pattern": pat}}, "s")
+                self.assertEqual(wd.stall_matches("aaa", pat, 1), [])
+        good_patterns = [
+            r"Prisma DB reconnect failed \((?P<count>\d+) consecutive\)",
+            r"litellm --config \S+ .*--port 4000\b",
+            r"\.local/bin/litellm --config \S*/\.litellm/config\.yaml .*--port 4000\b",
+            r"(\S+)\s+(\S+)",
+            r"\d+-\d+-\d+",
+        ]
+        for pat in good_patterns:
+            with self.subTest(good_pat=pat[:30]):
+                self.assertIsNotNone(wd._check_safe_regex(pat))
+
+    def test_stall_matches_bounds_and_sanitizes(self) -> None:
+        big = ("noise\n" * 1000) + "hit \x1b[31mcount=5\x1b[0m\n"
+        hits = wd.stall_matches(big, r"count=(?P<count>\d+)", 3)
+        self.assertEqual(hits, ["hit count=5"])
+        self.assertEqual(
+            wd.stall_matches("count=" + "9" * 30, r"count=(?P<count>\d+)", 1), []
+        )
+
+    def test_classify_processes_skips_unsafe_regex_and_low_pids(self) -> None:
+        cfg = svc(stray_match="(a+)+")
+        procs = {
+            1: wd.Proc(1, 0, 1000, "launchd"),
+            100: wd.Proc(100, 1, 500, "svc"),
+            200: wd.Proc(200, 1, 500, "aaa"),
+        }
+        strays, _, orphans, _ = wd.classify_processes(
+            cfg, procs, {"com.test.svc": 100}, [1, 0, -5], self_pid=999
+        )
+        self.assertEqual(strays, [])
+        self.assertEqual(orphans, [])
+
+    def test_json_and_toml_preparse_bounds(self) -> None:
+        many_empty_lists = "[" + "[]," * 100_005 + "1]"
+        with mock.patch.object(wd.json, "loads", wraps=wd.json.loads) as loads_spy:
+            with self.assertRaises(ValueError):
+                wd._loads_json_bounded(many_empty_lists, max_bytes=2_000_000)
+            self.assertEqual(loads_spy.call_count, 0)
+        with self.assertRaises(ValueError):
+            wd._check_json_bounds(many_empty_lists, max_bytes=2_000_000)
+        with self.assertRaises(ValueError):
+            wd._check_toml_bounds("x = " + many_empty_lists, max_bytes=2_000_000)
+        with self.assertRaises(ValueError):
+            wd._loads_json_bounded('{"n": ' + "9" * 4301 + "}")
+        with self.assertRaises(ValueError):
+            wd._loads_toml_bounded("n = " + "9" * 4301)
+        with self.assertRaises(ValueError):
+            wd._loads_json_bounded("[" * 40 + "]" * 40)
+        with self.assertRaises(ValueError):
+            wd._loads_toml_bounded("a = " + "[" * 40 + "]" * 40)
+        for const in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError):
+                wd._loads_json_bounded(f'{{"x": {const}}}')
+        bad_json = [
+            '{"a":1,"a":2}',
+            r'{"a":1,"\u0061":2}',
+            '{"x":1e309}',
+            '{"x":-1e309}',
+            r'{"s":"\ud800"}',
+            r'{"\ud800":"v"}',
+            r'["\udc00"]',
+        ]
+        for payload in bad_json:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                wd._loads_json_bounded(payload)
+        self.assertEqual(wd._loads_json_bounded(r'{"ok":"\ud83d\ude00"}'), {"ok": "\U0001f600"})
+
+    def test_strict_config_types_and_bounds(self) -> None:
+        bad_services = [
+            {"enabled": 1},
+            {"interval_s": True},
+            {"interval_s": 0},
+            {"interval_s": float("inf")},
+            {"interval_s": 10**400},
+            {"launchd": {"label": "com.x", "port": 65536}},
+            {"launchd": {"label": "com.x", "port": True}},
+            {"launchd": {"label": "bad/label"}},
+            {"launchd": "not-a-table"},
+            {"probe": {"kind": "http", "url": "file:///etc/passwd"}},
+            {
+                "probe": {
+                    "kind": "http",
+                    "url": "https://" + "u" + ":" + "p" + "@example.com/",
+                }
+            },
+            {"probe": {"kind": "http", "url": "http://example.com:08080/"}},
+            {"probe": {"kind": "http", "url": "http://example.com/", "ok_status": ["99"]}},
+            {"probe": {"kind": "tcp", "port": 0}},
+            {"policy": {"action": "alert", "timeout_s": 0}},
+            {"policy": {"action": "alert", "timeout_s": -1}},
+            {"policy": {"action": "alert", "max_restarts": True}},
+            {"name": "../escape", "policy": {"action": "alert"}},
+        ]
+        for data in bad_services:
+            with self.subTest(data=repr(data)[:60]), self.assertRaises(ValueError):
+                wd.parse_service(data, "s")
+        with self.assertRaises(ValueError):
+            wd.parse_global({"load_window_min": 2})
+        with self.assertRaises(ValueError):
+            wd.parse_global({"alert_timeout_s": 10**400})
+        with self.assertRaises(ValueError):
+            wd.parse_global({"log_backups": True})
+
+    def test_observe_request_rejects_huge_and_non_finite_numbers(self) -> None:
+        cfg = svc(action="alert", request_file="/req.json")
+        for payload in (
+            '{"requested_at": ' + str(10**400) + "}",
+            '{"requested_at": NaN}',
+            '{"requested_at": Infinity}',
+            '{"requested_at": true}',
+            "[]",
+        ):
+            class _S(FakeSystem):
+                def __init__(self, text: str) -> None:
+                    super().__init__()
+                    self._text = text
+
+                def read_text(self, path):
+                    return self._text
+
+            r = wd.Runner(
+                wd.GlobalCfg(), _S(payload), Path("/s"), Path("/l"), dry_run=True
+            )
+            o = wd.Obs(now=NOW, stress=CALM)
+            r._observe_request(cfg, o, NOW)
+            self.assertIsNone(o.request)
+            self.assertIn("unreadable", o.request_problem)
+
+
+class HomeValidationTests(unittest.TestCase):
+    def test_home_fallback_only_when_absent(self) -> None:
+        with mock.patch.object(Path, "home", return_value=Path("/valid/home")):
+            self.assertEqual(wd._resolve_home({}), Path("/valid/home"))
+
+    def test_present_invalid_home_fails_closed(self) -> None:
+        bad_values = [
+            "",
+            None,
+            "   ",
+            " /valid/home",
+            "/valid/home ",
+            "relative/home",
+            "~",
+            "~/sub",
+            "/valid/../bad",
+            "/valid/\x00bad",
+            "/valid/\u200bbad",
+            "/valid/\u2028bad",
+            "/valid/\ud800bad",
+        ]
+        for val in bad_values:
+            with self.subTest(val=repr(val)), self.assertRaises(ValueError):
+                wd._resolve_home({"HOME": val})
+        with mock.patch.dict(os.environ, {"HOME": ""}, clear=False):
+            self.assertEqual(wd.main(["--check-config"]), 2)
+
+
+class FileAndLockSafetyTests(unittest.TestCase):
+    def test_dotdot_rejected_before_normpath(self) -> None:
+        with self.assertRaises(ValueError):
+            wd._validate_and_open_dir("/a/../b")
+        with self.assertRaises(ValueError):
+            wd._read_regular_file_bounded("/a/../b", 100)
+        self.assertEqual(wd.main(["--check-config", "--config-dir", "/a/../b"]), 2)
+
+    def test_symlinks_hardlinks_and_fifos_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real.json"
+            target.write_text("{}")
+            sym = root / "sym.json"
+            os.symlink(target, sym)
+            hard = root / "hard.json"
+            os.link(target, hard)
+            fifo = root / "pipe"
+            os.mkfifo(fifo)
+
+            with self.assertRaises(OSError):
+                wd._read_regular_file_bounded(sym, 1024)
+            with self.assertRaises(OSError):
+                wd._read_regular_file_bounded(hard, 1024, require_single_link=True)
+            with self.assertRaises(OSError):
+                wd._read_regular_file_bounded(fifo, 1024)
+
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            os.symlink(target, state_dir / "lock")
+            with self.assertRaises(OSError):
+                wd._acquire_lock(state_dir)
+            (state_dir / "lock").unlink()
+            os.link(target, state_dir / "lock")
+            with self.assertRaises(OSError):
+                wd._acquire_lock(state_dir)
+
+    def test_atomic_write_modes_and_lock_exclusivity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            target = state_dir / "svc.json"
+            wd._atomic_write_bytes(target, b'{"ok": true}')
+            self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            self.assertEqual(list(state_dir.glob("*.tmp")), [])
+
+            fd1 = wd._acquire_lock(state_dir)
+            self.assertIsNotNone(fd1)
+            try:
+                fd2 = wd._acquire_lock(state_dir)
+                self.assertIsNone(fd2)
+            finally:
+                wd._safe_close_fd(fd1)
+
+    def test_macos_root_owned_private_symlink(self) -> None:
+        fake_lnk = os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        fake_dir = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_sticky = os.stat_result((stat.S_IFDIR | 0o1777, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_writable = os.stat_result((stat.S_IFDIR | 0o775, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_world_writable = os.stat_result((stat.S_IFDIR | 0o777, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_user_lnk = os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 501, 0, 0, 0, 0, 0))
+
+        with (
+            mock.patch.object(wd.sys, "platform", "darwin"),
+            mock.patch.object(wd.os, "lstat", return_value=fake_lnk),
+            mock.patch.object(wd.os, "readlink", return_value="private/var"),
+            mock.patch.object(wd.os, "open", side_effect=[10, 11]),
+            mock.patch.object(wd.os, "fstat", return_value=fake_dir),
+            mock.patch.object(wd.os, "close") as close_mock,
+        ):
+            fd = wd._open_macos_private_target(9, "var")
+            self.assertEqual(fd, 11)
+            close_mock.assert_called_once_with(10)
+
+        with (
+            mock.patch.object(wd.sys, "platform", "darwin"),
+            mock.patch.object(wd.os, "lstat", return_value=fake_lnk),
+            mock.patch.object(wd.os, "readlink", return_value="private/tmp"),
+            mock.patch.object(wd.os, "open", side_effect=[10, 11]),
+            mock.patch.object(wd.os, "fstat", side_effect=[fake_dir, fake_sticky]),
+            mock.patch.object(wd.os, "close") as close_mock,
+        ):
+            fd = wd._open_macos_private_target(9, "tmp")
+            self.assertEqual(fd, 11)
+            close_mock.assert_called_once_with(10)
+
+        for bad_stats in (
+            [fake_writable],
+            [fake_dir, fake_world_writable],
+        ):
+            with (
+                mock.patch.object(wd.sys, "platform", "darwin"),
+                mock.patch.object(wd.os, "lstat", return_value=fake_lnk),
+                mock.patch.object(wd.os, "readlink", return_value="private/var"),
+                mock.patch.object(wd.os, "open", side_effect=[10, 11]),
+                mock.patch.object(wd.os, "fstat", side_effect=bad_stats),
+                mock.patch.object(wd.os, "close"),
+                self.assertRaises(PermissionError),
+            ):
+                wd._open_macos_private_target(9, "var")
+
+        with (
+            mock.patch.object(wd.sys, "platform", "darwin"),
+            mock.patch.object(wd.os, "lstat", return_value=fake_user_lnk),
+            self.assertRaises(PermissionError),
+        ):
+            wd._open_macos_private_target(9, "var")
+
+        with (
+            mock.patch.object(wd.sys, "platform", "darwin"),
+            mock.patch.object(wd.os, "lstat", return_value=fake_lnk),
+            mock.patch.object(wd.os, "readlink", return_value="other/dir"),
+            self.assertRaises(PermissionError),
+        ):
+            wd._open_macos_private_target(9, "var")
+
+    def test_mkdir_fsyncs_parent_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp) / "newdir"
+            with mock.patch.object(wd.os, "fsync", wraps=wd.os.fsync) as fsync_spy:
+                fd = wd._validate_and_open_dir(child, create=True, mode=0o700)
+                wd._safe_close_fd(fd)
+            self.assertEqual(fsync_spy.call_count, 1)
+            with mock.patch.object(wd.os, "fsync", wraps=wd.os.fsync) as fsync_spy2:
+                fd2 = wd._validate_and_open_dir(child, create=True, mode=0o700)
+                wd._safe_close_fd(fd2)
+            self.assertEqual(fsync_spy2.call_count, 0)
+            child2 = Path(tmp) / "newdir2"
+            with mock.patch.object(
+                wd.os, "fsync", side_effect=OSError(wd.errno.EINVAL, "unsupported")
+            ):
+                fd3 = wd._validate_and_open_dir(child2, create=True, mode=0o700)
+                wd._safe_close_fd(fd3)
+
+    def test_dry_run_preserves_config_error_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "cfg"
+            cfg.mkdir()
+            (cfg / "watchdogd.d").mkdir()
+            state = root / "state"
+            state.mkdir()
+            marker = state / "config_error"
+            marker.write_text("old error")
+            logs = root / "logs"
+            rc = wd.main(
+                [
+                    "--once",
+                    "--dry-run",
+                    "--config-dir",
+                    str(cfg),
+                    "--state-dir",
+                    str(state),
+                    "--log-dir",
+                    str(logs),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(marker.exists())
+
+
+class SubprocessAndProbeSafetyTests(unittest.TestCase):
+    def test_pid_guards_refuse_zero_one_and_negative(self) -> None:
+        sys_obj = wd.System()
+        for bad_pid in (0, 1, -1, -42, True):
+            self.assertFalse(sys_obj.kill(bad_pid, signal.SIGTERM))
+            self.assertFalse(sys_obj.alive(bad_pid))
+        with tempfile.TemporaryDirectory() as tmp:
+            r = wd.Runner(
+                wd.GlobalCfg(), FakeSystem(), Path(tmp) / "s", Path(tmp) / "l", False
+            )
+            self.assertIn("refused", r.kill(1, 0))
+            self.assertIn("refused", r.kill(-5, 0))
+
+    def test_system_run_timeout_and_output_bound(self) -> None:
+        sys_obj = wd.System()
+        rc, out = sys_obj.run([sys.executable, "-c", "import time; time.sleep(5)"], 0.3)
+        self.assertIsNone(rc)
+        self.assertIsInstance(out, str)
+        rc2, out2 = sys_obj.run(
+            [sys.executable, "-c", "print('x' * 400000)"], 5.0
+        )
+        self.assertEqual(rc2, 0)
+        self.assertLessEqual(len(out2), wd.MAX_CMD_OUTPUT_BYTES)
+        with self.assertRaises(ValueError):
+            sys_obj.run(["true"], float("nan"))
+        with self.assertRaises(ValueError):
+            sys_obj.port_listeners(0)
+        with self.assertRaises(ValueError):
+            sys_obj.kickstart("../bad")
+
+    def test_alert_strict_rc_and_leading_dash_and_sanitize(self) -> None:
+        fs = FakeSystem(alert_rc=False)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            self.assertLogs("watchdogd", "WARNING") as cm,
+        ):
+            r = wd.Runner(
+                wd.GlobalCfg(alert_command=["ping"], alert_prefix=""),
+                fs,
+                Path(tmp) / "s",
+                Path(tmp) / "l",
+                False,
+            )
+            r.alert("-flag \x1b[31mhttps://" + "u" + ":" + "p" + "@example.com/\x1b[0m")
+        self.assertIn("ALERT NOT DELIVERED", cm.output[0])
+        self.assertTrue(fs.runs[0][1].startswith(" -flag"))
+        self.assertNotIn("\x1b", fs.runs[0][1])
+        self.assertIn("***@example.com/", fs.runs[0][1])
+
+    def test_probe_http_rejects_bad_scheme_redirect_and_huge_headers(self) -> None:
+        self.assertEqual(
+            wd.probe_http(wd.ProbeCfg(kind="http", url="file:///etc/hosts"), None).status,
+            "bad",
+        )
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redir-file":
+                    self.send_response(302)
+                    self.send_header("Location", "file:///etc/hosts")
+                    self.end_headers()
+                    return
+                if self.path == "/big-hdr":
+                    self.send_response(200)
+                    self.send_header("X-Big", "a" * 70_000)
+                    self.end_headers()
+                    return
+                if self.path == "/dirty":
+                    body = (
+                        "\x1b[31merr https://" + "u" + ":" + "p" + "@example.com/\x1b[0m"
+                    ).encode()
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            r1 = wd.probe_http(
+                wd.ProbeCfg(kind="http", url=f"http://127.0.0.1:{port}/redir-file", timeout_s=2),
+                None,
+            )
+            self.assertEqual(r1.status, "bad")
+            r2 = wd.probe_http(
+                wd.ProbeCfg(kind="http", url=f"http://127.0.0.1:{port}/big-hdr", timeout_s=2),
+                None,
+            )
+            self.assertEqual(r2.status, "down")
+            r3 = wd.probe_http(
+                wd.ProbeCfg(kind="http", url=f"http://127.0.0.1:{port}/dirty", timeout_s=2),
+                None,
+            )
+            self.assertEqual(r3.status, "down")
+            self.assertNotIn("\x1b", r3.detail)
+            self.assertIn("***@example.com/", r3.detail)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_probe_socket_and_state_sanitization(self) -> None:
+        p = wd.ProbeCfg(kind="unix", path="/a/../b.sock", timeout_s=1)
+        self.assertEqual(wd.probe_socket(socket.AF_UNIX, p.path, p).status, "bad")
+        with self.assertRaises(ValueError):
+            wd.parse_etime("-1:00")
+        with self.assertRaises(ValueError):
+            wd.parse_etime("²:00")
+        tampered = wd._sanitize_state_dict(
+            {
+                "consecutive_down": True,
+                "restarts": ["bad", float("inf"), 10.0],
+                "detached": {"pid": 12, "exit_file": "/a/../b"},
+                "health": "bogus",
+            }
+        )
+        self.assertEqual(tampered["consecutive_down"], 0)
+        self.assertEqual(tampered["restarts"], [10.0])
+        self.assertIsNone(tampered["detached"])
+        self.assertEqual(tampered["health"], "unknown")
+
+    def test_detached_rc_and_stdin_devnull_flags(self) -> None:
+        with mock.patch.object(subprocess, "run") as run_mock:
+            run_mock.return_value = subprocess.CompletedProcess([], 0, "", "")
+            wd.System().launchd_jobs()
+            kw = run_mock.call_args.kwargs
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            self.assertTrue(kw["close_fds"])
+            self.assertEqual(kw["encoding"], "utf-8")
+            self.assertEqual(kw["errors"], "replace")
+            self.assertGreater(kw["timeout"], 0)
 
 
 if __name__ == "__main__":
