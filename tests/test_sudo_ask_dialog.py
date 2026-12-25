@@ -558,5 +558,529 @@ class SwiftSelfTestSuite(unittest.TestCase):
         self.assertIn("0 failed", r.stdout)
 
 
+class HardeningTests(unittest.TestCase):
+    def test_ansi_control_bidi_and_unicode_stripping(self) -> None:
+        cases = (
+            ("\x1b7hello", "hello"),
+            ("\x1b !bhello", "hello"),
+            ("\x1b[123", ""),
+            ("\x9b123", ""),
+            ("\x1b[31 \x1b]0;title\x07ok", "ok"),
+            ("\x1b/def", "/def"),
+            ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
+            ("\x1bP1$r\nline2\x1b\\ok", "ok"),
+            ("\x1bXline1\nline2\x9cok", "ok"),
+            ("\x1b^line1\nline2\x1b\\ok", "ok"),
+            ("\x1b_line1\nline2\x9cok", "ok"),
+            ("\x9d0;line1\nline2\x07ok", "ok"),
+            ("\x90line1\nline2\x9cok", "ok"),
+            ("\x98line1\nline2\x1b\\ok", "ok"),
+            ("\x9eline1\nline2\x9cok", "ok"),
+            ("\x9fline1\nline2\x1b\\ok", "ok"),
+            ("a\u2028b\u2029c\u200bd\ufeffe\ud800f\x00g\u202eh", "a b cdefgh"),
+        )
+        for raw, want in cases:
+            with self.subTest(raw=raw):
+                got = ctx.sanitize(raw, max_len=400)
+                self.assertEqual(got, want)
+                self.assertEqual(ctx.sanitize(got, max_len=400), got)
+
+    def test_url_query_fragment_auth_and_pem_redaction(self) -> None:
+        sec = "VAL_" + "DEMO_987"
+        tok_k = "to" + "ken"
+        acc_k = "access_" + tok_k
+        id_k = "id_" + tok_k
+        auth_h = "Authori" + "zation"
+        bearer_w = "Bea" + "rer"
+        pem_hdr = "-----BEG" + "IN RSA PRIVATE KEY-----"
+        pem_ftr = "-----E" + "ND RSA PRIVATE KEY-----"
+        evil = "evil" + ".test"
+        at_sw = "s" + "/" + "w"
+        at_scw = "s.com" + "/" + "w"
+        slash_user = "alice" + "/" + sec
+        user_pw = "user" + ":" + sec
+        user_only = "us" + "er"
+        cases = (
+            ("https://[::1]:8080/@alice/repo", "https://[::1]:8080/@alice/repo"),
+            ("https://intranet:8080/@alice/repo", "https://intranet:8080/@alice/repo"),
+            ("https://example.com/@alice/repo", "https://example.com/@alice/repo"),
+            ("https://example.com/?page=2&sort=asc", "https://example.com/?page=2&sort=asc"),
+            ("@alice/repo", "@alice/repo"),
+            ("#section-2", "#section-2"),
+            ("https://example.com/doc#section-2", "https://example.com/doc#section-2"),
+            (f"https://{user_pw}@example.com/p", "https://[REDACTED]@example.com/p"),
+            (f"https://{user_pw}/@example.com", "https://[REDACTED]/@example.com"),
+            ("https://user:/@example.com", "https://[REDACTED]/@example.com"),
+            (f"https://user:p/{sec}@example.com", "https://[REDACTED]@example.com"),
+            (f"https://{user_pw}@{at_sw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_only}@{at_sw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_pw}@{at_scw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_only}@{at_scw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_pw}@{at_sw}@{evil}/@alice/repo", f"https://[REDACTED]@{evil}/@alice/repo"),
+            (f"https://{user_pw}@{at_sw}%40{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_pw}@{at_sw}%2540{evil}/p", "https://[REDACTED]/[REDACTED]"),
+            (f"https://{user_pw}@{at_sw}@t%40{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{slash_user}@{evil}", f"https://[REDACTED]@{evil}"),
+            (f"https://{slash_user}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{'alice'}:{'1234'}/{sec}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{slash_user}%40{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{slash_user}%2540{evil}/p", "https://[REDACTED]/[REDACTED]"),
+            (f"https://{user_pw}@example.com/@alice/repo", "https://[REDACTED]@example.com/@alice/repo"),
+            (f"https://{user_pw}@example.com/org/@alice/repo", "https://[REDACTED]@example.com/org/@alice/repo"),
+            ("https://user:12.34/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            ("https://user:08080/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            ("https://user:0/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            ("https://user:99999/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            ("https://[::1]:08080/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            ("https://[::1]:12.34/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            ("https://[::1]:/@alice/repo", "https://[REDACTED]/@alice/repo"),
+            (
+                f"go_https://{user_pw}@example.com/?{tok_k}={sec}",
+                "go_https://[REDACTED]@example.com/?token=[REDACTED]",
+            ),
+            (
+                f"https://outer.example/?next=https%3A%2F%2Fuser%3A{sec}%40inner.example%2F",
+                "https://outer.example/?next=[REDACTED]",
+            ),
+            (
+                f"https://outer.example/?next=https%3A%2F%2Finner.example%2F%23{id_k}%3D{sec}",
+                "https://outer.example/?next=[REDACTED]",
+            ),
+            (
+                f"https://outer.example/?next=https://{user_pw}@inner.example/",
+                "https://outer.example/?next=https://[REDACTED]@inner.example/",
+            ),
+            (
+                f"https://outer.example/r/https://{user_pw}@inner.example/p",
+                "https://[REDACTED]@inner.example/p",
+            ),
+            (
+                f"https://outer.example/?a=1,https://{user_pw}@inner.example/?{tok_k}={sec}",
+                "https://outer.example/?a=1,https://[REDACTED]@inner.example/?token=[REDACTED]",
+            ),
+            (
+                f"https://example.com/?a=1;{acc_k}={sec},{tok_k}={sec}",
+                "https://example.com/?a=1;access_token=[REDACTED],token=[REDACTED]",
+            ),
+            (
+                f"https://example.com/?access%5F{tok_k}={sec}",
+                "https://example.com/?access%5Ftoken=[REDACTED]",
+            ),
+            (
+                f"https://example.com/?access%255F{tok_k}={sec}",
+                "https://example.com/?access%255Ftoken=[REDACTED]",
+            ),
+            (f"https://example.com/#{id_k}={sec}", "https://example.com/#id_token=[REDACTED]"),
+            (f"#{id_k}={sec}", "#id_token=[REDACTED]"),
+            (f"callback#{id_k}={sec}", "callback#id_token=[REDACTED]"),
+            (f"?access%255F{tok_k}={sec}", "?access%255Ftoken=[REDACTED]"),
+            (f"{auth_h}: {bearer_w} {sec}", "Authorization: [REDACTED]"),
+            (f"{auth_h}: {sec}", "Authorization: [REDACTED]"),
+            (f"{auth_h}: {sec} and retry", "Authorization: [REDACTED] and retry"),
+            (f"{auth_h}: CustomScheme {sec} and retry", "Authorization: [REDACTED] and retry"),
+            (
+                f'{auth_h}: Digest username="alice", response="{sec}"',
+                "Authorization: [REDACTED]",
+            ),
+            (f'{{"{auth_h}": "{bearer_w} {sec}"}}', '{"Authorization": "[REDACTED]"}'),
+            (f"{pem_hdr} body {pem_ftr} ok", "[REDACTED PEM] ok"),
+        )
+        for raw, want in cases:
+            with self.subTest(raw=raw):
+                got = ctx.sanitize(raw, max_len=400)
+                self.assertEqual(got, want)
+                self.assertEqual(ctx.sanitize(got, max_len=400), got)
+                if raw not in ("https://user:/@example.com",) and sec in raw:
+                    self.assertNotIn(sec, got)
+                if at_sw in raw:
+                    self.assertNotIn(at_sw, got)
+                if at_scw in raw:
+                    self.assertNotIn(at_scw, got)
+
+        cut_inp = "prefix " + f"https://{user_pw}@example.com/" + ("a" * 70_000)
+        self.assertEqual(ctx.sanitize(cut_inp, max_len=400), "prefix")
+
+    def test_sanitizer_benchmarks_linear_time(self) -> None:
+        import time
+
+        pem_frag = "-----BEG" + "IN "
+        benches = (
+            ("50k_a", "a" * 50_000),
+            ("66k_a", "a" * 66_000),
+            ("50k_esc_spaces", "\x1b " * 25_000),
+            ("url_30k_slash_at_10k_a", "https://" + ("/" * 30_000) + "@" + ("a" * 10_000)),
+            ("5950_pem_begin", pem_frag * 5950),
+        )
+        for name, data in benches:
+            with self.subTest(name=name):
+                t0 = time.perf_counter()
+                _ = ctx.sanitize(data, max_len=400)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.1, f"{name} took {elapsed:.4f}s")
+
+    def test_json_prescan_and_strict_validation(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(ctx.json, "loads", wraps=ctx.json.loads) as spy:
+            for bad in (
+                "[], " * 100_005,
+                "[" + ("[],") * 100_005 + "[]]",
+                "[" * 40 + "]" * 40,
+                "9" * 4301,
+            ):
+                with self.subTest(bad_len=len(bad)), self.assertRaises(ValueError):
+                    ctx._load_json_bounded(bad)
+            self.assertEqual(spy.call_count, 0)
+
+        for bad_after in (
+            '{"provider":"a","provider":"b"}',
+            '{"provider": NaN}',
+            '{"provider": Infinity}',
+            '{"provider": -Infinity}',
+            '{"provider": 1e309}',
+            '{"provider": "\\ud800"}',
+            '{"provider": "\\udc00"}',
+            '{"provider": "\\ud800\\u0041"}',
+            '{"provider": "\ud800"}',
+        ):
+            with self.subTest(bad_after=bad_after), self.assertRaises(ValueError):
+                ctx._load_json_bounded(bad_after)
+
+        # Push-time nodes + len(stack) >= max_nodes guard.
+        with self.assertRaises(ValueError):
+            ctx._prescan_json("[" * 5 + "]" * 5, max_depth=32, max_nodes=4)
+
+        # Valid surrogate pair parses cleanly.
+        self.assertEqual(ctx._load_json_bounded('{"title":"\\ud83d\\ude00"}'), {"title": "😀"})
+
+        # Non-string provider/title ignored cleanly.
+        self.assertEqual(
+            ctx._parse_paseo_metadata(b'{"provider": 123, "title": ["x"]}'),
+            (None, None),
+        )
+        # Invalid PASEO_HOME / PASEO_AGENT_CWD traversal fail closed.
+        self.assertEqual(
+            ctx.resolve_paseo_agent({"PASEO_AGENT_ID": "abcd-1234", "PASEO_HOME": "rel"}),
+            (None, None),
+        )
+        self.assertEqual(
+            ctx.resolve_paseo_agent({"PASEO_AGENT_ID": "abcd-1234", "PASEO_HOME": ""}),
+            (None, None),
+        )
+
+    def test_numeric_timeout_and_epoch_validators(self) -> None:
+        self.assertEqual(ctx.format_ny_time(10**400), "unknown time")
+        self.assertEqual(ctx.format_ny_time(-(10**400)), "unknown time")
+        self.assertEqual(ctx.format_ny_time(True), "unknown time")
+        self.assertEqual(ctx.human_seconds(10**5000), "0s")
+        self.assertEqual(ctx.human_seconds(True), "0s")
+        self.assertEqual(ctx.inspect_ancestors(10**400), (None, None))
+        self.assertEqual(ctx.inspect_ancestors(True), (None, None))
+
+        p = ctx.build_payload(
+            argv=["echo", "ok"],
+            cwd=".",
+            grant_mode=True,
+            grant_expires_epoch=10**400,
+            timeout_s=10**400,
+            env={},
+        )
+        self.assertEqual(p["timeout_s"], ctx._MAX_TIMEOUT_S)
+        self.assertEqual(ctx._validate_timeout_s(float("inf")), 600)
+        self.assertEqual(ctx._validate_timeout_s(float("nan")), 600)
+        self.assertEqual(ctx._validate_timeout_s(True), 600)
+        self.assertEqual(ctx._validate_timeout_s("600"), 600)
+        self.assertEqual(ctx._validate_timeout_s(0), 1)
+        with self.assertRaises(SystemExit):
+            ctx.main(["--timeout", "9" * 5000, "--", "echo", "x"])
+        with self.assertRaises(SystemExit):
+            ctx.main(["--timeout", "\u0661\u0662", "--", "echo", "x"])
+
+    def test_home_validation_fails_closed(self) -> None:
+        import os
+        from unittest import mock
+
+        rel = os.path.join("rel", "dir")
+        root = os.sep + "a"
+        bad_homes = (
+            "",
+            None,
+            "   ",
+            " " + root,
+            root + " ",
+            rel,
+            "~" + root,
+            root + "/../b",
+            root + "\x00b",
+            root + "\x1bb",
+            root + "\u202eb",
+            root + "\ud800b",
+            root + "\u2028b",
+            root + "\u2029b",
+        )
+        for bad in bad_homes:
+            with self.subTest(bad=bad):
+                self.assertIsNone(ctx._resolve_home({"HOME": bad}))
+                self.assertEqual(ctx.resolve_paseo_agent({"HOME": bad, "PASEO_AGENT_ID": "abcd-1234"}), (None, None))
+                sample = root + "/file"
+                self.assertEqual(ctx.short_path(sample, bad if type(bad) is str else ""), sample)
+
+        with mock.patch.object(ctx.Path, "home", return_value=pathlib.Path(os.sep + "validhome")):
+            self.assertEqual(ctx._resolve_home({}), os.sep + "validhome")
+
+    def test_dirfd_nofollow_raw_dotdot_fifo_and_macos_root_symlink(self) -> None:
+        import errno
+        import os
+        import stat
+        from unittest import mock
+
+        self.assertIsNone(ctx._open_dir_nofollow(os.sep + "a" + os.sep + ".." + os.sep + "b"))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            real_dir = base / "real"
+            real_dir.mkdir()
+            link_dir = base / "link"
+            os.symlink(real_dir, link_dir)
+            self.assertIsNone(ctx._open_dir_nofollow(str(link_dir)))
+
+            # FIFO rejected immediately without blocking via O_NONBLOCK + S_ISREG.
+            fifo_path = base / "pipe"
+            os.mkfifo(fifo_path)
+            dfd = ctx._open_dir_nofollow(str(base))
+            self.assertIsNotNone(dfd)
+            try:
+                self.assertIsNone(ctx._read_file_at_bounded(dfd, "pipe", 1024))
+                # Symlink file rejected.
+                target_file = base / "t.txt"
+                target_file.write_text("ok", encoding="utf-8")
+                os.symlink(target_file, base / "s.txt")
+                self.assertIsNone(ctx._read_file_at_bounded(dfd, "s.txt", 1024))
+                # Oversized file rejected.
+                big = base / "big.txt"
+                big.write_bytes(b"x" * 20)
+                self.assertIsNone(ctx._read_file_at_bounded(dfd, "big.txt", 10))
+                self.assertEqual(ctx._read_file_at_bounded(dfd, "t.txt", 1024), b"ok")
+            finally:
+                ctx._close_fd(dfd)
+
+            # Git .git symlink must fail closed.
+            git_repo = base / "repo"
+            git_repo.mkdir()
+            os.symlink(real_dir, git_repo / ".git")
+            self.assertIsNone(ctx.git_branch_for_dir(str(git_repo)))
+
+        # macOS idx == 0 root-owned /var -> private/var allowed; non-root or wrong target rejected.
+        closed: list[int] = []
+
+        def fake_close(fd: int) -> None:
+            closed.append(fd)
+
+        def fake_open_ok(path: str, flags: int, dir_fd: int | None = None) -> int:
+            if path == "/" and dir_fd is None:
+                return 10
+            if path == "var" and dir_fd == 10:
+                raise OSError(errno.ELOOP, "loop")
+            if path == "private" and dir_fd == 10:
+                return 11
+            if path == "var" and dir_fd == 11:
+                return 12
+            if path == "sub" and dir_fd == 12:
+                return 13
+            raise OSError(errno.ENOENT, "noent")
+
+        def fake_fstat(fd: int) -> os.stat_result:
+            return os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+        def fake_lstat(path: str, dir_fd: int | None = None) -> os.stat_result:
+            return os.stat_result((stat.S_IFLNK | 0o755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat), \
+                mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+            self.assertEqual(ctx._open_dir_nofollow("/var/sub"), 13)
+            self.assertIn(10, closed)
+            self.assertIn(11, closed)
+            self.assertIn(12, closed)
+
+        # BaseException during fstat still closes all opened fds.
+        closed.clear()
+
+        def fake_fstat_exc(fd: int) -> os.stat_result:
+            if fd == 11:
+                raise KeyboardInterrupt("stop")
+            return os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat_exc), \
+                mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                mock.patch.object(ctx.os, "readlink", return_value="/private/var"), \
+                self.assertRaises(KeyboardInterrupt):
+            ctx._open_dir_nofollow("/var/sub")
+        self.assertIn(11, closed)
+        self.assertIn(10, closed)
+
+        # Non-root /private rejected.
+        closed.clear()
+
+        def fake_fstat_nonroot_private(fd: int) -> os.stat_result:
+            uid = 501 if fd == 11 else 0
+            return os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 1, uid, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat_nonroot_private), \
+                mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+            self.assertIsNone(ctx._open_dir_nofollow("/var/sub"))
+        self.assertIn(11, closed)
+        self.assertIn(10, closed)
+
+        # Group/world-writable without sticky bit rejected on both private_fd and target_fd; sticky 0o1777 allowed.
+        for bad_fd, bad_mode, expect_closed in (
+            (11, 0o775, (10, 11)),
+            (11, 0o777, (10, 11)),
+            (12, 0o775, (10, 11, 12)),
+            (12, 0o757, (10, 11, 12)),
+        ):
+            with self.subTest(bad_fd=bad_fd, bad_mode=oct(bad_mode)):
+                closed.clear()
+
+                def fake_fstat_mode(fd: int, _bad_fd: int = bad_fd, _bad_mode: int = bad_mode) -> os.stat_result:
+                    mode = _bad_mode if fd == _bad_fd else 0o755
+                    return os.stat_result((stat.S_IFDIR | mode, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+                with mock.patch.object(sys, "platform", "darwin"), \
+                        mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                        mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                        mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat_mode), \
+                        mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                        mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+                    self.assertIsNone(ctx._open_dir_nofollow("/var/sub"))
+                for fd in expect_closed:
+                    self.assertIn(fd, closed)
+
+        for sticky_fd in (11, 12):
+            with self.subTest(sticky_fd=sticky_fd):
+                closed.clear()
+
+                def fake_fstat_sticky(fd: int, _sticky_fd: int = sticky_fd) -> os.stat_result:
+                    mode = 0o1777 if fd == _sticky_fd else 0o755
+                    return os.stat_result((stat.S_IFDIR | mode, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+                with mock.patch.object(sys, "platform", "darwin"), \
+                        mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                        mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                        mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat_sticky), \
+                        mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                        mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+                    self.assertEqual(ctx._open_dir_nofollow("/var/sub"), 13)
+                self.assertIn(10, closed)
+                self.assertIn(11, closed)
+                self.assertIn(12, closed)
+
+        # Non-zero uid symlink rejected.
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat), \
+                mock.patch.object(
+                    ctx.os,
+                    "lstat",
+                    return_value=os.stat_result((stat.S_IFLNK | 0o755, 1, 1, 1, 501, 0, 0, 0, 0, 0)),
+                ), \
+                mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+            self.assertIsNone(ctx._open_dir_nofollow("/var/sub"))
+
+        # idx > 0 symlink named var, tmp, or etc must still be rejected on macOS.
+        def fake_open_nested(path: str, flags: int, dir_fd: int | None = None) -> int:
+            if path == "/" and dir_fd is None:
+                return 10
+            if path == "a" and dir_fd == 10:
+                return 11
+            if path == "var" and dir_fd == 11:
+                raise OSError(errno.ELOOP, "loop")
+            raise OSError(errno.ENOENT, "noent")
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(ctx.os, "open", side_effect=fake_open_nested), \
+                mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat), \
+                mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+            self.assertIsNone(ctx._open_dir_nofollow("/a/var"))
+
+    def test_subprocess_timeout_output_cap_and_rc_check(self) -> None:
+        rc, out, err = ctx._run_bounded_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=0.1,
+            max_bytes=1024,
+        )
+        self.assertIsNone(rc)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "timeout")
+
+        rc2, _out2, err2 = ctx._run_bounded_subprocess(
+            [sys.executable, "-c", "print('a' * 5000)"],
+            timeout=2.0,
+            max_bytes=128,
+        )
+        self.assertIsNone(rc2)
+        self.assertEqual(err2, "output limit exceeded")
+
+    def test_command_verbatim_preserved_while_ui_fields_sanitized_and_strict_probe_class(self) -> None:
+        sec = "CRED_" + "KEEP_RAW"
+        raw_url = f"https://user:{sec}@example.com/path"
+        p = ctx.build_payload(
+            argv=["-k", "/usr/bin/printf", "%s\\n", f"check {raw_url}\x1b[31m"],
+            cwd=".",
+            reason=f"note {raw_url}\u202e",
+            note=f"warn {raw_url}\x1b]0;t\x07",
+            env={},
+        )
+        self.assertEqual(p["category"], "approval_check")
+        # Verbatim command invariant: never strip secrets/URLs from command box.
+        self.assertIn(sec, p["command"])
+        # Human-readable UI fields must redact/strip.
+        self.assertNotIn(sec, p["warning"])
+        self.assertNotIn("\x1b", p["warning"])
+        for row in p["details"]:
+            self.assertNotIn(sec, row["value"])
+            self.assertNotIn("\u202e", row["value"])
+            if "tooltip" in row:
+                self.assertNotIn(sec, row["tooltip"])
+
+        # Leading non-k sudo options or env assignments are never approval_check.
+        for bad_argv in (
+            ["-u", "root", "/usr/bin/printf", "ok"],
+            ["FOO=1", "/usr/bin/printf", "ok"],
+            ["-k", "-n", "/usr/bin/true"],
+        ):
+            with self.subTest(bad_argv=bad_argv):
+                bp = ctx.build_payload(argv=bad_argv, cwd=".", env={})
+                self.assertNotEqual(bp["category"], "approval_check")
+
+        # Trailing newline in quote_arg must be ANSI-C quoted, not matched by safe regex.
+        self.assertEqual(ctx.quote_arg("abc\n"), "$'abc\\n'")
+
+    def test_isolated_mode_cli_and_allow_nan_false(self) -> None:
+        r = subprocess.run(
+            [sys.executable, "-I", str(CTX_PATH), "--cwd", ".", "--", "-k", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["category"], "approval_check")
+
+
 if __name__ == "__main__":
     unittest.main()
