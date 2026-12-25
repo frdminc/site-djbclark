@@ -11,8 +11,11 @@ asked to type and plays the human.
 """
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,7 +23,9 @@ import textwrap
 import time
 import unicodedata
 import unittest
+from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "skills" / "barnowl" / "scripts"
@@ -517,6 +522,288 @@ class ForcedCommand(unittest.TestCase):
             (e.zlog / "class" / "bo-fixture-only").write_text(entry("a", "b", "Fri Oct 31 09:12:03", "x", "hi"))
             p = self.ssh("bo log --class bo-fixture-only", BO_ZLOG=str(e.zlog), BO_STATE=str(e.state))
             self.assertEqual(records(p)[-1], {"t": "error", "reason": "no such log"})
+
+
+class HardeningGuards(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        spec = importlib.util.spec_from_file_location("bo_log_mod", BO_LOG)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load bo-log.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.mod = mod
+
+    def test_safe_home_and_env_paths_reject_unsafe_values(self) -> None:
+        bad_homes = (
+            None,
+            "",
+            "   ",
+            "relative/home",
+            " /abs",
+            "/abs ",
+            "~user",
+            "~//sub",
+            "~/\\sub",
+            "/a\x00b",
+            "/a\x1bb",
+            "/a\u200bb",
+            "/a\ud800b",
+            "/a\u2028b",
+            "/a\u2029b",
+            "/a/../b",
+        )
+        for bad in bad_homes:
+            env = {} if bad is None else {"HOME": bad}
+            with mock.patch.object(self.mod.os, "environ", env), self.assertRaises(self.mod.Refused, msg=repr(bad)):
+                self.mod._safe_home()
+        bad_envs = (
+            "",
+            "   ",
+            " /abs",
+            "/abs ",
+            "relative",
+            "~alice",
+            "~alice/dir",
+            "~//dir",
+            "~/\\dir",
+            "~/../dir",
+            "/a/../b",
+            "/a\x00b",
+            "/a\nb",
+            "/a\u202eb",
+            "/a\ud800b",
+            "/a\u2028b",
+            "/a\u2029b",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for var, fn in (("BO_STATE", self.mod.state_dir), ("BO_ZLOG", self.mod.zlog_root)):
+                for bad in bad_envs:
+                    with (
+                        mock.patch.object(self.mod.os, "environ", {"HOME": td, var: bad}),
+                        self.assertRaises(self.mod.Refused, msg=f"{var}={bad!r}"),
+                    ):
+                        fn()
+            with mock.patch.object(self.mod.os, "environ", {"HOME": td, "BO_STATE": "~/st", "BO_ZLOG": "~/zl"}):
+                self.assertEqual(self.mod.state_dir(), Path(td) / "st")
+                self.assertEqual(self.mod.zlog_root(), Path(td) / "zl")
+        with mock.patch.object(self.mod.os, "environ", {"BO_STATE": "~/st"}), self.assertRaises(self.mod.Refused):
+            self.mod.state_dir()
+        with Env() as e:
+            p = e.run(BO_LOG, "log", "--class", "sipb", extra={"BO_STATE": "~nobody/state"})
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(records(p)[-1], {"t": "error", "reason": "refused state dir"})
+            p = e.run(BO_LOG, "log", "--class", "sipb", extra={"BO_ZLOG": "relative/zlog"})
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(records(p)[-1], {"t": "error", "reason": "refused zlog dir"})
+
+    def test_read_log_refuses_symlinked_ancestors_and_uses_cloexec(self) -> None:
+        with Env() as e:
+            real_root = Path(e.tmp.name) / "real_zlog"
+            (real_root / "class").mkdir(parents=True)
+            (real_root / "class" / "sipb").write_text(entry("sipb", "i", "Fri Oct 31 09:12:03", "a", "CANARY"))
+            link_root = Path(e.tmp.name) / "link_zlog"
+            link_root.symlink_to(real_root)
+            with (
+                mock.patch.dict(os.environ, {"BO_ZLOG": str(link_root), "BO_STATE": str(e.state)}),
+                self.assertRaises(OSError),
+            ):
+                self.mod.read_log("class", "sipb")
+            p = e.run(BO_LOG, "log", "--class", "sipb", "--bodies", extra={"BO_ZLOG": str(link_root)})
+            self.assertEqual(p.returncode, 1)
+            self.assertNotIn("CANARY", p.stdout + p.stderr)
+
+            link_class = Path(e.tmp.name) / "link_class_root"
+            link_class.mkdir()
+            (link_class / "class").symlink_to(real_root / "class")
+            with (
+                mock.patch.dict(os.environ, {"BO_ZLOG": str(link_class), "BO_STATE": str(e.state)}),
+                self.assertRaises(OSError),
+            ):
+                self.mod.read_log("class", "sipb")
+
+            flags_seen: list[int] = []
+            real_open = os.open
+
+            def spy_open(path: str | bytes | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+                flags_seen.append(flags)
+                return real_open(path, flags, mode, dir_fd=dir_fd)
+
+            with (
+                mock.patch.dict(os.environ, {"BO_ZLOG": str(real_root), "BO_STATE": str(e.state)}),
+                mock.patch.object(self.mod.os, "open", side_effect=spy_open),
+            ):
+                data, tag, _, _, _ = self.mod.read_log("class", "sipb")
+            self.assertEqual(tag, "class/sipb")
+            self.assertIn(b"CANARY", data)
+            if os.O_CLOEXEC:
+                self.assertTrue(all(f & os.O_CLOEXEC for f in flags_seen), flags_seen)
+            if os.O_NOFOLLOW:
+                self.assertTrue(all(f & os.O_NOFOLLOW for f in flags_seen), flags_seen)
+
+    def test_strict_json_rejects_malformed_or_hostile_payloads(self) -> None:
+        bad_payloads = (
+            "NaN",
+            '{"a": NaN}',
+            '{"a": Infinity}',
+            '{"a": -Infinity}',
+            '{"a": 1e999}',
+            '{"a": -1e999}',
+            '{"a": 1, "a": 2}',
+            '{"a": {"b": 1, "b": 2}}',
+            "{" * 65 + "}" * 65,
+            '{"a": ' + "[" * 64 + "]" * 64 + "}",
+            r'"\ud800"',
+            r'{"a": "\ud800"}',
+            r'{"\udc00": "v"}',
+            r'{"a": "\ud800\ud800"}',
+            "[1, 2]",
+            '"scalar"',
+            "42",
+            "true",
+            "null",
+        )
+        for payload in bad_payloads:
+            with self.assertRaises(ValueError, msg=repr(payload)):
+                self.mod._loads_strict_json(payload)
+        self.assertEqual(self.mod._loads_strict_json(r'{"emoji": "\ud83d\ude00"}'), {"emoji": "\U0001f600"})
+        deep_ok = '{"a":' * 64 + "1" + "}" * 64
+        self.assertIsInstance(self.mod._loads_strict_json(deep_ok), dict)
+        with self.assertRaises(ValueError):
+            self.mod._loads_strict_json('{"a": 1}', max_bytes=True)
+        with self.assertRaises(ValueError):
+            self.mod._loads_strict_json('{"a": 1}', max_bytes=False)
+        with self.assertRaises(ValueError):
+            self.mod._loads_strict_json('{"a": 1}', max_bytes=-1)
+        with self.assertRaises(ValueError):
+            self.mod._loads_strict_json('{"a": 1}', max_depth=True)
+        with self.assertRaises(ValueError):
+            self.mod._loads_strict_json('{"a": 1}', max_bytes=4)
+        with mock.patch.object(self.mod.json, "loads", side_effect=RecursionError("deep")), self.assertRaises(ValueError):
+            self.mod._loads_strict_json('{"a": 1}')
+
+    def test_load_and_save_marks_are_symlink_safe_bounded_and_atomic(self) -> None:
+        with Env() as e:
+            real_state = Path(e.tmp.name) / "real_state"
+            real_state.mkdir(mode=0o700)
+            link_state = Path(e.tmp.name) / "link_state"
+            link_state.symlink_to(real_state)
+            (real_state / "marks.json").write_text('{"people/alice": {"off": 10, "sig": "0123456789abcdef"}}')
+            with mock.patch.dict(os.environ, {"BO_STATE": str(link_state)}):
+                self.assertEqual(self.mod.load_marks(), {})
+                with self.assertRaises(OSError):
+                    self.mod.save_marks({"people/alice": {"off": 1, "sig": "a"}})
+            (e.zlog / "people" / "alice").write_text(entry("message", "personal", "Fri Oct 31 09:00:00", "alice", "hi"))
+            p = e.run(BO_LOG, "log", "--user", "alice", "--mark", extra={"BO_STATE": str(link_state / "nested")})
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(records(p)[-1], {"t": "error", "reason": "cannot save marks"})
+            self.assertFalse((real_state / "nested").exists())
+
+            marks_file = e.state / "marks.json"
+            e.state.mkdir(exist_ok=True, mode=0o700)
+            secret = Path(e.tmp.name) / "secret.json"
+            secret.write_text('{"k": {"off": 1, "sig": "s"}}')
+            marks_file.symlink_to(secret)
+            with mock.patch.dict(os.environ, {"BO_STATE": str(e.state)}):
+                self.assertEqual(self.mod.load_marks(), {})
+            marks_file.unlink()
+
+            os.mkfifo(marks_file)
+            with mock.patch.dict(os.environ, {"BO_STATE": str(e.state)}):
+                self.assertEqual(self.mod.load_marks(), {})
+            marks_file.unlink()
+
+            marks_file.write_text('{"a": "' + "x" * (1024 * 1024) + '"}')
+            with mock.patch.dict(os.environ, {"BO_STATE": str(e.state)}):
+                self.assertEqual(self.mod.load_marks(), {})
+            marks_file.unlink()
+
+            for bad in ('{"a": NaN}', '{"a": 1, "a": 2}', r'{"a": "\ud800"}', "[1]"):
+                marks_file.write_text(bad)
+                with mock.patch.dict(os.environ, {"BO_STATE": str(e.state)}):
+                    self.assertEqual(self.mod.load_marks(), {}, bad)
+
+            with mock.patch.dict(os.environ, {"BO_STATE": str(e.state)}):
+                with self.assertRaises(ValueError):
+                    self.mod.save_marks({"bad": float("nan")})
+                self.mod.save_marks({"people/alice": {"off": 5, "sig": "0123"}})
+                mode = stat.S_IMODE((e.state / "marks.json").stat().st_mode)
+                self.assertEqual(mode, 0o600)
+                self.assertEqual(self.mod.load_marks(), {"people/alice": {"off": 5, "sig": "0123"}})
+                with (
+                    mock.patch.object(self.mod.os, "fsync", side_effect=KeyboardInterrupt),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    self.mod.save_marks({"people/alice": {"off": 9, "sig": "9999"}})
+                self.assertEqual(list(e.state.glob("marks.*.tmp")), [])
+                self.assertEqual(self.mod.load_marks(), {"people/alice": {"off": 5, "sig": "0123"}})
+
+    def test_dump_parse_when_and_cli_error_guards(self) -> None:
+        with self.assertRaises(ValueError):
+            self.mod.dump({"x": float("nan")})
+        with self.assertRaises(ValueError):
+            self.mod.dump({"x": float("inf")})
+        now = datetime(2026, 12, 20, 12, 0, 0)
+        for bad_when in ("9999999999d", "99999999999999999999h", "\u0661d", "today\n", "x" * 65, ""):
+            self.assertIsNone(self.mod.parse_when(bad_when, now), repr(bad_when))
+        self.assertIsNone(self.mod.parse_when("yesterday", datetime(1, 1, 1, 0, 0, 0)))
+        self.assertIsNone(self.mod.parse_when("9999d", datetime(10, 1, 1, 0, 0, 0)))
+
+        with Env() as e:
+            (e.zlog / "class" / "sipb").write_text(entry("sipb", "i", "Fri Oct 31 09:12:03", "a", "hello"))
+            for args in (
+                ("log", "--class", "sipb", "--last", "0"),
+                ("log", "--class", "sipb", "--last", "-1"),
+                ("log", "--class", "sipb", "--last", "501"),
+                ("log", "--class", "sipb\n"),
+                ("log", "--class", "sipb", "--since", ""),
+                ("log", "--class", "sipb", "--since", "9999999999d"),
+                ("log", "--class", "sipb", "--since", "today\n"),
+                ("log", "--class", "sipb", "--grep", "a\u202eb"),
+                ("log", "--class", "sipb", "--instance", "a\nb"),
+                ("log", "--class", "sipb", "--from", "a\u200bb"),
+                ("frame", "screen\n"),
+            ):
+                p = e.run(BO_LOG, *args)
+                self.assertEqual(p.returncode, 2, args)
+
+            with mock.patch.dict(os.environ, {"BO_ZLOG": str(e.zlog), "BO_STATE": str(e.state)}):
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc = self.mod.main(["log", "--class", "sipb", "--grep", "a\x00b"])
+                self.assertEqual(rc, 2)
+                self.assertIn('"reason":"refused pattern"', buf.getvalue())
+
+                _, tag, _, real_sig, _ = self.mod.read_log("class", "sipb")
+                e.state.mkdir(exist_ok=True, mode=0o700)
+                for bad_off in (True, -1):
+                    (e.state / "marks.json").write_text(json.dumps({tag: {"off": bad_off, "sig": real_sig}}))
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf):
+                        rc = self.mod.main(["log", "--class", "sipb", "--new", "--bodies"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len([ln for ln in buf.getvalue().splitlines() if '"t":"msg"' in ln]), 1, bad_off)
+
+                with mock.patch.object(self.mod, "cmd_log", side_effect=KeyboardInterrupt):
+                    self.assertEqual(self.mod.main(["log", "--class", "sipb"]), 130)
+                for exc in (OverflowError("huge"), RecursionError("deep")):
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf), mock.patch.object(self.mod, "cmd_log", side_effect=exc):
+                        self.assertEqual(self.mod.main(["log", "--class", "sipb"]), 1)
+                    self.assertIn('"reason":"internal limit"', buf.getvalue())
+                    self.assertNotIn("huge", buf.getvalue())
+                    self.assertNotIn("deep", buf.getvalue())
+
+            class UnboundedStream:
+                def read(self, _n: int) -> bytes:
+                    return b"a" * (self.mod_limit * 2)
+
+                mod_limit = self.mod.FRAME_IN_MAX
+
+            fake_stdin = mock.Mock(buffer=UnboundedStream())
+            with mock.patch.object(sys, "stdin", fake_stdin):
+                out = self.mod._read_bounded_stdin(self.mod.FRAME_IN_MAX)
+            self.assertEqual(len(out), self.mod.FRAME_IN_MAX + 1)
 
 
 if __name__ == "__main__":
