@@ -11,14 +11,22 @@ user-immutable flag (uchg) set, so nothing else can add, remove or rename
 entries. Driven by the justfile next to this file; see AGENTS.md.
 """
 
+from __future__ import annotations
+
 import argparse
-import fnmatch
+import errno
+import ipaddress
+import math
 import os
-import re
+import pwd
+import selectors
 import stat
 import subprocess
 import sys
+import time
+import urllib.parse
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 XATTR = "com.djbclark.sfarm"
@@ -28,95 +36,1667 @@ STATIC = {"AGENTS.md": HERE / "AGENTS.md", "CLAUDE.md": "AGENTS.md", "justfile":
 VIEWS = ("by-owner", "by-kind")
 FILES_DEST = "files"
 UNSORTED_DEST = "unsorted"
-WORKTREES_SUFFIX = re.compile(r"[-.]worktrees$")
+WORKTREES_SUFFIXES = ("-worktrees", ".worktrees")
+
+MAX_FILE_BYTES = 1024 * 1024
+MAX_SUBPROCESS_BYTES = 256 * 1024
+MAX_SUBPROCESS_TIMEOUT = 60.0
+SUBPROCESS_TIMEOUT = 15.0
+MAX_LAYOUT_RULES = 10000
+MAX_LAYOUT_PATTERNS = 10000
+MAX_GLOB_LEN = 1024
+MAX_WALK_DEPTH = 64
+MAX_SEGMENT_LEN = 255
+MAX_SCHEME_LEN = 64
+MAX_PEM_HEADER_SCAN = 128
+MAX_UNQUOTE_PASSES = 5
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_DIR_OPEN_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+_FILE_OPEN_FLAGS = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+
+_MACOS_ROOT_ALIASES = frozenset({"var", "tmp", "etc"})
+_ASCII_LOWER_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_REDACTED = "[REDACTED]"
+_REDACTED_PEM = "[REDACTED-PEM]"
+_PEM_DASHES = "-----"
+_PEM_BEGIN = _PEM_DASHES + "BEGIN "
+_PEM_END = _PEM_DASHES + "END "
+_SECRET_KEYS = frozenset(
+    {
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "auth_token",
+        "api_key",
+        "apikey",
+        "token",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "private_key",
+        "sig",
+        "signature",
+        "session_token",
+        "oauth_token",
+        "bearer_token",
+        "csrf_token",
+        "jsessionid",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "x-goog-signature",
+        "x-goog-credential",
+    }
+)
+_MULTI_PART_AUTH_SCHEMES = frozenset({"digest", "aws4-hmac-sha256"})
+_URL_HARD_STOPS = frozenset(" \t\n\r'\"<>)}`\\|")
+_KV_STOPS = frozenset(" \t\n\r'\"<>)}`\\|&;,]")
+_KV_BARE_BOUNDARIES = frozenset(" \t\n\r'\"<>)}`\\|&;,]?#([{/:")
+_PCT_DELIM_CODES = {
+    "23": "#",
+    "3f": "?",
+    "3F": "?",
+    "26": "&",
+    "3b": ";",
+    "3B": ";",
+    "3d": "=",
+    "3D": "=",
+}
+_PCT_DELIM_LAST = frozenset("36bBdDfF")
+_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._")
+_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+_PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_")
+_AUTH_TOKEN_STOPS = frozenset(" \t\n\r,;)]}>\"'")
+_C1_STR_INTROS = frozenset({"\x90", "\x98", "\x9d", "\x9e", "\x9f"})
+_ESC_STR_INTROS = frozenset({"P", "X", "]", "^", "_"})
+_DIR_FSYNC_IGNORED_ERRNOS = frozenset({errno.EINVAL, errno.EROFS, errno.ENOTSUP})
+
+
+def _is_ascii_alpha(ch: str) -> bool:
+    code = ord(ch)
+    return (0x41 <= code <= 0x5A) or (0x61 <= code <= 0x7A)
+
+
+def _strip_ansi_and_controls(text: str, *, allow_newlines: bool = False) -> str:
+    """Strip ECMA-48 escape sequences, C0, DEL, and C1 control characters in O(N)."""
+    if not text or text.isprintable():
+        return text
+    n = len(text)
+    out: list[str] = []
+    seg_start = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        code = ord(ch)
+        if code >= 0x20 and code < 0x7F:
+            i += 1
+            continue
+        if code >= 0xA0:
+            i += 1
+            continue
+        if seg_start < i:
+            out.append(text[seg_start:i])
+        if ch == "\x1b":
+            if i + 1 >= n:
+                i = n
+            else:
+                nxt = text[i + 1]
+                ncode = ord(nxt)
+                if nxt == "[":
+                    j = i + 2
+                    while j < n:
+                        cc = ord(text[j])
+                        if 0x40 <= cc <= 0x7E:
+                            j += 1
+                            break
+                        if 0x20 <= cc <= 0x3F:
+                            j += 1
+                            continue
+                        break
+                    i = j
+                elif nxt in _ESC_STR_INTROS:
+                    j = i + 2
+                    while j < n:
+                        sc = text[j]
+                        if sc == "\x07" or sc == "\x9c":
+                            j += 1
+                            break
+                        if sc == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                            j += 2
+                            break
+                        j += 1
+                    i = j
+                elif 0x20 <= ncode <= 0x2E:
+                    j = i + 2
+                    while j < n and 0x20 <= ord(text[j]) <= 0x2E:
+                        j += 1
+                    if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                        j += 1
+                    i = j
+                elif 0x30 <= ncode <= 0x7E:
+                    i += 2
+                else:
+                    # Leave 0x2F ('/') and non-escape bytes intact after dropping ESC.
+                    i += 1
+        elif ch == "\x9b":
+            j = i + 1
+            while j < n:
+                cc = ord(text[j])
+                if 0x40 <= cc <= 0x7E:
+                    j += 1
+                    break
+                if 0x20 <= cc <= 0x3F:
+                    j += 1
+                    continue
+                break
+            i = j
+        elif ch in _C1_STR_INTROS:
+            j = i + 1
+            while j < n:
+                sc = text[j]
+                if sc == "\x07" or sc == "\x9c":
+                    j += 1
+                    break
+                if sc == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                    j += 2
+                    break
+                j += 1
+            i = j
+        elif ch == "\n":
+            out.append("\n" if allow_newlines else " ")
+            i += 1
+        elif ch == "\t":
+            out.append("\t" if allow_newlines else " ")
+            i += 1
+        else:
+            i += 1
+        seg_start = i
+    if seg_start < n:
+        out.append(text[seg_start:])
+    return "".join(out) if out else ""
+
+
+def _unquote_bounded(value: str, max_passes: int = MAX_UNQUOTE_PASSES) -> str:
+    cur = value
+    for _ in range(max_passes):
+        if "%" not in cur:
+            break
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _is_valid_port(port: str) -> bool:
+    if not port or not port.isascii() or not port.isdigit():
+        return False
+    if port.startswith("0"):
+        return False
+    if len(port) > 5:
+        return False
+    num = int(port)
+    return 1 <= num <= 65535
+
+
+def _is_valid_host_port(candidate: str) -> bool:
+    if not candidate or "@" in candidate:
+        return False
+    if candidate.startswith("["):
+        rb = candidate.find("]")
+        if rb <= 1:
+            return False
+        host_part = candidate[1:rb]
+        rest = candidate[rb + 1 :]
+        try:
+            ipaddress.IPv6Address(host_part)
+        except ValueError:
+            return False
+        if not rest:
+            return True
+        if rest.startswith(":"):
+            return _is_valid_port(rest[1:])
+        return False
+    host, colon, port = candidate.partition(":")
+    if not host:
+        return False
+    if not _HOST_CHARS.issuperset(host):
+        return False
+    if not colon:
+        return True
+    if ":" in port:
+        return False
+    return _is_valid_port(port)
+
+
+def _redact_pem(text: str) -> str:
+    n = len(text)
+    if _PEM_BEGIN not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    miss_labels: set[str] = set()
+    begin_len = len(_PEM_BEGIN)
+    find = text.find
+    while pos < n:
+        start = find(_PEM_BEGIN, pos)
+        if start == -1:
+            if pos < n:
+                out.append(text[pos:])
+            break
+        if pos < start:
+            out.append(text[pos:start])
+        limit = min(n, start + MAX_PEM_HEADER_SCAN)
+        label_start = start + begin_len
+        close = find(_PEM_DASHES, label_start, limit)
+        if close == -1:
+            out.append(text[start:label_start])
+            pos = label_start
+            continue
+        label = text[label_start:close]
+        if not label or not _PEM_LABEL_CHARS.issuperset(label):
+            out.append(text[start:label_start])
+            pos = label_start
+            continue
+        if label in miss_labels:
+            out.append(_REDACTED_PEM)
+            pos = n
+            break
+        end_marker = _PEM_END + label + _PEM_DASHES
+        end_pos = find(end_marker, close + len(_PEM_DASHES))
+        if end_pos == -1:
+            miss_labels.add(label)
+            out.append(_REDACTED_PEM)
+            pos = n
+            break
+        out.append(_REDACTED_PEM)
+        pos = end_pos + len(end_marker)
+    return "".join(out)
+
+
+def _redact_auth_headers(text: str) -> str:
+    lower = text.translate(_ASCII_LOWER_TABLE)
+    if "authorization" not in lower:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        idx = lower.find("authorization", pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        header_start = idx
+        if idx >= 6 and lower[idx - 6 : idx] == "proxy-":
+            header_start = idx - 6
+        if header_start > 0:
+            prev = lower[header_start - 1]
+            if prev.isascii() and (prev.isalnum() or prev == "_"):
+                out.append(text[pos : idx + 13])
+                pos = idx + 13
+                continue
+        j = idx + 13
+        while j < n and text[j] in (" ", "\t"):
+            j += 1
+        if j >= n or text[j] != ":":
+            out.append(text[pos : idx + 13])
+            pos = idx + 13
+            continue
+        j += 1
+        while j < n and text[j] in (" ", "\t"):
+            j += 1
+        out.append(text[pos:j])
+        if j >= n or text[j] in ("\n", "\r"):
+            pos = j
+            continue
+        if text[j] in ('"', "'"):
+            quote = text[j]
+            q_end = j + 1
+            while q_end < n and text[q_end] not in ("\n", "\r"):
+                if text[q_end] == "\\" and q_end + 1 < n and text[q_end + 1] not in ("\n", "\r"):
+                    q_end += 2
+                    continue
+                if text[q_end] == quote:
+                    break
+                q_end += 1
+            if q_end < n and text[q_end] == quote:
+                inner = text[j + 1 : q_end]
+                if inner == _REDACTED:
+                    out.append(text[j : q_end + 1])
+                else:
+                    out.append(quote + _REDACTED + quote)
+                pos = q_end + 1
+            else:
+                out.append(quote + _REDACTED)
+                pos = q_end
+            continue
+        if text.startswith(_REDACTED, j):
+            out.append(_REDACTED)
+            pos = j + len(_REDACTED)
+            continue
+        t1_end = j
+        while t1_end < n and text[t1_end] not in _AUTH_TOKEN_STOPS:
+            t1_end += 1
+        if t1_end == j:
+            pos = j
+            continue
+        t1_lower = lower[j:t1_end]
+        k = t1_end
+        while k < n and text[k] in (" ", "\t"):
+            k += 1
+        if t1_lower in _MULTI_PART_AUTH_SCHEMES and k < n and text[k] not in ("\n", "\r", ";"):
+            end_pos = k
+            in_q = ""
+            while end_pos < n and text[end_pos] not in ("\n", "\r"):
+                ec = text[end_pos]
+                if in_q:
+                    if ec == "\\" and end_pos + 1 < n and text[end_pos + 1] not in ("\n", "\r"):
+                        end_pos += 2
+                        continue
+                    if ec == in_q:
+                        in_q = ""
+                elif ec == ";":
+                    break
+                elif ec in ('"', "'"):
+                    in_q = ec
+                end_pos += 1
+            out.append(_REDACTED)
+            pos = end_pos
+            continue
+        if k > t1_end and k < n and text[k] in ('"', "'"):
+            quote = text[k]
+            q_end = k + 1
+            while q_end < n and text[q_end] not in ("\n", "\r"):
+                if text[q_end] == "\\" and q_end + 1 < n and text[q_end + 1] not in ("\n", "\r"):
+                    q_end += 2
+                    continue
+                if text[q_end] == quote:
+                    q_end += 1
+                    break
+                q_end += 1
+            out.append(_REDACTED)
+            pos = q_end
+            continue
+        if k > t1_end and k + 1 < n and text[k] == "\\" and text[k + 1] in ('"', "'"):
+            quote = text[k + 1]
+            q_end = k + 2
+            while q_end < n and text[q_end] not in ("\n", "\r"):
+                if text[q_end] == "\\" and q_end + 1 < n:
+                    if text[q_end + 1] == quote:
+                        q_end += 2
+                        break
+                    if text[q_end + 1] not in ("\n", "\r"):
+                        q_end += 2
+                        continue
+                q_end += 1
+            out.append(_REDACTED)
+            pos = q_end
+            continue
+        if k > t1_end and k < n and text[k] not in _AUTH_TOKEN_STOPS:
+            t2_end = k
+            while t2_end < n and text[t2_end] not in _AUTH_TOKEN_STOPS:
+                t2_end += 1
+            out.append(_REDACTED)
+            pos = t2_end
+            continue
+        out.append(_REDACTED)
+        pos = t1_end
+    return "".join(out)
+
+
+def _match_pct_delim(text: str, i: int, n: int) -> tuple[str, int, int]:
+    """If text[i:] encodes ?, #, &, ;, or = (up to MAX_UNQUOTE_PASSES), return (char, end, passes)."""
+    if i >= n or text[i] != "%":
+        return "", -1, 0
+    k = i + 1
+    passes = 1
+    while passes < MAX_UNQUOTE_PASSES and k + 2 <= n and text[k : k + 2] == "25":
+        k += 2
+        passes += 1
+    if k + 2 > n:
+        return "", -1, 0
+    ch = _PCT_DELIM_CODES.get(text[k : k + 2])
+    if ch is None:
+        return "", -1, 0
+    return ch, k + 2, passes
+
+
+def _find_key_start(text: str, eq_pos: int, pos: int) -> tuple[int, bool]:
+    """Walk back from eq_pos (never before pos) to locate the parameter key start and validity."""
+    kmin = max(pos, eq_pos - 128)
+    k = eq_pos
+    key_chars = _KEY_CHARS
+    pct_codes = _PCT_DELIM_CODES
+    pct_last = _PCT_DELIM_LAST
+    while k > kmin:
+        ch = text[k - 1]
+        if ch not in key_chars and ch != "%":
+            break
+        if k >= 3 and ch in pct_last:
+            tail_code = text[k - 2 : k]
+            if tail_code in pct_codes:
+                q = k - 2
+                passes = 1
+                while passes < MAX_UNQUOTE_PASSES and q >= 2 and text[q - 2 : q] == "25":
+                    q -= 2
+                    passes += 1
+                if q >= 1 and text[q - 1] == "%":
+                    return k, pct_codes[tail_code] != "="
+        k -= 1
+    if k == 0 or text[k - 1] in _KV_BARE_BOUNDARIES:
+        return k, True
+    return k, False
+
+
+def _scan_auth_and_at(
+    text: str, after: int, n: int, no_at_until: int
+) -> tuple[int, int, int, int, int]:
+    """Return (delim_idx, at_idx, slash_at, scan_end, no_at_until) for URL authority scanning."""
+    delim_idx = -1
+    at_idx = -1
+    slash_at = -1
+    in_bracket = False
+    j = after
+    while j < n:
+        ch = text[j]
+        if ch in _URL_HARD_STOPS:
+            break
+        if ch in ("?", "#"):
+            if delim_idx == -1:
+                delim_idx = j
+            break
+        if delim_idx != -1 and ch in (",", ";"):
+            break
+        if ch == "[":
+            in_bracket = True
+        elif ch == "]":
+            if in_bracket:
+                in_bracket = False
+            else:
+                break
+        elif ch == ":" and j + 2 < n and text[j + 1] == "/" and text[j + 2] == "/":
+            if delim_idx == -1:
+                min_s = max(after, j - MAX_SCHEME_LEN)
+                sstart = j
+                while sstart > min_s and text[sstart - 1] in _SCHEME_CHARS:
+                    sstart -= 1
+                if sstart > after and text[sstart - 1] in (",", ";"):
+                    return sstart - 1, at_idx, slash_at, j, no_at_until
+                if after >= no_at_until:
+                    k = j + 3
+                    after_scheme = k
+                    found_at = -1
+                    while k < n:
+                        kc = text[k]
+                        if kc in _URL_HARD_STOPS or kc in (",", ";", "?", "#"):
+                            break
+                        if kc == ":" and k + 2 < n and text[k + 1] == "/" and text[k + 2] == "/":
+                            if found_at != -1:
+                                break
+                            k += 3
+                            after_scheme = k
+                            continue
+                        if kc == "@" and (k == after_scheme or text[k - 1] != "/"):
+                            found_at = k
+                        k += 1
+                    if found_at != -1:
+                        return j, found_at, slash_at, k, no_at_until
+                    no_at_until = max(no_at_until, k)
+                delim_idx = sstart
+            return delim_idx, at_idx, slash_at, j, no_at_until
+        elif ch == "@":
+            if delim_idx == -1 or text[j - 1] != "/":
+                at_idx = j
+            elif slash_at == -1:
+                slash_at = j
+        elif ch == "/" and delim_idx == -1:
+            delim_idx = j
+        j += 1
+    if delim_idx == -1:
+        delim_idx = j
+    return delim_idx, at_idx, slash_at, j, no_at_until
+
+
+def _scrub_kv_params(text: str, depth: int) -> str:
+    has_pct_eq = "%" in text and ("3d" in text or "3D" in text)
+    if "=" not in text and not has_pct_eq:
+        return text
+    n = len(text)
+    find = text.find
+    ne = find("=", 0)
+    n3d = find("3d", 0) if has_pct_eq else -1
+    n3D = find("3D", 0) if has_pct_eq else -1
+    next_pct = find("%", 0)
+    out: list[str] = []
+    emit_pos = 0
+    pos = 0
+    last_clean_vend = 0
+    secret_keys = _SECRET_KEYS
+    kv_stops = _KV_STOPS
+    key_chars = _KEY_CHARS
+    bare_bounds = _KV_BARE_BOUNDARIES
+    lower_tbl = _ASCII_LOWER_TABLE
+    redacted = _REDACTED
+    redacted_len = len(redacted)
+    while pos < n:
+        if 0 <= ne < pos:
+            ne = find("=", pos)
+        peq_pos = -1
+        peq_end = -1
+        peq_passes = 0
+        while n3d != -1 or n3D != -1:
+            if 0 <= n3d < pos:
+                n3d = find("3d", pos)
+                continue
+            if 0 <= n3D < pos:
+                n3D = find("3D", pos)
+                continue
+            if n3d != -1 and (n3D == -1 or n3d < n3D):
+                t = n3d
+                is_lower = True
+            else:
+                t = n3D
+                is_lower = False
+            if ne != -1 and t > ne:
+                break
+            q = t
+            passes = 1
+            while passes < MAX_UNQUOTE_PASSES and q >= 2 and text[q - 2 : q] == "25":
+                q -= 2
+                passes += 1
+            if q >= 1 and text[q - 1] == "%" and q - 1 >= pos:
+                peq_pos = q - 1
+                peq_end = t + 2
+                peq_passes = passes
+                break
+            if is_lower:
+                n3d = find("3d", t + 2)
+            else:
+                n3D = find("3D", t + 2)
+        if peq_pos != -1 and (ne == -1 or peq_pos < ne):
+            eq_pos = peq_pos
+            eq_end = peq_end
+            eq_passes = peq_passes
+        elif ne != -1:
+            eq_pos = ne
+            eq_end = ne + 1
+            eq_passes = 0
+        else:
+            break
+        vstart = eq_end
+        if 0 <= next_pct < vstart:
+            next_pct = find("%", vstart)
+        can_check_val = depth < 3 and vstart >= last_clean_vend and next_pct != -1
+        # Fast path: 1-char key directly preceded by start-of-string or an unambiguous delimiter.
+        if (
+            eq_pos > pos
+            and text[eq_pos - 1] in key_chars
+            and (eq_pos == 1 or text[eq_pos - 2] in bare_bounds)
+        ):
+            kstart = eq_pos - 1
+            valid_boundary = True
+        else:
+            kstart, valid_boundary = _find_key_start(text, eq_pos, pos)
+        if not valid_boundary or kstart == eq_pos:
+            pos = vstart
+            continue
+        klen = eq_pos - kstart
+        is_secret = False
+        if klen >= 3:
+            raw_key = text[kstart:eq_pos]
+            if "%" in raw_key:
+                key_lower = _unquote_bounded(raw_key).translate(lower_tbl)
+            elif raw_key.islower():
+                key_lower = raw_key
+            else:
+                key_lower = raw_key.translate(lower_tbl)
+            is_secret = key_lower in secret_keys
+        if is_secret:
+            if text.startswith(redacted, vstart):
+                pos = vstart + redacted_len
+                continue
+            vend = vstart
+            while vend < n:
+                vc = text[vend]
+                if vc in kv_stops or vc == "?" or vc == "#":
+                    break
+                if vc == ":" and vend + 2 < n and text[vend + 1] == "/" and text[vend + 2] == "/":
+                    break
+                if eq_passes > 0 and vc == "%":
+                    pch, _, ppasses = _match_pct_delim(text, vend, n)
+                    if pch in ("?", "#", "&", ";") and ppasses <= eq_passes:
+                        break
+                vend += 1
+            out.append(text[emit_pos:vstart])
+            out.append(redacted)
+            emit_pos = vend
+            pos = vend
+            continue
+        if not can_check_val:
+            pos = vstart
+            continue
+        vend = vstart
+        while vend < n:
+            vc = text[vend]
+            if vc in kv_stops or vc == "?" or vc == "#":
+                break
+            if vc == ":" and vend + 2 < n and text[vend + 1] == "/" and text[vend + 2] == "/":
+                break
+            if eq_passes > 0 and vc == "%":
+                pch, _, ppasses = _match_pct_delim(text, vend, n)
+                if pch in ("?", "#", "&", ";") and ppasses <= eq_passes:
+                    break
+            vend += 1
+        if next_pct < vend:
+            val = text[vstart:vend]
+            decoded_val = _unquote_bounded(val)
+            if decoded_val != val:
+                if "://" in decoded_val:
+                    scrubbed_val = _scrub_urls(decoded_val, depth + 1)
+                else:
+                    scrubbed_val = decoded_val
+                if "=" in scrubbed_val or ("%" in scrubbed_val and ("3d" in scrubbed_val or "3D" in scrubbed_val)):
+                    scrubbed_val = _scrub_kv_params(scrubbed_val, depth + 1)
+                if scrubbed_val != decoded_val:
+                    out.append(text[emit_pos:vstart])
+                    out.append(redacted)
+                    emit_pos = vend
+                    pos = vend
+                    continue
+            last_clean_vend = vend
+        pos = vstart
+    if emit_pos == 0:
+        return text
+    if emit_pos < n:
+        out.append(text[emit_pos:])
+    return "".join(out)
+
+
+def _scrub_urls(text: str, depth: int) -> str:
+    n = len(text)
+    if "://" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    no_at_until = 0
+    find = text.find
+    scheme_chars = _SCHEME_CHARS
+    while pos < n:
+        idx = find("://", pos)
+        if idx == -1:
+            if pos < n:
+                out.append(text[pos:])
+            break
+        min_scheme = max(pos, idx - MAX_SCHEME_LEN)
+        sstart = idx
+        while sstart > min_scheme and text[sstart - 1] in scheme_chars:
+            sstart -= 1
+        # Advance past leading digits/punctuation (e.g. "31mhttps://") to the scheme's first letter.
+        while sstart < idx and not _is_ascii_alpha(text[sstart]):
+            sstart += 1
+        if sstart == idx:
+            out.append(text[pos : idx + 3])
+            pos = idx + 3
+            continue
+        after = idx + 3
+        out.append(text[pos:after])
+        delim_idx, at_idx, slash_at, scan_end, no_at_until = _scan_auth_and_at(
+            text, after, n, no_at_until
+        )
+        raw_cand = text[after:delim_idx]
+        # Strip trailing comma/semicolon from candidate only when no '@' userinfo is present.
+        if at_idx == -1 and slash_at == -1:
+            c_trim = raw_cand.rstrip(",;")
+            if c_trim != raw_cand:
+                delim_idx = after + len(c_trim)
+                raw_cand = c_trim
+        if at_idx != -1 and at_idx < delim_idx:
+            # Explicit userinfo before first '/', '?', or '#'.
+            out.append(_REDACTED + "@")
+            pos = at_idx + 1
+            continue
+        if raw_cand == "" and delim_idx < n and text[delim_idx] == "/":
+            # e.g. file:///path or scheme:///@alice
+            pos = delim_idx
+            continue
+        if at_idx != -1 and at_idx < scan_end:
+            # Non-slash '@' after '/' (or chained '://') indicates embedded userinfo/password.
+            out.append(_REDACTED + "@")
+            pos = at_idx + 1
+            continue
+        if _is_valid_host_port(raw_cand):
+            out.append(text[after:delim_idx])
+            pos = delim_idx
+            continue
+        # Candidate failed strict host[:port] validation (e.g. dangling colon, dotted,
+        # leading-zero port, port 0, or malformed userinfo).
+        if slash_at != -1 and slash_at < scan_end:
+            out.append(_REDACTED + "@")
+            pos = slash_at + 1
+            continue
+        if raw_cand:
+            out.append(_REDACTED)
+            pos = delim_idx
+            continue
+        pos = after
+    return "".join(out)
+
+
+def _scrub_urls_and_kv(text: str, depth: int = 0) -> str:
+    scrubbed = _scrub_urls(text, depth)
+    return _scrub_kv_params(scrubbed, depth)
+
+
+def _sanitize_text(text: str, *, allow_newlines: bool = False) -> str:
+    """Converged O(N) sanitizer for diagnostics, stderr, and error messages."""
+    if type(text) is not str:
+        text = str(text)
+    cleaned = _strip_ansi_and_controls(text, allow_newlines=allow_newlines)
+    cleaned = _redact_pem(cleaned)
+    cleaned = _redact_auth_headers(cleaned)
+    cleaned = _scrub_urls_and_kv(cleaned, 0)
+    return cleaned
+
+
+def _has_control_or_nul(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            return True
+    return False
+
+
+def _has_file_control_or_nul(text: str) -> bool:
+    """Reject NUL, C0 (except LF, TAB, and CR in CRLF), DEL, and C1 control characters."""
+    n = len(text)
+    for i, ch in enumerate(text):
+        code = ord(ch)
+        if code == 0x09 or code == 0x0A:
+            continue
+        if code == 0x0D:
+            if i + 1 < n and text[i + 1] == "\n":
+                continue
+            return True
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            return True
+    return False
+
+
+def _split_lines_strict(text: str) -> list[str]:
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    out: list[str] = []
+    for line in lines:
+        if line.endswith("\r"):
+            out.append(line[:-1])
+        else:
+            out.append(line)
+    return out
+
+
+def _is_safe_root_dir_stat(st: os.stat_result) -> bool:
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid != 0:
+        return False
+    return not ((st.st_mode & 0o022) != 0 and not (st.st_mode & stat.S_ISVTX))
+
+
+def _validate_path_text(path: str | os.PathLike[str], label: str = "path") -> str:
+    raw = os.fspath(path)
+    if type(raw) is not str or not raw:
+        raise RuntimeError(f"invalid {label}: path must be non-empty text")
+    if _has_control_or_nul(raw):
+        raise RuntimeError(f"invalid {label}: path contains control characters or NUL")
+    return raw
+
+
+def _validate_cli_path(path: str | os.PathLike[str], label: str = "path") -> str:
+    raw = _validate_path_text(path, label)
+    if raw.startswith("-"):
+        raise RuntimeError(f"invalid {label}: path must not start with '-'")
+    return raw
+
+
+def _validate_rel_path(rel: str, label: str = "relative path") -> list[str]:
+    if type(rel) is not str or not rel:
+        raise RuntimeError(f"invalid {label}: empty path")
+    if _has_control_or_nul(rel):
+        raise RuntimeError(f"invalid {label}: contains control characters or NUL")
+    if rel.startswith("/") or "\\" in rel:
+        raise RuntimeError(f"invalid {label}: must be a relative POSIX path")
+    parts = rel.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise RuntimeError(f"invalid {label}: invalid segment in '{_sanitize_text(rel)}'")
+        if len(part) > MAX_SEGMENT_LEN:
+            raise RuntimeError(f"invalid {label}: segment too long")
+    return parts
+
+
+def _open_macos_root_alias(root_fd: int, part: str) -> int | None:
+    """Resolve macOS root symlink alias (/var, /tmp, /etc -> private/<part>) safely."""
+    if sys.platform != "darwin" or part not in _MACOS_ROOT_ALIASES:
+        return None
+    if not _is_safe_root_dir_stat(os.fstat(root_fd)):
+        raise RuntimeError(f"unsafe root directory for alias '{part}'")
+    try:
+        link_st = os.lstat(part, dir_fd=root_fd)
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect root alias '{part}': {_sanitize_text(str(exc))}") from exc
+    if not stat.S_ISLNK(link_st.st_mode) or link_st.st_uid != 0:
+        raise RuntimeError(f"unsafe root alias symlink '{part}'")
+    try:
+        target = os.readlink(part, dir_fd=root_fd)
+    except OSError as exc:
+        raise RuntimeError(f"cannot read root alias '{part}': {_sanitize_text(str(exc))}") from exc
+    if target not in (f"private/{part}", f"/private/{part}"):
+        raise RuntimeError(f"unexpected root alias target for '{part}'")
+    try:
+        private_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=root_fd)
+    except OSError as exc:
+        raise RuntimeError(f"cannot open /private for alias '{part}': {_sanitize_text(str(exc))}") from exc
+    try:
+        if not _is_safe_root_dir_stat(os.fstat(private_fd)):
+            raise RuntimeError("unsafe /private directory metadata")
+        try:
+            target_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=private_fd)
+        except OSError as exc:
+            raise RuntimeError(f"cannot open /private/{part}: {_sanitize_text(str(exc))}") from exc
+        if not _is_safe_root_dir_stat(os.fstat(target_fd)):
+            os.close(target_fd)
+            raise RuntimeError(f"unsafe /private/{part} directory metadata")
+        return target_fd
+    finally:
+        os.close(private_fd)
+
+
+def _is_symlink_at(dir_fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.lstat(name, dir_fd=dir_fd).st_mode)
+    except OSError:
+        return False
+
+
+def _open_dir_fd_with_path(
+    path: str | os.PathLike[str],
+    *,
+    base_fd: int | None = None,
+    allow_dotdot: bool = False,
+) -> tuple[int, str]:
+    raw = _validate_path_text(path)
+    is_abs = raw.startswith("/")
+    raw_parts = raw.split("/")
+    parts = [p for p in raw_parts if p and p != "."]
+    if not allow_dotdot and ".." in parts:
+        raise RuntimeError(f"path traversal '..' rejected: {_sanitize_text(raw)}")
+    if is_abs:
+        cur_fd = os.open("/", _DIR_OPEN_FLAGS)
+        resolved: list[str] = []
+    elif base_fd is not None:
+        cur_fd = os.dup(base_fd)
+        resolved = []
+    else:
+        cur_fd = os.open(".", _DIR_OPEN_FLAGS)
+        resolved = []
+    try:
+        for idx, part in enumerate(parts):
+            if part == "..":
+                next_fd = os.open("..", _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                if resolved:
+                    resolved.pop()
+                continue
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (
+                    exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, part)
+                ):
+                    if is_abs and idx == 0:
+                        alias_fd = _open_macos_root_alias(cur_fd, part)
+                        if alias_fd is not None:
+                            os.close(cur_fd)
+                            cur_fd = alias_fd
+                            resolved = ["private", part]
+                            continue
+                    raise RuntimeError(
+                        f"symlink or symlink loop rejected in path: {_sanitize_text(raw)}"
+                    ) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+            resolved.append(part)
+        if is_abs:
+            norm = "/" + "/".join(resolved)
+        else:
+            norm = "/".join(resolved) if resolved else "."
+        return cur_fd, norm
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _open_dir_fd(
+    path: str | os.PathLike[str],
+    *,
+    base_fd: int | None = None,
+    allow_dotdot: bool = False,
+) -> int:
+    fd, _ = _open_dir_fd_with_path(path, base_fd=base_fd, allow_dotdot=allow_dotdot)
+    return fd
+
+
+def _open_rel_dir_fd(root_fd: int, parts: list[str]) -> int:
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part or "\\" in part or _has_control_or_nul(part):
+                raise RuntimeError(f"invalid directory segment: {_sanitize_text(part)}")
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (
+                    exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, part)
+                ):
+                    raise RuntimeError(
+                        f"symlink encountered in directory path: {_sanitize_text(part)}"
+                    ) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _read_regular_file_text_at(
+    parent_fd: int,
+    leaf: str,
+    *,
+    max_bytes: int = MAX_FILE_BYTES,
+    display_name: str = "",
+) -> str:
+    label = _sanitize_text(display_name or leaf)
+    if not leaf or leaf in (".", "..") or "/" in leaf or "\\" in leaf or _has_control_or_nul(leaf):
+        raise RuntimeError(f"invalid file name: {label}")
+    try:
+        fd = os.open(leaf, _FILE_OPEN_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"symlink or symlink loop rejected: {label}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"not a regular file: {label}")
+        if st.st_size > max_bytes:
+            raise RuntimeError(f"file exceeds {max_bytes} bytes: {label}")
+        chunks: list[bytes] = []
+        total = 0
+        cap = max_bytes + 1
+        while total < cap:
+            try:
+                chunk = os.read(fd, min(65536, cap - total))
+            except BlockingIOError as exc:
+                raise RuntimeError(f"non-blocking read failed on {label}") from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError(f"file exceeds {max_bytes} bytes: {label}")
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if b"\x00" in data:
+        raise RuntimeError(f"NUL byte rejected in {label}")
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"invalid UTF-8 in {label}") from exc
+    if _has_file_control_or_nul(text):
+        raise RuntimeError(f"control character rejected in {label}")
+    return text
+
+
+def _read_regular_file_text(
+    path: str | os.PathLike[str],
+    *,
+    max_bytes: int = MAX_FILE_BYTES,
+) -> str:
+    raw = _validate_path_text(path)
+    if raw.endswith("/"):
+        raise RuntimeError(f"expected file path, got directory path: {_sanitize_text(raw)}")
+    parent_str, sep, leaf = raw.rpartition("/")
+    if not sep:
+        parent_str = "."
+    elif parent_str == "":
+        parent_str = "/"
+    parent_fd = _open_dir_fd(parent_str, allow_dotdot=True)
+    try:
+        return _read_regular_file_text_at(parent_fd, leaf, max_bytes=max_bytes, display_name=raw)
+    finally:
+        os.close(parent_fd)
+
+
+def _validated_home(env: dict[str, str] | None = None) -> Path:
+    mapping = os.environ if env is None else env
+    if "HOME" not in mapping:
+        try:
+            home_str = pwd.getpwuid(os.getuid()).pw_dir
+        except (KeyError, OSError) as exc:
+            raise RuntimeError("HOME is unset and passwd lookup failed") from exc
+    else:
+        home_str = mapping["HOME"]
+    if type(home_str) is not str or not home_str:
+        raise RuntimeError("HOME must be a non-empty absolute path")
+    if _has_control_or_nul(home_str):
+        raise RuntimeError("HOME contains control characters or NUL")
+    if home_str.startswith("~"):
+        raise RuntimeError("HOME must not contain an unexpanded tilde")
+    if not home_str.startswith("/"):
+        raise RuntimeError("HOME must be an absolute path")
+    parts = [p for p in home_str.split("/") if p and p != "."]
+    if ".." in parts:
+        raise RuntimeError("HOME must not contain '..' components")
+    try:
+        fd, norm = _open_dir_fd_with_path(home_str)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError("HOME contains a symlink or symlink loop") from exc
+        raise RuntimeError(f"HOME is not an accessible directory: {_sanitize_text(str(exc))}") from exc
+    os.close(fd)
+    return Path(norm)
+
+
+def _expand_path_arg(raw: str | os.PathLike[str], home: Path, label: str) -> Path:
+    text = _validate_path_text(raw, label)
+    if text == "~":
+        return home
+    if text.startswith("~/"):
+        rest = text[2:]
+        if not rest:
+            return home
+        return Path(os.path.join(str(home), rest))
+    if text.startswith("~"):
+        raise RuntimeError(f"invalid {label}: unsupported tilde expansion")
+    if text.startswith("/"):
+        return Path(text)
+    return Path(os.path.join(os.getcwd(), text))
+
+
+def _validate_timeout(timeout: object) -> float:
+    if type(timeout) is bool:
+        raise ValueError("timeout must be a positive finite number, not bool")
+    if type(timeout) not in (int, float):
+        raise ValueError("timeout must be a positive finite number")
+    try:
+        val = float(timeout)
+    except OverflowError as exc:
+        raise ValueError("timeout overflows float") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError("timeout must be a positive finite number")
+    return min(val, MAX_SUBPROCESS_TIMEOUT)
+
+
+def _run_bounded(
+    argv: list[str],
+    *,
+    timeout: float = SUBPROCESS_TIMEOUT,
+    max_bytes: int = MAX_SUBPROCESS_BYTES,
+) -> tuple[int, str, str]:
+    eff_timeout = _validate_timeout(timeout)
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_FILE_BYTES:
+        raise ValueError("max_bytes must be a positive int <= MAX_FILE_BYTES")
+    if not argv or any(type(a) is not str or "\x00" in a for a in argv):
+        raise ValueError("invalid subprocess argv")
+    if not argv[0] or argv[0].startswith("-"):
+        raise ValueError("invalid subprocess executable")
+    deadline = time.monotonic() + eff_timeout
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise RuntimeError(
+            f"failed to run {_sanitize_text(argv[0])}: {_sanitize_text(str(exc))}"
+        ) from exc
+    out_buf: list[bytes] = []
+    err_buf: list[bytes] = []
+    total = 0
+    sel = selectors.DefaultSelector()
+    try:
+        if proc.stdout is not None:
+            try:
+                os.set_blocking(proc.stdout.fileno(), False)
+            except OSError:
+                pass
+            sel.register(proc.stdout, selectors.EVENT_READ, data=out_buf)
+        if proc.stderr is not None:
+            try:
+                os.set_blocking(proc.stderr.fileno(), False)
+            except OSError:
+                pass
+            sel.register(proc.stderr, selectors.EVENT_READ, data=err_buf)
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                raise RuntimeError(f"subprocess timed out: {_sanitize_text(argv[0])}")
+            events = sel.select(timeout=remaining)
+            if not events:
+                continue
+            for key, _ in events:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    proc.kill()
+                    raise RuntimeError(f"subprocess output exceeded limit: {_sanitize_text(argv[0])}")
+                key.data.append(chunk)
+        wait_rem = max(0.1, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=wait_rem)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            raise RuntimeError(f"subprocess timed out: {_sanitize_text(argv[0])}") from exc
+    finally:
+        for key in list(sel.get_map().values()):
+            try:
+                sel.unregister(key.fileobj)
+            except (KeyError, OSError):
+                pass
+            try:
+                key.fileobj.close()
+            except OSError:
+                pass
+        sel.close()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if type(rc) is not int:
+        raise RuntimeError(f"invalid subprocess exit code for {_sanitize_text(argv[0])}")
+    stdout_text = b"".join(out_buf).decode("utf-8", errors="replace")
+    stderr_text = b"".join(err_buf).decode("utf-8", errors="replace")
+    return rc, stdout_text, stderr_text
+
+
+def _parse_class(pattern: str, start: int) -> tuple[bool, set[str], list[tuple[str, str]], int] | None:
+    m = len(pattern)
+    j = start + 1
+    if j >= m:
+        return None
+    neg = False
+    if pattern[j] == "!":
+        neg = True
+        j += 1
+    if j >= m:
+        return None
+    body_start = j
+    if pattern[j] == "]":
+        j += 1
+    while j < m and pattern[j] != "]":
+        j += 1
+    if j >= m:
+        return None
+    body = pattern[body_start:j]
+    chars: set[str] = set()
+    ranges: list[tuple[str, str]] = []
+    k = 0
+    blen = len(body)
+    while k < blen:
+        if k + 2 < blen and body[k + 1] == "-":
+            ranges.append((body[k], body[k + 2]))
+            k += 3
+        else:
+            chars.add(body[k])
+            k += 1
+    return neg, chars, ranges, j + 1
+
+
+def _compile_glob(pattern: str) -> list[tuple[str, Any]]:
+    tokens: list[tuple[str, Any]] = []
+    lit_buf: list[str] = []
+    i = 0
+    m = len(pattern)
+
+    def flush_lit() -> None:
+        if lit_buf:
+            tokens.append(("lits", "".join(lit_buf)))
+            lit_buf.clear()
+
+    while i < m:
+        ch = pattern[i]
+        if ch == "*":
+            flush_lit()
+            if not tokens or tokens[-1][0] != "star":
+                tokens.append(("star", None))
+            i += 1
+        elif ch == "?":
+            flush_lit()
+            tokens.append(("any", None))
+            i += 1
+        elif ch == "[":
+            parsed = _parse_class(pattern, i)
+            if parsed is None:
+                lit_buf.append(ch)
+                i += 1
+            else:
+                flush_lit()
+                neg, chars, ranges, nxt = parsed
+                tokens.append(("class", (neg, chars, ranges)))
+                i = nxt
+        else:
+            lit_buf.append(ch)
+            i += 1
+    flush_lit()
+    return tokens
+
+
+def _char_in_class(ch: str, spec: tuple[bool, set[str], list[tuple[str, str]]]) -> bool:
+    neg, chars, ranges = spec
+    matched = ch in chars
+    if not matched:
+        for lo, hi in ranges:
+            if lo <= ch <= hi:
+                matched = True
+                break
+    return (not matched) if neg else matched
+
+
+def _glob_match_tokens(name: str, tokens: list[tuple[str, Any]]) -> bool:
+    """Exact iterative glob matcher with O(N+M) literal-skip star backtracking."""
+    sn = len(name)
+    pn = len(tokens)
+    si = 0
+    pi = 0
+    star_pi = -1
+    star_si = -1
+    while si < sn or pi < pn:
+        if pi < pn:
+            kind, val = tokens[pi]
+            if kind == "star":
+                star_pi = pi
+                star_si = si
+                pi += 1
+                continue
+            if kind == "lits":
+                lit = str(val)
+                if si + len(lit) <= sn and name.startswith(lit, si):
+                    si += len(lit)
+                    pi += 1
+                    continue
+                if star_pi == pi - 1:
+                    found = name.find(lit, star_si + 1)
+                    if found == -1:
+                        return False
+                    star_si = found
+                    si = found + len(lit)
+                    pi += 1
+                    continue
+            elif kind == "any":
+                if si < sn:
+                    si += 1
+                    pi += 1
+                    continue
+            elif kind == "class" and si < sn and _char_in_class(name[si], val):
+                si += 1
+                pi += 1
+                continue
+        if star_pi != -1 and star_si < sn:
+            star_si += 1
+            si = star_si
+            pi = star_pi + 1
+            continue
+        return False
+    return True
+
+
+def _glob_match(name: str, pattern: str) -> bool:
+    return _glob_match_tokens(name, _compile_glob(pattern))
+
+
+def _strip_worktrees_suffix(name: str) -> str:
+    for suffix in WORKTREES_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
 
 
 class Entry:
-    def __init__(self, path):
+    def __init__(self, path: Path) -> None:
         self.path = path
         self.name = path.name
         self.kind, self.parent, self.owner = classify(path)
 
 
-def classify(path):
+def classify(path: Path) -> tuple[str, str | None, str | None]:
     """Return (kind, worktree parent name or None, origin owner or None)."""
-    if path.is_symlink():
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
         return "link", None, None
-    if not path.is_dir():
+    if not stat.S_ISDIR(st.st_mode):
         return "file", None, None
+    dir_fd = _open_dir_fd(path)
+    try:
+        try:
+            dotgit_st = os.lstat(".git", dir_fd=dir_fd)
+        except FileNotFoundError:
+            return "dir", None, None
+    finally:
+        os.close(dir_fd)
     dotgit = path / ".git"
-    if dotgit.is_dir():
+    if stat.S_ISLNK(dotgit_st.st_mode):
+        raise RuntimeError(f"'.git' must not be a symlink: {_sanitize_text(str(dotgit))}")
+    if stat.S_ISDIR(dotgit_st.st_mode):
         return "repo", None, origin_owner(dotgit)
-    if dotgit.is_file():
+    if stat.S_ISREG(dotgit_st.st_mode):
         common = common_git_dir(dotgit)
         if common is None:
             return "worktree", None, None
         # .../<repo>/.git -> <repo>; .../.git/modules/<sub> -> <sub>
         parent = common.parent.name if common.name == ".git" else common.name
         return "worktree", parent, origin_owner(common)
-    return "dir", None, None
+    raise RuntimeError(f"'.git' is not a regular file or directory: {_sanitize_text(str(dotgit))}")
 
 
-def common_git_dir(gitfile):
+def common_git_dir(gitfile: Path) -> Path | None:
     """Follow a worktree's .git file to the repository's shared git directory."""
+    gitfile_path = Path(_validate_path_text(gitfile, "gitfile"))
     try:
-        m = re.match(r"gitdir:\s*(.+)", gitfile.read_text().strip())
-        if not m:
+        content = _read_regular_file_text(gitfile_path, max_bytes=MAX_FILE_BYTES)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    lines = _split_lines_strict(content)
+    non_empty = [line for line in lines if line]
+    if not non_empty:
+        return None
+    if len(non_empty) > 1:
+        raise RuntimeError(f"unexpected multi-line .git file: {_sanitize_text(str(gitfile_path))}")
+    line = non_empty[0]
+    if not line.startswith("gitdir:"):
+        return None
+    target = line[7:].strip()
+    if not target:
+        return None
+    if _has_control_or_nul(target):
+        raise RuntimeError(f"control character rejected in gitdir target: {_sanitize_text(str(gitfile_path))}")
+    parent_fd, parent_norm = _open_dir_fd_with_path(gitfile_path.parent, allow_dotdot=True)
+    try:
+        is_abs = target.startswith("/")
+        try:
+            gitdir_fd, gitdir_norm = _open_dir_fd_with_path(
+                target,
+                base_fd=None if is_abs else parent_fd,
+                allow_dotdot=True,
+            )
+        except (FileNotFoundError, NotADirectoryError):
             return None
-        gitdir = (gitfile.parent / m.group(1)).resolve()
-        commondir = gitdir / "commondir"
-        if commondir.is_file():
-            return (gitdir / commondir.read_text().strip()).resolve()
-        return gitdir
-    except OSError:
+        if not is_abs:
+            gitdir_norm = os.path.normpath(os.path.join(parent_norm, target))
+        try:
+            try:
+                commondir_text = _read_regular_file_text_at(
+                    gitdir_fd,
+                    "commondir",
+                    max_bytes=MAX_FILE_BYTES,
+                    display_name=f"{gitdir_norm}/commondir",
+                )
+            except (FileNotFoundError, NotADirectoryError):
+                return Path(gitdir_norm)
+            cd_lines = [cl for cl in _split_lines_strict(commondir_text) if cl]
+            if not cd_lines:
+                return Path(gitdir_norm)
+            if len(cd_lines) > 1:
+                raise RuntimeError(
+                    f"unexpected multi-line commondir: {_sanitize_text(gitdir_norm)}/commondir"
+                )
+            common_target = cd_lines[0].strip()
+            if not common_target:
+                return Path(gitdir_norm)
+            if _has_control_or_nul(common_target):
+                raise RuntimeError(
+                    f"control character rejected in commondir: {_sanitize_text(gitdir_norm)}/commondir"
+                )
+            common_is_abs = common_target.startswith("/")
+            try:
+                common_fd, common_norm = _open_dir_fd_with_path(
+                    common_target,
+                    base_fd=None if common_is_abs else gitdir_fd,
+                    allow_dotdot=True,
+                )
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            os.close(common_fd)
+            if not common_is_abs:
+                common_norm = os.path.normpath(os.path.join(gitdir_norm, common_target))
+            return Path(common_norm)
+        finally:
+            os.close(gitdir_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _extract_remote_owner(raw_url: str) -> str | None:
+    if _has_control_or_nul(raw_url):
+        raise RuntimeError(f"control character rejected in remote URL: {_sanitize_text(raw_url)}")
+    url = raw_url
+    q_idx = url.find("?")
+    h_idx = url.find("#")
+    cut = len(url)
+    if q_idx != -1 and q_idx < cut:
+        cut = q_idx
+    if h_idx != -1 and h_idx < cut:
+        cut = h_idx
+    url = url[:cut].rstrip("/")
+    if not url:
         return None
+    scheme_sep = url.find("://")
+    if scheme_sep != -1:
+        rest = url[scheme_sep + 3 :]
+        slash_idx = rest.find("/")
+        if slash_idx == -1:
+            return None
+        path_part = rest[slash_idx + 1 :].strip("/")
+    else:
+        colon_idx = url.find(":")
+        slash_idx = url.find("/")
+        if colon_idx != -1 and (slash_idx == -1 or colon_idx < slash_idx):
+            path_part = url[colon_idx + 1 :].strip("/")
+        else:
+            path_part = url.strip("/")
+    if not path_part or "/" not in path_part:
+        return None
+    parts = [p for p in path_part.split("/") if p]
+    if len(parts) < 2:
+        return None
+    owner = parts[-2]
+    if (
+        not owner
+        or owner in (".", "..")
+        or owner.startswith("-")
+        or "\\" in owner
+        or ":" in owner
+        or "@" in owner
+        or len(owner) > MAX_SEGMENT_LEN
+        or _has_control_or_nul(owner)
+    ):
+        return None
+    return owner
 
 
-def origin_owner(gitdir):
+def _parse_origin_url(text: str) -> str | None:
+    in_origin = False
+    for raw_line in _split_lines_strict(text):
+        line = raw_line.lstrip(" \t")
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            close = line.find("]")
+            if close == -1:
+                in_origin = False
+                continue
+            header = line[1:close].strip()
+            parts = header.split(None, 1)
+            in_origin = (
+                len(parts) == 2
+                and parts[0].translate(_ASCII_LOWER_TABLE) == "remote"
+                and parts[1].strip() == '"origin"'
+            )
+            continue
+        if not in_origin:
+            continue
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        if key.strip().translate(_ASCII_LOWER_TABLE) != "url":
+            continue
+        raw_val = val.strip()
+        if not raw_val:
+            return None
+        if raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
+            raw_val = raw_val[1:-1]
+        else:
+            raw_val = raw_val.split(None, 1)[0]
+        if _has_control_or_nul(raw_val):
+            raise RuntimeError(f"control character rejected in origin URL: {_sanitize_text(raw_val)}")
+        return raw_val
+    return None
+
+
+def origin_owner(gitdir: Path) -> str | None:
     """Owner segment of the origin remote URL, read straight from the config."""
+    gitdir_path = Path(_validate_path_text(gitdir, "gitdir"))
     try:
-        text = (gitdir / "config").read_text(errors="replace")
-    except OSError:
+        gitdir_fd = _open_dir_fd(gitdir_path, allow_dotdot=True)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    section = re.search(r'^\[remote "origin"\]\n((?:[ \t].*\n?)*)', text, re.M)
-    url = section and re.search(r"^\s*url\s*=\s*(\S+)", section.group(1), re.M)
-    m = url and re.search(r"[:/]([^/:]+)/[^/]+?/?$", url.group(1))
-    return m.group(1) if m else None
+    try:
+        try:
+            text = _read_regular_file_text_at(
+                gitdir_fd,
+                "config",
+                max_bytes=MAX_FILE_BYTES,
+                display_name=f"{gitdir_path}/config",
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    finally:
+        os.close(gitdir_fd)
+    raw_url = _parse_origin_url(text)
+    if raw_url is None:
+        return None
+    return _extract_remote_owner(raw_url)
 
 
-def read_layout(path):
+def _validate_layout_dest(dest: str, path_label: str, line_no: int) -> str:
+    if not dest:
+        raise RuntimeError(f"{path_label}:{line_no}: empty destination")
+    if _has_control_or_nul(dest):
+        raise RuntimeError(f"{path_label}:{line_no}: destination contains control characters or NUL")
+    if dest.startswith(("/", "\\")):
+        raise RuntimeError(f"{path_label}:{line_no}: destination '{_sanitize_text(dest)}' must be relative")
+    if "\\" in dest:
+        raise RuntimeError(f"{path_label}:{line_no}: destination '{_sanitize_text(dest)}' must not contain '\\'")
+    parts = dest.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise RuntimeError(
+                f"{path_label}:{line_no}: destination '{_sanitize_text(dest)}' is reserved or invalid"
+            )
+        if part.startswith("-"):
+            raise RuntimeError(
+                f"{path_label}:{line_no}: destination '{_sanitize_text(dest)}' must not start with '-'"
+            )
+        if len(part) > MAX_SEGMENT_LEN:
+            raise RuntimeError(f"{path_label}:{line_no}: destination segment too long")
+    top_folded = parts[0].casefold()
+    reserved = {v.casefold() for v in VIEWS} | {s.casefold() for s in STATIC}
+    if top_folded in reserved:
+        raise RuntimeError(
+            f"{path_label}:{line_no}: destination '{_sanitize_text(dest)}' is reserved or invalid"
+        )
+    return dest
+
+
+def read_layout(path: Path) -> list[tuple[str, list[str]]]:
     """Parse 'dest/dir: glob glob ...' lines into an ordered rule list."""
-    rules = []
-    for n, raw in enumerate(path.read_text().splitlines(), 1):
+    layout_path = Path(_validate_path_text(path, "layout"))
+    path_label = _sanitize_text(str(layout_path))
+    content = _read_regular_file_text(layout_path, max_bytes=MAX_FILE_BYTES)
+    rules: list[tuple[str, list[str]]] = []
+    total_patterns = 0
+    for n, raw in enumerate(_split_lines_strict(content), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        dest, sep, globs = line.partition(":")
-        dest = dest.strip().strip("/")
-        if not sep or not dest or not globs.split():
-            sys.exit(f"{path}:{n}: expected 'dest/dir: pattern ...'")
-        top = dest.split("/")[0]
-        if top in VIEWS or top in STATIC or any(p in ("", ".", "..") for p in dest.split("/")):
-            sys.exit(f"{path}:{n}: destination '{dest}' is reserved or invalid")
-        rules.append((dest, globs.split()))
+        dest, sep, globs_str = line.partition(":")
+        dest = dest.strip()
+        patterns = globs_str.split()
+        if not sep or not dest or not patterns:
+            raise RuntimeError(f"{path_label}:{n}: expected 'dest/dir: pattern ...'")
+        dest = _validate_layout_dest(dest, path_label, n)
+        if len(rules) >= MAX_LAYOUT_RULES:
+            raise RuntimeError(f"{path_label}:{n}: too many layout rules")
+        for g in patterns:
+            if _has_control_or_nul(g):
+                raise RuntimeError(f"{path_label}:{n}: pattern contains control characters or NUL")
+            if len(g) > MAX_GLOB_LEN:
+                raise RuntimeError(f"{path_label}:{n}: pattern exceeds {MAX_GLOB_LEN} characters")
+            total_patterns += 1
+            if total_patterns > MAX_LAYOUT_PATTERNS:
+                raise RuntimeError(f"{path_label}:{n}: too many layout patterns")
+        rules.append((dest, patterns))
     return rules
 
 
-def place(entries, rules):
+def place(entries: list[Entry], rules: list[tuple[str, list[str]]]) -> tuple[dict[str, str], list[str]]:
     """Map each entry name to its topic directory; return (dest by name, unsorted names)."""
-    dest = {}
+    compiled_rules = [(d, [_compile_glob(g) for g in globs]) for d, globs in rules]
+    dest: dict[str, str] = {}
     for e in entries:
-        for d, globs in rules:
-            if any(fnmatch.fnmatchcase(e.name, g) for g in globs):
+        for d, compiled_globs in compiled_rules:
+            if any(_glob_match_tokens(e.name, toks) for toks in compiled_globs):
                 dest[e.name] = d
                 break
     # Entries without a rule follow the repo they belong to, so a new worktree
     # or '<repo>-worktrees' directory lands beside its parent on its own.
-    unsorted = []
+    unsorted: list[str] = []
     for e in entries:
         if e.name in dest:
             continue
-        base = WORKTREES_SUFFIX.sub("", e.name)
+        base = _strip_worktrees_suffix(e.name)
         if e.kind == "worktree" and e.parent in dest:
             dest[e.name] = dest[e.parent]
         elif base != e.name and base in dest:
@@ -129,12 +1709,22 @@ def place(entries, rules):
     return dest, unsorted
 
 
-def desired_links(src, layout):
+def desired_links(src: Path, layout: Path) -> tuple[dict[str, str], list[str]]:
     """Return ({farm-relative link path: target}, unsorted names)."""
-    entries = sorted(
-        (Entry(p) for p in src.iterdir() if not p.name.startswith(".")),
-        key=lambda e: e.name.lower(),
-    )
+    src_str = _validate_path_text(src, "src")
+    src_fd = os.open(src_str, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        names = os.listdir(src_fd)
+    finally:
+        os.close(src_fd)
+    valid_names: list[str] = []
+    for name in names:
+        if name.startswith("."):
+            continue
+        if _has_control_or_nul(name) or "/" in name or "\\" in name or name in (".", ".."):
+            raise RuntimeError(f"invalid entry name in source directory: {_sanitize_text(name)}")
+        valid_names.append(name)
+    entries = sorted((Entry(src / name) for name in valid_names), key=lambda e: e.name.lower())
     dest, unsorted = place(entries, read_layout(layout))
     links = {name: str(target) for name, target in STATIC.items()}
     for e in entries:
@@ -143,83 +1733,204 @@ def desired_links(src, layout):
         if e.kind in ("repo", "worktree"):
             links[f"by-owner/{e.owner or '_no-remote'}/{e.name}"] = target
         if e.kind == "worktree":
-            links[f"by-kind/worktree/{e.parent or '_unknown'}/{e.name}"] = target
+            wt_parent = e.parent or "_unknown"
+            if (
+                wt_parent in (".", "..")
+                or "/" in wt_parent
+                or "\\" in wt_parent
+                or _has_control_or_nul(wt_parent)
+            ):
+                wt_parent = "_unknown"
+            links[f"by-kind/worktree/{wt_parent}/{e.name}"] = target
         else:
             links[f"by-kind/{e.kind}/{e.name}"] = target
     check_collisions(links)
     return links, unsorted
 
 
-def check_collisions(links):
+def check_collisions(links: dict[str, str]) -> None:
     """A name cannot be both a link and a directory, nor differ only by case (APFS)."""
-    seen = {}
+    seen: dict[str, tuple[str, str]] = {}
     for rel in links:
-        parts = rel.split("/")
+        parts = _validate_rel_path(rel, "link path")
         for i in range(1, len(parts) + 1):
             prefix = "/".join(parts[:i])
             role = "link" if i == len(parts) else "dir"
             key = prefix.casefold()
             if key in seen and seen[key] != (prefix, role):
-                sys.exit(
-                    f"layout collision: '{prefix}' ({role}) clashes with "
-                    f"'{seen[key][0]}' ({seen[key][1]}); change layout.conf"
+                raise RuntimeError(
+                    f"layout collision: '{_sanitize_text(prefix)}' ({role}) clashes with "
+                    f"'{_sanitize_text(seen[key][0])}' ({seen[key][1]}); change layout.conf"
                 )
             seen[key] = (prefix, role)
 
 
-def real_dirs(farm):
+def real_dirs(farm: Path) -> list[Path]:
     """Every real directory in the farm, root first (symlinks are never followed)."""
-    out = []
-    for root, dirs, _ in os.walk(farm, followlinks=False):
-        out.append(Path(root))
-        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+    farm_path = Path(_validate_path_text(farm, "farm"))
+    farm_fd = _open_dir_fd(farm_path)
+    out: list[Path] = []
+    try:
+        stack: list[tuple[list[str], int]] = [([], 0)]
+        while stack:
+            rel_parts, depth = stack.pop()
+            if depth > MAX_WALK_DEPTH:
+                raise RuntimeError(f"farm directory nesting exceeds {MAX_WALK_DEPTH}")
+            cur_fd = _open_rel_dir_fd(farm_fd, rel_parts) if rel_parts else os.dup(farm_fd)
+            try:
+                cur_path = farm_path.joinpath(*rel_parts) if rel_parts else farm_path
+                out.append(cur_path)
+                children = sorted(os.listdir(cur_fd), reverse=True)
+                for name in children:
+                    if _has_control_or_nul(name):
+                        continue
+                    try:
+                        st = os.lstat(name, dir_fd=cur_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        stack.append((rel_parts + [name], depth + 1))
+            finally:
+                os.close(cur_fd)
+    finally:
+        os.close(farm_fd)
     return out
 
 
-def set_locked(farm, locked):
+def _require_chflags() -> tuple[int, Any]:
+    uf_immutable = getattr(stat, "UF_IMMUTABLE", None)
+    chflags_fn = getattr(os, "chflags", None)
+    if type(uf_immutable) is not int or chflags_fn is None:
+        raise RuntimeError("BSD UF_IMMUTABLE / chflags is not supported on this platform")
+    return uf_immutable, chflags_fn
+
+
+def _call_chflags(chflags_fn: Any, path_str: str, flags: int) -> None:
+    supports_nf = getattr(os, "supports_follow_symlinks", set())
+    if chflags_fn in supports_nf:
+        chflags_fn(path_str, flags, follow_symlinks=False)
+    else:
+        chflags_fn(path_str, flags)
+
+
+def set_locked(farm: Path, locked: bool) -> None:
+    uf_immutable, chflags_fn = _require_chflags()
+    dirs = real_dirs(farm)
+    if locked:
+        dirs = list(reversed(dirs))
     # The mode can only change while the flag is clear, hence the two orders.
-    for d in real_dirs(farm):
-        flags = os.lstat(d).st_flags
-        if locked:
-            os.chmod(d, 0o555)
-            os.chflags(d, flags | stat.UF_IMMUTABLE)
-        else:
-            os.chflags(d, flags & ~stat.UF_IMMUTABLE)
-            os.chmod(d, 0o755)
+    for d in dirs:
+        d_str = _validate_cli_path(d, "directory")
+        fd = _open_dir_fd(d)
+        try:
+            st = os.fstat(fd)
+            flags = getattr(st, "st_flags", None)
+            if type(flags) is not int:
+                raise RuntimeError(f"filesystem does not expose st_flags: {_sanitize_text(d_str)}")
+            if locked:
+                os.fchmod(fd, 0o555)
+                _call_chflags(chflags_fn, d_str, flags | uf_immutable)
+            else:
+                _call_chflags(chflags_fn, d_str, flags & ~uf_immutable)
+                os.fchmod(fd, 0o755)
+        finally:
+            os.close(fd)
 
 
-def is_locked(path):
-    return bool(os.lstat(path).st_flags & stat.UF_IMMUTABLE)
+def _is_locked_fd(fd: int, uf_immutable: int, label: str) -> bool:
+    flags = getattr(os.fstat(fd), "st_flags", None)
+    if type(flags) is not int:
+        raise RuntimeError(f"filesystem does not expose st_flags: {_sanitize_text(label)}")
+    return bool(flags & uf_immutable)
 
 
-def marker(farm):
-    r = subprocess.run(["xattr", "-p", XATTR, str(farm)], capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else None
+def is_locked(path: Path) -> bool:
+    uf_immutable, _ = _require_chflags()
+    fd = _open_dir_fd(path)
+    try:
+        return _is_locked_fd(fd, uf_immutable, str(path))
+    finally:
+        os.close(fd)
 
 
-def scan(farm, src):
+def marker(farm: Path) -> str | None:
+    farm_str = _validate_cli_path(farm, "farm")
+    fd = _open_dir_fd(farm)
+    os.close(fd)
+    rc, out, _ = _run_bounded(["xattr", "-p", XATTR, "--", farm_str])
+    return out.strip() if rc == 0 else None
+
+
+def scan(farm: Path, src: Path) -> tuple[dict[str, str], list[str], list[str]]:
     """Return (managed links {rel: target}, foreign rel paths, real dir rel paths)."""
-    managed, foreign, dirs = {}, [], []
+    farm_path = Path(_validate_path_text(farm, "farm"))
+    src_str = _validate_path_text(src, "src").rstrip("/")
+    src_prefix = f"{src_str}/"
+    managed: dict[str, str] = {}
+    foreign: list[str] = []
+    dirs: list[str] = []
     static_targets = {str(t) for t in STATIC.values()}
-    for d in real_dirs(farm):
-        if d != farm:
-            dirs.append(str(d.relative_to(farm)))
-        for child in sorted(d.iterdir()):
-            rel = str(child.relative_to(farm))
-            if child.is_symlink():
-                target = os.readlink(child)
-                if target.startswith(f"{src}/") or target in static_targets or rel in STATIC:
-                    managed[rel] = target
-                else:
-                    foreign.append(rel)
-            elif not child.is_dir():
-                foreign.append(rel)
+    farm_fd = _open_dir_fd(farm_path)
+    try:
+        stack: list[tuple[list[str], int]] = [([], 0)]
+        while stack:
+            rel_parts, depth = stack.pop()
+            if depth > MAX_WALK_DEPTH:
+                raise RuntimeError(f"farm directory nesting exceeds {MAX_WALK_DEPTH}")
+            if rel_parts:
+                dirs.append("/".join(rel_parts))
+            cur_fd = _open_rel_dir_fd(farm_fd, rel_parts) if rel_parts else os.dup(farm_fd)
+            try:
+                sub_dirs: list[list[str]] = []
+                for name in sorted(os.listdir(cur_fd)):
+                    rel = "/".join(rel_parts + [name]) if rel_parts else name
+                    if _has_control_or_nul(name):
+                        foreign.append(rel)
+                        continue
+                    st = os.lstat(name, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        target = os.readlink(name, dir_fd=cur_fd)
+                        if (
+                            (target.startswith(src_prefix) and not _has_control_or_nul(target))
+                            or target in static_targets
+                            or rel in STATIC
+                        ):
+                            managed[rel] = target
+                        else:
+                            foreign.append(rel)
+                    elif stat.S_ISDIR(st.st_mode):
+                        sub_dirs.append(rel_parts + [name])
+                    else:
+                        foreign.append(rel)
+                for sub in reversed(sub_dirs):
+                    stack.append((sub, depth + 1))
+            finally:
+                os.close(cur_fd)
+    finally:
+        os.close(farm_fd)
     return managed, foreign, dirs
 
 
-def diff(farm, src, layout):
+def _farm_exists_dir(farm: Path) -> bool:
+    farm_str = _validate_path_text(farm, "farm")
+    try:
+        st = os.lstat(farm_str)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"farm path must not be a symlink: {_sanitize_text(farm_str)}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"farm path is not a directory: {_sanitize_text(farm_str)}")
+    return True
+
+
+def diff(
+    farm: Path,
+    src: Path,
+    layout: Path,
+) -> tuple[dict[str, str], dict[str, str], list[str], list[str], list[str], list[str]]:
     want, unsorted = desired_links(src, layout)
-    have, foreign, dirs = scan(farm, src) if farm.is_dir() else ({}, [], [])
+    have, foreign, dirs = scan(farm, src) if _farm_exists_dir(farm) else ({}, [], [])
     add = {r: t for r, t in want.items() if have.get(r) != t}
     remove = [r for r, t in have.items() if want.get(r) != t]
     want_dirs = {"/".join(r.split("/")[:i]) for r in want for i in range(1, r.count("/") + 1)}
@@ -227,122 +1938,352 @@ def diff(farm, src, layout):
     return want, add, remove, stale_dirs, foreign, unsorted
 
 
-def guard(farm, src):
+def guard(farm: Path, src: Path) -> None:
     """Refuse to take over a directory this tool did not create."""
-    if not farm.exists():
+    farm_str = _validate_cli_path(farm, "farm")
+    if not _farm_exists_dir(farm):
         return
-    if marker(farm) is None and any(farm.iterdir()):
-        _, foreign, dirs = scan(farm, src)
-        if foreign or dirs:
-            # A lost xattr (restore, copy, sync) leaves a farm we made: no foreign entries
-            # and every real directory carries our lock flag. Re-adopt it; update rewrites the marker.
-            if not foreign and dirs and all(is_locked(farm / d) for d in dirs):
-                print(f"{farm}: {XATTR} xattr missing but every directory is locked and nothing is foreign; "
-                      "re-adopting as a farm", file=sys.stderr)
-                return
-            sys.exit(
-                f"{farm} is not empty and is not marked as a farm ({XATTR} xattr missing); "
-                "refusing to touch it. Move its contents away first."
-            )
+    farm_fd = _open_dir_fd(farm)
+    try:
+        has_entries = bool(os.listdir(farm_fd))
+        if marker(farm) is None and has_entries:
+            _, foreign, dirs = scan(farm, src)
+            if foreign or dirs:
+                # A lost xattr (restore, copy, sync) leaves a farm we made: no foreign entries
+                # and every real directory carries our lock flag. Re-adopt it; update rewrites the marker.
+                if not foreign and dirs:
+                    uf_immutable, _ = _require_chflags()
+                    all_locked = True
+                    for d in dirs:
+                        d_fd = _open_rel_dir_fd(farm_fd, _validate_rel_path(d, "farm directory"))
+                        try:
+                            if not _is_locked_fd(d_fd, uf_immutable, d):
+                                all_locked = False
+                                break
+                        finally:
+                            os.close(d_fd)
+                    if all_locked:
+                        print(
+                            f"{_sanitize_text(farm_str)}: {XATTR} xattr missing but every directory is "
+                            "locked and nothing is foreign; re-adopting as a farm",
+                            file=sys.stderr,
+                        )
+                        return
+                raise RuntimeError(
+                    f"{_sanitize_text(farm_str)} is not empty and is not marked as a farm "
+                    f"({XATTR} xattr missing); refusing to touch it. Move its contents away first."
+                )
+    finally:
+        os.close(farm_fd)
 
 
-def report(add, remove, stale_dirs, foreign, unsorted, verb):
+def report(
+    add: dict[str, str],
+    remove: list[str],
+    stale_dirs: list[str],
+    foreign: list[str],
+    unsorted: list[str],
+    verb: str,
+) -> None:
     for r in sorted(remove):
-        print(f"  - {r}")
+        print(f"  - {_sanitize_text(r)}")
     for r in sorted(add):
-        print(f"  + {r} -> {add[r]}")
+        print(f"  + {_sanitize_text(r)} -> {_sanitize_text(add[r])}")
     for d in sorted(stale_dirs):
-        print(f"  - {d}/")
-    print(f"{verb}: +{len(add)} links, -{len(remove)} links, -{len(stale_dirs)} dirs")
+        print(f"  - {_sanitize_text(d)}/")
+    print(f"{_sanitize_text(verb)}: +{len(add)} links, -{len(remove)} links, -{len(stale_dirs)} dirs")
     if unsorted:
-        print(f"no layout rule (placed in {UNSORTED_DEST}/): {' '.join(sorted(unsorted))}")
-        print(f"  add them to {HERE / 'layout.conf'}")
+        names = " ".join(_sanitize_text(u) for u in sorted(unsorted))
+        print(f"no layout rule (placed in {UNSORTED_DEST}/): {names}")
+        print(f"  add them to {_sanitize_text(str(HERE / 'layout.conf'))}")
     if foreign:
         print("foreign entries (not created by this tool, left alone):")
         for r in foreign:
-            print(f"  ! {r}")
+            print(f"  ! {_sanitize_text(r)}")
 
 
-def cmd_update(farm, src, layout):
+def _fsync_dir(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _DIR_FSYNC_IGNORED_ERRNOS:
+            raise
+
+
+def _ensure_dir_nofollow(path: Path) -> int:
+    raw = _validate_path_text(path, "farm")
+    if raw == "/" or raw.endswith("/"):
+        return _open_dir_fd(raw)
+    parent_str, sep, leaf = raw.rpartition("/")
+    if not sep:
+        parent_str = "."
+    elif parent_str == "":
+        parent_str = "/"
+    if leaf in ("", ".", "..") or "\\" in leaf:
+        raise RuntimeError(f"invalid farm directory name: {_sanitize_text(raw)}")
+    parent_fd = _open_dir_fd(parent_str)
+    try:
+        created = False
+        try:
+            dir_fd = os.open(leaf, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        except FileNotFoundError:
+            try:
+                os.mkdir(leaf, 0o755, dir_fd=parent_fd)
+                created = True
+            except FileExistsError:
+                pass
+            if created:
+                _fsync_dir(parent_fd)
+            try:
+                dir_fd = os.open(leaf, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (
+                    exc.errno == errno.ENOTDIR and _is_symlink_at(parent_fd, leaf)
+                ):
+                    raise RuntimeError(
+                        f"symlink encountered creating directory: {_sanitize_text(raw)}"
+                    ) from exc
+                raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP or (
+                exc.errno == errno.ENOTDIR and _is_symlink_at(parent_fd, leaf)
+            ):
+                raise RuntimeError(
+                    f"symlink encountered opening directory: {_sanitize_text(raw)}"
+                ) from exc
+            raise
+        if created:
+            _fsync_dir(dir_fd)
+        return dir_fd
+    finally:
+        os.close(parent_fd)
+
+
+def _mkdir_p_at(root_fd: int, parts: list[str]) -> int:
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part or "\\" in part or _has_control_or_nul(part):
+                raise RuntimeError(f"invalid farm directory segment: {_sanitize_text(part)}")
+            created = False
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                if created:
+                    _fsync_dir(cur_fd)
+                try:
+                    next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP or (
+                        exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, part)
+                    ):
+                        raise RuntimeError(
+                            f"symlink encountered in farm directory path: {_sanitize_text(part)}"
+                        ) from exc
+                    raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (
+                    exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, part)
+                ):
+                    raise RuntimeError(
+                        f"symlink encountered in farm directory path: {_sanitize_text(part)}"
+                    ) from exc
+                raise
+            if created:
+                _fsync_dir(next_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def cmd_update(farm: Path, src: Path, layout: Path) -> None:
     guard(farm, src)
     want, add, remove, stale_dirs, foreign, unsorted = diff(farm, src, layout)
-    farm.mkdir(exist_ok=True)
-    set_locked(farm, False)
+    farm_fd = _ensure_dir_nofollow(farm)
     try:
-        for rel in remove:
-            (farm / rel).unlink()
-        for rel in sorted(stale_dirs, key=len, reverse=True):
-            try:
-                (farm / rel).rmdir()
-            except OSError:
-                foreign.append(f"{rel}/ (not empty)")
-        for rel, target in add.items():
-            link = farm / rel
-            link.parent.mkdir(parents=True, exist_ok=True)
-            if link.is_symlink() or link.exists():
-                foreign.append(f"{rel} (blocks a link)")
-                continue
-            os.symlink(target, link)
-        note = XATTR_NOTE.format(src=src, farm=farm)
-        subprocess.run(["xattr", "-w", XATTR, note, str(farm)], check=True)
+        set_locked(farm, False)
+        try:
+            for rel in remove:
+                parts = _validate_rel_path(rel, "link path")
+                parent_fd = _open_rel_dir_fd(farm_fd, parts[:-1])
+                try:
+                    leaf = parts[-1]
+                    st = os.lstat(leaf, dir_fd=parent_fd)
+                    if not stat.S_ISLNK(st.st_mode):
+                        foreign.append(f"{rel} (no longer a symlink)")
+                        continue
+                    os.unlink(leaf, dir_fd=parent_fd)
+                finally:
+                    os.close(parent_fd)
+            for rel in sorted(stale_dirs, key=len, reverse=True):
+                parts = _validate_rel_path(rel, "stale dir path")
+                parent_fd = _open_rel_dir_fd(farm_fd, parts[:-1])
+                try:
+                    leaf = parts[-1]
+                    st = os.lstat(leaf, dir_fd=parent_fd)
+                    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                        foreign.append(f"{rel}/ (not a directory)")
+                        continue
+                    try:
+                        os.rmdir(leaf, dir_fd=parent_fd)
+                    except OSError:
+                        foreign.append(f"{rel}/ (not empty)")
+                finally:
+                    os.close(parent_fd)
+            for rel, target in add.items():
+                if _has_control_or_nul(target):
+                    raise RuntimeError(
+                        f"control character rejected in symlink target for {_sanitize_text(rel)}"
+                    )
+                parts = _validate_rel_path(rel, "link path")
+                parent_fd = _mkdir_p_at(farm_fd, parts[:-1])
+                try:
+                    leaf = parts[-1]
+                    try:
+                        os.lstat(leaf, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        try:
+                            os.symlink(target, leaf, dir_fd=parent_fd)
+                        except FileExistsError:
+                            foreign.append(f"{rel} (blocks a link)")
+                        continue
+                    foreign.append(f"{rel} (blocks a link)")
+                finally:
+                    os.close(parent_fd)
+            note = XATTR_NOTE.format(
+                src=_sanitize_text(str(src)),
+                farm=_sanitize_text(str(farm)),
+            )
+            farm_str = _validate_cli_path(farm, "farm")
+            rc, _, err = _run_bounded(["xattr", "-w", XATTR, note, "--", farm_str])
+            if rc != 0:
+                raise RuntimeError(f"xattr write failed (exit {rc}): {_sanitize_text(err)}")
+        finally:
+            set_locked(farm, True)
     finally:
-        set_locked(farm, True)
+        os.close(farm_fd)
     report(add, remove, stale_dirs, foreign, unsorted, "updated")
-    print(f"{farm}: {len(want)} links, locked")
+    print(f"{_sanitize_text(str(farm))}: {len(want)} links, locked")
 
 
-def cmd_plan(farm, src, layout, check):
+def cmd_plan(farm: Path, src: Path, layout: Path, check: bool) -> None:
     _, add, remove, stale_dirs, foreign, unsorted = diff(farm, src, layout)
     report(add, remove, stale_dirs, foreign, unsorted, "plan")
-    unlocked = [d for d in real_dirs(farm) if not is_locked(d)] if farm.is_dir() else []
+    unlocked = [d for d in real_dirs(farm) if not is_locked(d)] if _farm_exists_dir(farm) else []
     if unlocked:
-        print(f"UNLOCKED: {len(unlocked)} director(ies), e.g. {unlocked[0]}")
+        print(f"UNLOCKED: {len(unlocked)} director(ies), e.g. {_sanitize_text(str(unlocked[0]))}")
     if check and (add or remove or stale_dirs or unlocked):
         sys.exit(1)
 
 
-def cmd_status(farm, src, layout):
-    if not farm.is_dir():
-        sys.exit(f"{farm} does not exist; run the update first")
+def cmd_status(farm: Path, src: Path, layout: Path) -> None:
+    if not _farm_exists_dir(farm):
+        raise RuntimeError(f"{_sanitize_text(str(farm))} does not exist; run the update first")
     dirs = real_dirs(farm)
-    locked = sum(is_locked(d) for d in dirs)
+    locked = sum(1 for d in dirs if is_locked(d))
     have, foreign, _ = scan(farm, src)
-    dangling = [r for r in have if not (farm / r).exists()]
-    print(f"farm    {farm}")
-    print(f"source  {src}")
-    print(f"layout  {layout}")
-    print(f"marker  {marker(farm) or 'MISSING'}")
+    dangling: list[str] = []
+    for r in have:
+        try:
+            exists = (farm / r).exists()
+        except OSError:
+            exists = False
+        if not exists:
+            dangling.append(r)
+    farm_marker = marker(farm)
+    print(f"farm    {_sanitize_text(str(farm))}")
+    print(f"source  {_sanitize_text(str(src))}")
+    print(f"layout  {_sanitize_text(str(layout))}")
+    print(f"marker  {_sanitize_text(farm_marker) if farm_marker else 'MISSING'}")
     print(f"links   {len(have)} ({len(dangling)} dangling)")
     for r in dangling:
-        print(f"  dangling: {r} -> {have[r]}")
+        print(f"  dangling: {_sanitize_text(r)} -> {_sanitize_text(have[r])}")
     print(f"dirs    {len(dirs)} ({locked} locked{'' if locked == len(dirs) else ', NOT ALL LOCKED'})")
     print(f"foreign {len(foreign)}")
     cmd_plan(farm, src, layout, check=False)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    ap.add_argument("command", choices=["update", "plan", "check", "status", "lock", "unlock"])
-    ap.add_argument("--src", type=Path, default=Path.home() / "src")
-    ap.add_argument("--farm", type=Path, default=Path.home() / "s")
-    ap.add_argument("--layout", type=Path, default=HERE / "layout.conf")
-    a = ap.parse_args()
-    src, farm = a.src.expanduser().absolute(), a.farm.expanduser().absolute()
-    if not src.is_dir():
-        sys.exit(f"source {src} is not a directory")
-    if farm == src or src in farm.parents or farm in src.parents:
-        sys.exit("farm and source must be separate directories")
-    if a.command == "update":
-        cmd_update(farm, src, a.layout)
-    elif a.command in ("plan", "check"):
-        cmd_plan(farm, src, a.layout, check=a.command == "check")
-    elif a.command == "status":
-        cmd_status(farm, src, a.layout)
-    else:
-        guard(farm, src)
-        set_locked(farm, a.command == "lock")
-        print(f"{farm}: {a.command}ed")
+class _SanitizingArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{_sanitize_text(self.prog)}: error: {_sanitize_text(message)}\n")
+        raise SystemExit(2)
+
+
+def _paths_overlap(src: Path, farm: Path) -> bool:
+    src_norm = Path(os.path.normpath(str(src)))
+    farm_norm = Path(os.path.normpath(str(farm)))
+    if farm_norm == src_norm or src_norm in farm_norm.parents or farm_norm in src_norm.parents:
+        return True
+    try:
+        src_st = os.stat(src)
+    except OSError:
+        return False
+    if _farm_exists_dir(farm):
+        farm_fd = _open_dir_fd(farm)
+        try:
+            farm_st = os.fstat(farm_fd)
+        finally:
+            os.close(farm_fd)
+        if src_st.st_dev == farm_st.st_dev and src_st.st_ino == farm_st.st_ino:
+            return True
+    return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        home = _validated_home()
+        ap = _SanitizingArgumentParser(description=(__doc__ or "").splitlines()[0])
+        ap.add_argument("command", choices=["update", "plan", "check", "status", "lock", "unlock"])
+        ap.add_argument("--src", type=str, default=str(home / "src"))
+        ap.add_argument("--farm", type=str, default=str(home / "s"))
+        ap.add_argument("--layout", type=str, default=str(HERE / "layout.conf"))
+        a = ap.parse_args(argv)
+        src = _expand_path_arg(a.src, home, "src")
+        farm = _expand_path_arg(a.farm, home, "farm")
+        layout = _expand_path_arg(a.layout, home, "layout")
+        try:
+            src_st = os.stat(src)
+        except OSError as exc:
+            raise RuntimeError(
+                f"source {_sanitize_text(str(src))} is not accessible: {_sanitize_text(str(exc))}"
+            ) from exc
+        if not stat.S_ISDIR(src_st.st_mode):
+            raise RuntimeError(f"source {_sanitize_text(str(src))} is not a directory")
+        if _paths_overlap(src, farm):
+            raise RuntimeError("farm and source must be separate directories")
+        if a.command == "update":
+            cmd_update(farm, src, layout)
+        elif a.command in ("plan", "check"):
+            cmd_plan(farm, src, layout, check=a.command == "check")
+        elif a.command == "status":
+            cmd_status(farm, src, layout)
+        else:
+            guard(farm, src)
+            set_locked(farm, a.command == "lock")
+            print(f"{_sanitize_text(str(farm))}: {a.command}ed")
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        if type(exc.code) is int:
+            return exc.code
+        print(_sanitize_text(str(exc.code)), file=sys.stderr)
+        return 1
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"error: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
