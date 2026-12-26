@@ -15,6 +15,7 @@ import ctypes
 import datetime
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -31,6 +32,18 @@ TARGET = re.compile(r"(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 BOOT_TOLERANCE_S = 5.0
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_BRIEF_BYTES = 4 * 1024 * 1024
+MAX_TIMEOUT_S = 86400.0
+MAX_WORKER_AGE_S = 86400.0 * 365
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_CTRL_OR_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_ANSI_ESCAPE_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
+)
 
 
 class PendingDelivery(ValueError):
@@ -53,26 +66,222 @@ class _PaseoClientLoadError(ValueError):
     """Installed ade_paseo_client.py failed to load/initialize."""
 
 
+def _has_ctrl_or_bidi(text):
+    return bool(_CTRL_OR_BIDI_RE.search(text))
+
+
+def _sanitize_text(value, limit=2048):
+    text = _ANSI_ESCAPE_RE.sub("", str(value))
+    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    text = _CTRL_OR_BIDI_RE.sub("", text).strip()
+    if limit is not None and len(text) > limit:
+        text = text[:limit] + "..."
+    return text
+
+
+def _validate_text_field(value, label, *, allow_empty=False):
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if _has_ctrl_or_bidi(value):
+        raise ValueError(f"{label} contains forbidden control or bidirectional characters")
+    if not allow_empty and not value.strip():
+        raise ValueError(f"{label} must not be empty")
+    return value
+
+
+def _validate_path_str(raw, label="path"):
+    if isinstance(raw, (str, os.PathLike)):
+        try:
+            text = os.fspath(raw)
+        except TypeError as error:
+            raise ValueError(f"{label} must be a string path") from error
+    else:
+        raise ValueError(f"{label} must be a string path")
+    if not isinstance(text, str) or not text or not text.strip():
+        raise ValueError(f"{label} must be a non-empty string path")
+    if _has_ctrl_or_bidi(text):
+        raise ValueError(f"{label} contains forbidden control or bidirectional characters")
+    return text
+
+
+def _validate_timeout(timeout, max_timeout=MAX_TIMEOUT_S):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("timeout must be a finite positive number")
+    try:
+        value = float(timeout)
+    except (OverflowError, ValueError) as error:
+        raise ValueError("timeout must be a finite positive number") from error
+    if not math.isfinite(value) or value <= 0.0 or value > max_timeout:
+        raise ValueError(f"timeout must be between 0 and {max_timeout} seconds")
+    return value
+
+
+def _safe_home(env=None):
+    mapping = os.environ if env is None else env
+    raw = mapping.get("HOME")
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("HOME is not set")
+    if raw != raw.strip():
+        raise ValueError("HOME must not have leading or trailing whitespace")
+    if _has_ctrl_or_bidi(raw):
+        raise ValueError("HOME contains forbidden control or bidirectional characters")
+    if not os.path.isabs(raw):
+        raise ValueError("HOME must be an absolute path")
+    return Path(raw)
+
+
+def _expand_user_path(raw, env=None):
+    text = _validate_path_str(raw, "path")
+    if text == "~":
+        return str(_safe_home(env))
+    if text.startswith("~/"):
+        home_str = str(_safe_home(env)).rstrip("/") or "/"
+        rest = text[2:]
+        if rest.startswith("/"):
+            raise ValueError("path must not contain empty root segment after ~")
+        return f"{home_str}/{rest}" if home_str != "/" else f"/{rest}"
+    if text.startswith("~"):
+        raise ValueError("named-user tilde expansion is not allowed")
+    return text
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _parse_strict_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number not allowed")
+    return value
+
+
+def _strict_object_pairs_hook(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON object key not allowed")
+        obj[key] = value
+    return obj
+
+
+def _loads_strict_json(raw, max_bytes=MAX_JSON_BYTES):
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > max_bytes:
+            raise ValueError("JSON payload exceeds size limit")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("invalid UTF-8 in JSON payload") from error
+    elif isinstance(raw, str):
+        if len(raw) > max_bytes:
+            raise ValueError("JSON payload exceeds size limit")
+        try:
+            encoded_len = len(raw.encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise ValueError("invalid UTF-8 in JSON payload") from error
+        if encoded_len > max_bytes:
+            raise ValueError("JSON payload exceeds size limit")
+        text = raw
+    else:
+        raise ValueError("JSON payload must be text or bytes")
+    if "\x00" in text:
+        raise ValueError("JSON payload contains NUL byte")
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_strict_json_float,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except (ValueError, RecursionError, OverflowError, MemoryError) as error:
+        raise ValueError(f"invalid JSON: {_sanitize_text(error)}") from error
+
+
 def save_receipt(path, status):
-    if path:
-        record = Path(path)
-        with tempfile.NamedTemporaryFile(mode="w", dir=record.parent, delete=False) as stream:
-            json.dump({"status": status}, stream)
-            temporary = stream.name
+    if path is None or path == "":
+        return
+    path_str = _validate_path_str(path, "receipt path")
+    record = Path(path_str)
+    if not record.name or record.name in (".", ".."):
+        raise ValueError("receipt path must name a file")
+    try:
+        existing = os.lstat(record)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)):
+        raise ValueError("receipt path must not be a symlink or non-regular file")
+    payload = json.dumps({"status": status}, allow_nan=False).encode("utf-8")
+    dir_fd = None
+    fd = None
+    temporary = None
+    try:
+        dir_fd = os.open(str(record.parent), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        fd, temporary = tempfile.mkstemp(prefix=f".{record.name}.", suffix=".tmp", dir=record.parent)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        close_fd = fd
+        fd = None
+        os.close(close_fd)
         os.replace(temporary, record)
+        temporary = None
+        os.fsync(dir_fd)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        raise
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
 STEER_PROVIDERS = {"claude", "codex", "opencode", "omp", "pi"}
 
 
 def call(cli, *args, timeout=20, env=None):
-    kwargs = {"capture_output": True, "text": True, "timeout": timeout}
+    if not isinstance(cli, str) or not cli.strip() or _has_ctrl_or_bidi(cli):
+        raise ValueError("CLI executable must be a non-empty string without control or bidirectional characters")
+    for arg in args:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise ValueError("CLI arguments must be strings without NUL bytes")
+    timeout_s = _validate_timeout(timeout)
+    subcmd = _sanitize_text(args[0]) if args else "command"
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+    }
     if env is not None:
         kwargs["env"] = env
-    result = subprocess.run([cli, *args], **kwargs)
-    if result.returncode:
-        raise ValueError(f"Paseo {args[0]} exited {result.returncode}")
-    return json.loads(result.stdout)
+    try:
+        result = subprocess.run([cli, *args], check=False, **kwargs)
+    except (subprocess.TimeoutExpired, OSError):
+        raise
+    except (ValueError, OverflowError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Paseo {subcmd} failed: {_sanitize_text(error)}") from error
+    if type(result.returncode) is not int or result.returncode != 0:
+        rc_text = result.returncode if type(result.returncode) is int else type(result.returncode).__name__
+        raise ValueError(f"Paseo {subcmd} exited {rc_text}")
+    return _loads_strict_json(result.stdout)
 
 
 def _resolve_cli_bin(env=None):
@@ -116,12 +325,19 @@ def _want_daemon_transport(env=None):
     return True, False
 
 
-def _load_paseo_client():
+def _load_paseo_client(*, forced=False, env=None):
     """Load ade_paseo_client from ~/src/djbclark-ade/bin; None only if absent.
 
-    Raises _PaseoClientLoadError when the file exists on disk but fails to load.
+    Raises _PaseoClientLoadError when the file exists on disk but fails to load,
+    or when forced=True and HOME is invalid.
     """
-    path = Path.home() / "src/djbclark-ade/bin/ade_paseo_client.py"
+    try:
+        home = _safe_home(env)
+    except ValueError as error:
+        if forced:
+            raise _PaseoClientLoadError(f"cannot locate ade_paseo_client: {error}") from error
+        return None
+    path = home / "src/djbclark-ade/bin/ade_paseo_client.py"
     if "ade_paseo_client" in sys.modules:
         existing = sys.modules["ade_paseo_client"]
         if existing is None:
@@ -148,7 +364,7 @@ def _load_paseo_client():
     except Exception as error:
         sys.modules.pop("ade_paseo_client", None)
         raise _PaseoClientLoadError(
-            f"failed to load ade_paseo_client: {type(error).__name__}: {error}"
+            f"failed to load ade_paseo_client: {type(error).__name__}: {_sanitize_text(error)}"
         ) from error
     return module
 
@@ -161,14 +377,19 @@ def _parse_local_endpoint(raw):
     `realpath` rewriting `/tmp` -> `/private/tmp`) for CLI `--host` so Paseo's
     `readLocalCredentialForTarget` matches `paseo.pid.listen`.
     """
+    if not isinstance(raw, str) or _has_ctrl_or_bidi(raw):
+        return None
     text = raw.strip()
     if not text:
         return None
     if text.startswith("unix://") or text.startswith("/") or text.startswith("~"):
         sock = text[len("unix://"):].strip() if text.startswith("unix://") else text
-        if not sock or "\x00" in sock:
+        if not sock:
             return None
-        expanded = os.path.expanduser(sock)
+        try:
+            expanded = _expand_user_path(sock)
+        except ValueError:
+            return None
         if not expanded.startswith("/") or ".." in Path(expanded).parts:
             return None
         resolved = os.path.realpath(expanded)
@@ -252,18 +473,21 @@ def _identity_to_paseo_host(ident):
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def _read_bounded_regular(path, max_bytes=65536):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+def _read_bounded_regular(path, max_bytes=65536, *, label="Paseo PID lock"):
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError(f"invalid max_bytes for {label}")
+    path_str = _validate_path_str(path, label)
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
-        fd = os.open(str(path), flags)
+        fd = os.open(path_str, flags)
     except FileNotFoundError:
         return None
     except OSError as error:
-        raise ValueError(f"unreadable Paseo PID lock {path}: {type(error).__name__}") from error
+        raise ValueError(f"unreadable {label} {path_str}: {type(error).__name__}") from error
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-            raise ValueError(f"invalid Paseo PID lock {path}")
+            raise ValueError(f"invalid {label} {path_str}")
         chunks = []
         total = 0
         while True:
@@ -273,10 +497,18 @@ def _read_bounded_regular(path, max_bytes=65536):
             chunks.append(chunk)
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"oversized Paseo PID lock {path}")
-        return b"".join(chunks)
+                raise ValueError(f"oversized {label} {path_str}")
+        data = b"".join(chunks)
+        if b"\x00" in data:
+            raise ValueError(f"invalid {label} {path_str}: contains NUL byte")
+        return data
+    except OSError as error:
+        raise ValueError(f"unreadable {label} {path_str}: {type(error).__name__}") from error
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _is_pid_running(pid):
@@ -316,16 +548,35 @@ def _host_boot_epoch():
         return None
 
 
-def _parse_iso_epoch(stamp):
-    if not isinstance(stamp, str) or not stamp.strip():
+def _parse_iso_epoch(stamp, *, assume_utc=False):
+    if not isinstance(stamp, str) or _has_ctrl_or_bidi(stamp):
+        return None
+    text = stamp.strip()
+    if not text:
         return None
     try:
-        dt = datetime.datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
     if dt.tzinfo is None:
+        if not assume_utc:
+            return None
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    else:
+        try:
+            if dt.tzinfo.utcoffset(dt) is None:
+                if not assume_utc:
+                    return None
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            else:
+                dt = dt.astimezone(datetime.timezone.utc)
+        except (OverflowError, OSError, TypeError, ValueError):
+            return None
+    try:
+        epoch = dt.timestamp()
+    except (OverflowError, OSError, ValueError):
         return None
-    return dt.timestamp()
+    return epoch if math.isfinite(epoch) else None
 
 
 def _resolve_runtime_endpoint_from_pid_lock(paseo_home):
@@ -337,12 +588,12 @@ def _resolve_runtime_endpoint_from_pid_lock(paseo_home):
     echoing raw rejected listen text.
     """
     pid_path = Path(paseo_home) / "paseo.pid"
-    raw = _read_bounded_regular(pid_path)
+    raw = _read_bounded_regular(pid_path, label="Paseo PID lock")
     if raw is None:
         return None
     try:
-        lock = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as error:
+        lock = _loads_strict_json(raw)
+    except ValueError as error:
         raise ValueError("malformed Paseo PID lock") from error
     if not isinstance(lock, dict):
         raise ValueError("invalid Paseo PID lock")
@@ -371,8 +622,16 @@ def _resolve_runtime_endpoint_from_pid_lock(paseo_home):
 
 
 def _resolve_paseo_home(env):
-    raw = (env.get("PASEO_HOME") or "").strip()
-    return Path(raw).expanduser() if raw else Path.home() / ".paseo"
+    raw = env.get("PASEO_HOME")
+    if raw is not None:
+        if not isinstance(raw, str):
+            raise ValueError("PASEO_HOME must be a string")
+        if _has_ctrl_or_bidi(raw):
+            raise ValueError("PASEO_HOME contains forbidden control or bidirectional characters")
+        stripped = raw.strip()
+        if stripped:
+            return Path(_expand_user_path(stripped, env=env))
+    return _safe_home(env) / ".paseo"
 
 
 def _resolve_send_host(pc, client, env, *, preferred_host=None):
@@ -475,7 +734,7 @@ def _resolve_and_inspect(target, cli, *, expected_host=None):
     want_daemon, forced_daemon = _want_daemon_transport(env)
     pc = None
     if want_daemon:
-        pc = _load_paseo_client()
+        pc = _load_paseo_client(forced=forced_daemon, env=env)
         if pc is None and forced_daemon:
             raise ValueError("ade_paseo_client unavailable under forced daemon transport")
 
@@ -557,17 +816,23 @@ def send(target, text, label="fleet-watch", receipt_file=None, host=None, idle_o
     Keep agent identity when called manually: queued agent sends require a peer
     ack and must never clear fleet-watch's pending work as delivered.
     """
-    if receipt_file and Path(receipt_file).exists():
+    if receipt_file is not None and receipt_file != "":
+        receipt_file = _validate_path_str(receipt_file, "receipt path")
         try:
-            previous = json.loads(Path(receipt_file).read_text())
+            raw_receipt = _read_bounded_regular(receipt_file, label="send receipt")
         except (OSError, ValueError) as error:
             raise PendingDelivery("unreadable send receipt; reconciliation required") from error
-        if not isinstance(previous, dict):
-            raise PendingDelivery("invalid send receipt; reconciliation required")
-        if previous.get("status") in {"sent", "completed"}:
-            return 0
-        if previous.get("status") != "failed":
-            raise PendingDelivery("existing send pending; inspect receipt/peer ack before resolving")
+        if raw_receipt is not None:
+            try:
+                previous = _loads_strict_json(raw_receipt)
+            except ValueError as error:
+                raise PendingDelivery("unreadable send receipt; reconciliation required") from error
+            if not isinstance(previous, dict):
+                raise PendingDelivery("invalid send receipt; reconciliation required")
+            if previous.get("status") in {"sent", "completed"}:
+                return 0
+            if previous.get("status") != "failed":
+                raise PendingDelivery("existing send pending; inspect receipt/peer ack before resolving")
     if not TARGET.fullmatch(target):
         raise ValueError("target must be a Paseo id or unique shortId prefix")
     cli = _resolve_cli_bin()
@@ -614,7 +879,7 @@ def send(target, text, label="fleet-watch", receipt_file=None, host=None, idle_o
     if status in {"sent", "completed"}:
         try:
             save_receipt(receipt_file, status)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             raise PendingDelivery("delivery receipt could not be persisted; do not replay") from error
         return 0
     if status in {"permission", "error"}:
@@ -622,7 +887,7 @@ def send(target, text, label="fleet-watch", receipt_file=None, host=None, idle_o
         raise ValueError(f"not delivered: Paseo receipt status {status!r}")
     try:
         save_receipt(receipt_file, "accepted" if status in {"queued", "accepted"} else "unknown")
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise PendingDelivery("pending receipt could not be persisted; do not replay") from error
     raise PendingDelivery(f"not delivered: Paseo receipt status {status!r}; hold pending for receipt/peer ack")
 
@@ -638,13 +903,16 @@ def clean_env():
 
 def age_seconds(created):
     """Seconds since an ISO-8601 createdAt (agent inspect's CreatedAt); None when unreadable."""
+    epoch = _parse_iso_epoch(created, assume_utc=True)
+    if epoch is None:
+        return None
     try:
-        moment = datetime.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=datetime.timezone.utc)
-        return max(0.0, (datetime.datetime.now(datetime.timezone.utc) - moment).total_seconds())
+        age = time.time() - epoch
     except (TypeError, ValueError, OverflowError):
         return None
+    if not math.isfinite(age):
+        return None
+    return max(0.0, age)
 
 
 def worker_age(cli, agent_id):
@@ -665,6 +933,10 @@ def upstream_busy(task, max_age=None):
     seconds is "overdue", an `error` worker "errored"; both still hold and
     name the id to archive by hand (stopping paid work is the operator's call).
     """
+    _validate_text_field(task, "task")
+    max_age_s = None
+    if max_age is not None:
+        max_age_s = _validate_timeout(max_age, max_timeout=MAX_WORKER_AGE_S)
     cli = _resolve_cli_bin()
     try:
         rows = call(cli, "ls", "-g", "--background", "--label", f"ade.task={task}",
@@ -677,35 +949,76 @@ def upstream_busy(task, max_age=None):
             if isinstance(row, dict) and row.get("status") in FINISHED:
                 continue
             ident = row.get("id") if isinstance(row, dict) else None
+            safe_ident = _sanitize_text(ident) if ident else "?"
             status = row.get("status") if isinstance(row, dict) else None
             if status == "error":
-                print(f"native Paseo worker errored ({ident or '?'}): it holds dispatch until archived: "
-                      f"paseo agent archive {ident or '<id>'}")
+                print(f"native Paseo worker errored ({safe_ident}): it holds dispatch until archived: "
+                      f"paseo agent archive {safe_ident if ident else '<id>'}")
                 return 0
-            if ident and max_age:
+            if ident and max_age_s is not None:
                 age = worker_age(cli, ident)
-                if age is not None and age > max_age:
-                    print(f"native Paseo worker overdue ({ident}, {int(age // 60)} min running, bound "
-                          f"{int(max_age // 60)} min): archive it by hand if hung: paseo agent archive {ident}")
+                if age is not None and age > max_age_s:
+                    print(f"native Paseo worker overdue ({safe_ident}, {int(age // 60)} min running, bound "
+                          f"{int(max_age_s // 60)} min): archive it by hand if hung: paseo agent archive {safe_ident}")
                     return 0
             print("native Paseo worker active (or status unknown)")
             return 0
         return FREE
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print(f"native Paseo worker state unavailable: {error}")
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as error:
+        print(f"native Paseo worker state unavailable: {_sanitize_text(error)}")
         return 0
 
 
 def check_headroom(min_headroom=10.0):
-    aiuse_bin = os.environ.get("FLEET_WATCH_AIUSE") or shutil.which("aiuse") or str(Path.home() / ".local/bin/aiuse")
+    if isinstance(min_headroom, bool) or not isinstance(min_headroom, (int, float)):
+        raise QuotaUnavailable("min_headroom must be a finite number")
     try:
-        res = subprocess.run([aiuse_bin, "--available", "--json"], capture_output=True, text=True, timeout=20)
-    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
-        raise QuotaUnavailable(f"aiuse unavailable: {error}") from error
-    if res.returncode:
-        raise QuotaUnavailable(f"aiuse exited {res.returncode}")
+        min_headroom_f = float(min_headroom)
+    except (OverflowError, ValueError) as error:
+        raise QuotaUnavailable("min_headroom must be a finite number") from error
+    if not math.isfinite(min_headroom_f):
+        raise QuotaUnavailable("min_headroom must be a finite number")
+    raw_aiuse = os.environ.get("FLEET_WATCH_AIUSE")
+    if raw_aiuse is not None:
+        if not isinstance(raw_aiuse, str) or _has_ctrl_or_bidi(raw_aiuse):
+            raise QuotaUnavailable("invalid FLEET_WATCH_AIUSE: forbidden characters")
+        stripped = raw_aiuse.strip()
+        if stripped:
+            try:
+                aiuse_bin = _expand_user_path(stripped)
+            except ValueError as error:
+                raise QuotaUnavailable(f"invalid FLEET_WATCH_AIUSE: {error}") from error
+        else:
+            raw_aiuse = None
+    if raw_aiuse is None:
+        found = shutil.which("aiuse")
+        if found:
+            if _has_ctrl_or_bidi(found):
+                raise QuotaUnavailable("aiuse path contains forbidden characters")
+            aiuse_bin = found
+        else:
+            try:
+                aiuse_bin = str(_safe_home() / ".local/bin/aiuse")
+            except ValueError as error:
+                raise QuotaUnavailable(f"aiuse unavailable: {error}") from error
     try:
-        data = json.loads(res.stdout)
+        res = subprocess.run(
+            [aiuse_bin, "--available", "--json"],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+    except (OSError, ValueError, OverflowError, UnicodeError, subprocess.SubprocessError) as error:
+        raise QuotaUnavailable(f"aiuse unavailable: {_sanitize_text(error)}") from error
+    if type(res.returncode) is not int or res.returncode != 0:
+        rc_text = res.returncode if type(res.returncode) is int else type(res.returncode).__name__
+        raise QuotaUnavailable(f"aiuse exited {rc_text}")
+    try:
+        data = _loads_strict_json(res.stdout)
     except ValueError as error:
         raise QuotaUnavailable("aiuse returned invalid JSON") from error
     pools = data.get("available") if isinstance(data, dict) else None
@@ -720,10 +1033,14 @@ def check_headroom(min_headroom=10.0):
             and pool.get("pool_family") != "fable"
             and pool.get("usable_now") is True
             and type(headroom) in (int, float)
-            and min_headroom <= headroom < float("inf")
         ):
-            return
-    raise QuotaUnavailable(f"no Claude pool with {min_headroom}% headroom left")
+            try:
+                headroom_f = float(headroom)
+            except OverflowError:
+                continue
+            if math.isfinite(headroom_f) and min_headroom_f <= headroom_f:
+                return
+    raise QuotaUnavailable(f"no Claude pool with {min_headroom_f}% headroom left")
 
 
 def resolve_workspace(cli, target_dir, explicit=None):
@@ -733,8 +1050,13 @@ def resolve_workspace(cli, target_dir, explicit=None):
     land the worker elsewhere. The ambient PASEO_WORKSPACE_ID is never consulted;
     an explicit id (argument or FLEET_WATCH_PASEO_WORKSPACE) must match too.
     """
-    target_real = os.path.realpath(os.path.expanduser(target_dir))
+    try:
+        target_real = os.path.realpath(_expand_user_path(target_dir))
+    except ValueError:
+        return None
     ws_id = explicit or os.environ.get("FLEET_WATCH_PASEO_WORKSPACE")
+    if isinstance(ws_id, str) and _has_ctrl_or_bidi(ws_id):
+        ws_id = None
     try:
         rows = call(cli, "workspace", "ls", "--json", timeout=20, env=clean_env())
         if isinstance(rows, dict):
@@ -745,13 +1067,21 @@ def resolve_workspace(cli, target_dir, explicit=None):
                 if isinstance(w, dict):
                     w_cwd = w.get("cwd")
                     wid = w.get("workspaceId") or w.get("id")
-                    if wid and w_cwd and os.path.realpath(os.path.expanduser(w_cwd)) == target_real:
+                    if not (isinstance(wid, str) and wid and not _has_ctrl_or_bidi(wid)):
+                        continue
+                    if not isinstance(w_cwd, str):
+                        continue
+                    try:
+                        w_real = os.path.realpath(_expand_user_path(w_cwd))
+                    except ValueError:
+                        continue
+                    if w_real == target_real:
                         matches.append(wid)
             if ws_id and ws_id in matches:
                 return ws_id
             if matches:
                 return matches[0]
-    except Exception:
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         pass
     return None
 
@@ -780,20 +1110,41 @@ def dispatch(name, brief, cwd=".", provider="claude/sonnet", mode="bypassPermiss
     The 120-second subprocess timeout bounds launch acknowledgement only.
     Detached workers run until completion; their live status gates further dispatch.
     """
-    check_headroom(min_headroom)
-    brief_path = Path(brief).expanduser()
-    if not brief_path.is_file():
-        raise ValueError(f"brief file does not exist: {brief}")
-    prompt_text = brief_path.read_text(encoding="utf-8")
+    _validate_text_field(name, "name")
+    _validate_text_field(provider, "provider")
+    _validate_text_field(mode, "mode")
+    _validate_text_field(kind, "kind")
+    _validate_text_field(task, "task")
+    if lead is not None:
+        _validate_text_field(lead, "lead", allow_empty=True)
+    if workspace is not None:
+        _validate_text_field(workspace, "workspace", allow_empty=True)
+    env_lead = os.environ.get("PASEO_AGENT_ID", "")
+    if not isinstance(env_lead, str) or _has_ctrl_or_bidi(env_lead):
+        raise ValueError("PASEO_AGENT_ID contains forbidden control or bidirectional characters")
+    lead_id = (lead.strip() if isinstance(lead, str) else "") or env_lead.strip() or "main"
 
-    cwd_path = Path(cwd).expanduser().resolve()
+    brief_path = Path(_expand_user_path(brief))
+    cwd_expanded = _expand_user_path(cwd)
+
+    check_headroom(min_headroom)
+    raw_brief = _read_bounded_regular(brief_path, max_bytes=MAX_BRIEF_BYTES, label="brief file")
+    if raw_brief is None:
+        raise ValueError(f"brief file does not exist: {brief}")
+    try:
+        prompt_text = raw_brief.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"brief file is not valid UTF-8: {brief}") from error
+
+    cwd_path = Path(cwd_expanded).resolve()
     if not cwd_path.is_dir():
         raise ValueError(f"worker directory does not exist: {cwd_path}")
 
     cli = _resolve_cli_bin()
+    if not isinstance(cli, str) or not cli.strip() or _has_ctrl_or_bidi(cli):
+        raise ValueError("CLI executable must be a non-empty string without control or bidirectional characters")
     ws = resolve_workspace(cli, str(cwd_path), workspace)
 
-    lead_id = lead or os.environ.get("PASEO_AGENT_ID", "").strip() or "main"
     labels = [
         f"ade.kind={kind}",
         f"ade.name={name}",
@@ -820,47 +1171,71 @@ def dispatch(name, brief, cwd=".", provider="claude/sonnet", mode="bypassPermiss
     argv.extend(["--", prompt_text])
 
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=clean_env())
-        failure = f"paseo run exited {result.returncode}: {(result.stderr or result.stdout).strip()}" if result.returncode else None
+        result = subprocess.run(
+            argv,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            env=clean_env(),
+        )
+        if type(result.returncode) is not int:
+            result, failure = None, f"paseo run returned invalid exit status ({type(result.returncode).__name__})"
+        elif result.returncode != 0:
+            detail = _sanitize_text(getattr(result, "stderr", "") or getattr(result, "stdout", ""))
+            failure = f"paseo run exited {result.returncode}: {detail}" if detail else f"paseo run exited {result.returncode}"
+        else:
+            failure = None
     except subprocess.TimeoutExpired:
         result, failure = None, "paseo run timed out"
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as error:
+        result, failure = None, f"paseo run failed: {_sanitize_text(error)}"
     if failure:
         # The agent may already exist: never let fleet-watch dispatch it a second time.
         worker = find_worker(cli, name)
         if worker:
-            print(f"detached\t{name}\tagent: {worker} (found after: {failure})")
+            print(f"detached\t{name}\tagent: {_sanitize_text(worker)} (found after: {_sanitize_text(failure)})")
             return 0
         if worker is None or result is None:
             raise LaunchUnknown(f"{failure}; worker {name} lookup "
                                 f"{'failed' if worker is None else 'found nothing'}: outcome unknown")
         raise ValueError(failure)
-    try:
-        data = json.loads(result.stdout) if result.stdout.strip() else {}
-    except ValueError:
+    if not isinstance(result.stdout, str):
+        raise LaunchUnknown("paseo run returned non-text stdout")
+    if result.stdout.strip():
+        try:
+            data = _loads_strict_json(result.stdout)
+        except ValueError as error:
+            raise LaunchUnknown(f"paseo run returned invalid JSON: {error}") from error
+    else:
         data = {}
     aid = data.get("agentId") if isinstance(data, dict) else None
     if not aid and isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
         aid = data[0].get("agentId") or data[0].get("id")
-    print(f"detached\t{name}\tagent: {aid or 'ok'}")
+    safe_aid = _sanitize_text(aid) if aid else "ok"
+    print(f"detached\t{name}\tagent: {safe_aid}")
     return 0
 
 
 def worker_main():
     if len(sys.argv) > 1 and sys.argv[1] == "dispatch":
-        parser = argparse.ArgumentParser(description="Native Paseo dispatch for fleet-watch workers")
-        parser.add_argument("dispatch")  # absorbs "dispatch"
-        parser.add_argument("--name", required=True, help="Agent/slice name")
-        parser.add_argument("--brief", required=True, help="Path to brief markdown file")
-        parser.add_argument("--cwd", default=".", help="Working directory for the agent")
-        parser.add_argument("--provider", default="claude/sonnet", help="Provider/model (default: claude/sonnet)")
-        parser.add_argument("--mode", default="bypassPermissions", help="Provider mode (default: bypassPermissions)")
-        parser.add_argument("--kind", default="judgment", help="Task kind label (default: judgment)")
-        parser.add_argument("--task", default="upstream-pr", help="Task name label (default: upstream-pr)")
-        parser.add_argument("--min-headroom", type=float, default=10.0, help="Minimum quota headroom percent")
-        parser.add_argument("--lead", help="Lead agent id (defaults to PASEO_AGENT_ID or main)")
-        parser.add_argument("--workspace", help="Explicit Paseo workspace id")
-        args = parser.parse_args()
         try:
+            parser = argparse.ArgumentParser(description="Native Paseo dispatch for fleet-watch workers")
+            parser.add_argument("dispatch")  # absorbs "dispatch"
+            parser.add_argument("--name", required=True, help="Agent/slice name")
+            parser.add_argument("--brief", required=True, help="Path to brief markdown file")
+            parser.add_argument("--cwd", default=".", help="Working directory for the agent")
+            parser.add_argument("--provider", default="claude/sonnet", help="Provider/model (default: claude/sonnet)")
+            parser.add_argument("--mode", default="bypassPermissions", help="Provider mode (default: bypassPermissions)")
+            parser.add_argument("--kind", default="judgment", help="Task kind label (default: judgment)")
+            parser.add_argument("--task", default="upstream-pr", help="Task name label (default: upstream-pr)")
+            parser.add_argument("--min-headroom", type=float, default=10.0, help="Minimum quota headroom percent")
+            parser.add_argument("--lead", help="Lead agent id (defaults to PASEO_AGENT_ID or main)")
+            parser.add_argument("--workspace", help="Explicit Paseo workspace id")
+            args = parser.parse_args()
             return dispatch(
                 name=args.name,
                 brief=args.brief,
@@ -874,46 +1249,60 @@ def worker_main():
                 workspace=args.workspace,
             )
         except QuotaUnavailable as error:
-            print(f"fleet-watch Paseo dispatch no quota: {error}", file=sys.stderr)
+            print(f"fleet-watch Paseo dispatch no quota: {_sanitize_text(error)}", file=sys.stderr)
             return 5
         except LaunchUnknown as error:
-            print(f"fleet-watch Paseo dispatch unknown: {error}", file=sys.stderr)
+            print(f"fleet-watch Paseo dispatch unknown: {_sanitize_text(error)}", file=sys.stderr)
             return 6
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            print(f"fleet-watch Paseo dispatch failed: {error}", file=sys.stderr)
+        except KeyboardInterrupt:
+            print("fleet-watch Paseo dispatch interrupted", file=sys.stderr)
+            return 130
+        except (OSError, ValueError, OverflowError, RecursionError, subprocess.TimeoutExpired) as error:
+            print(f"fleet-watch Paseo dispatch failed: {_sanitize_text(error)}", file=sys.stderr)
             return 1
     elif len(sys.argv) > 1 and sys.argv[1] == "upstream-busy":
-        parser = argparse.ArgumentParser(description=upstream_busy.__doc__)
-        parser.add_argument("upstream-busy")
-        parser.add_argument("--task", required=True)
-        parser.add_argument("--max-age", type=float, default=None, help="seconds before a running worker is reported overdue")
-        opts = parser.parse_args()
-        return upstream_busy(opts.task, opts.max_age)
+        try:
+            parser = argparse.ArgumentParser(description=upstream_busy.__doc__)
+            parser.add_argument("upstream-busy")
+            parser.add_argument("--task", required=True)
+            parser.add_argument("--max-age", type=float, default=None, help="seconds before a running worker is reported overdue")
+            opts = parser.parse_args()
+            return upstream_busy(opts.task, opts.max_age)
+        except KeyboardInterrupt:
+            print("fleet-watch Paseo upstream-busy interrupted", file=sys.stderr)
+            return 130
+        except (OSError, ValueError, OverflowError, RecursionError, subprocess.TimeoutExpired) as error:
+            print(f"fleet-watch Paseo upstream-busy failed: {_sanitize_text(error)}", file=sys.stderr)
+            return 1
+    return 2
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("dispatch", "upstream-busy"):
-        return worker_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    if len(sys.argv) > 1 and sys.argv[1] == "send":
-        parser.add_argument("send")
-    parser.add_argument("target")
-    parser.add_argument("text")
-    parser.add_argument("--label", default="fleet-watch", choices=("fleet-watch", "fleet-watch-phantom"))
-    parser.add_argument("--receipt-file", help="per-event write-ahead record; pending outcomes require manual reconciliation")
-    parser.add_argument("--host", help="optional expected local daemon endpoint (fail closed if live endpoint differs)")
-    parser.add_argument("--idle-only", action="store_true", help="defer (exit 6, nothing sent) if the inspected target is running")
-    args = parser.parse_args()
     try:
+        if len(sys.argv) > 1 and sys.argv[1] in ("dispatch", "upstream-busy"):
+            return worker_main()
+        parser = argparse.ArgumentParser(description=__doc__)
+        if len(sys.argv) > 1 and sys.argv[1] == "send":
+            parser.add_argument("send")
+        parser.add_argument("target")
+        parser.add_argument("text")
+        parser.add_argument("--label", default="fleet-watch", choices=("fleet-watch", "fleet-watch-phantom"))
+        parser.add_argument("--receipt-file", help="per-event write-ahead record; pending outcomes require manual reconciliation")
+        parser.add_argument("--host", help="optional expected local daemon endpoint (fail closed if live endpoint differs)")
+        parser.add_argument("--idle-only", action="store_true", help="defer (exit 6, nothing sent) if the inspected target is running")
+        args = parser.parse_args()
         return send(args.target, args.text, args.label, args.receipt_file, host=args.host, idle_only=args.idle_only)
     except PendingDelivery as error:
-        print(f"fleet-watch Paseo send pending: {error}", file=sys.stderr)
+        print(f"fleet-watch Paseo send pending: {_sanitize_text(error)}", file=sys.stderr)
         return 5
     except TargetBusy as error:
-        print(f"fleet-watch Paseo send busy: {error}", file=sys.stderr)
+        print(f"fleet-watch Paseo send busy: {_sanitize_text(error)}", file=sys.stderr)
         return 6
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print(f"fleet-watch Paseo send: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("fleet-watch Paseo send interrupted", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, OverflowError, RecursionError, subprocess.TimeoutExpired) as error:
+        print(f"fleet-watch Paseo send: {_sanitize_text(error)}", file=sys.stderr)
         return 1
 
 
