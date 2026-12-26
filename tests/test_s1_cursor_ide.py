@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import select
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -420,6 +425,663 @@ class TestCursorIdeProjectionAndDiscovery(unittest.TestCase):
             self.assertEqual(
                 sources[-1].workspace_json, workspace_dir / "workspace.json"
             )
+
+
+class TestCursorIdeCheckpointingAndSigterm(CursorIdeTestCase):
+    def _table_checkpoint(self, table: str = "cursorDiskKV", source=None):
+        target = self.source if source is None else source
+        return self.store.checkpoint(
+            adapter.PRODUCER, adapter._table_checkpoint_uri(target, table)
+        )
+
+    def _stat_checkpoint(self, source=None):
+        target = self.source if source is None else source
+        return self.store.checkpoint(adapter.PRODUCER, target.source_uri + "#db")
+
+    def _add_workspace(self, workspace_id: str) -> adapter.DatabaseSource:
+        workspace_dir = self.workspace_root / workspace_id
+        workspace_dir.mkdir()
+        db_path = workspace_dir / "state.vscdb"
+        workspace_json = workspace_dir / "workspace.json"
+        workspace_json.write_text(
+            json.dumps({"folder": f"/synthetic/{workspace_id}"}), encoding="utf-8"
+        )
+        self.create_db(db_path)
+        return adapter.DatabaseSource(
+            "workspace", workspace_id, db_path, workspace_json
+        )
+
+    def test_periodic_partial_checkpoint_flush_and_resume(self) -> None:
+        recorded: list[tuple[str, dict, str]] = []
+        original_set = self.store.set_checkpoint
+
+        def spy(producer, source_uri, *, source_fingerprint, committed_locator, adapter_version):
+            if source_uri.endswith("#table=cursorDiskKV"):
+                recorded.append(
+                    (source_uri, json.loads(source_fingerprint), str(committed_locator))
+                )
+            return original_set(
+                producer,
+                source_uri,
+                source_fingerprint=source_fingerprint,
+                committed_locator=committed_locator,
+                adapter_version=adapter_version,
+            )
+
+        with mock.patch.object(self.store, "set_checkpoint", side_effect=spy):
+            result = self.scan(checkpoint_every=2)
+
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(result["created"], 9)
+        self.assertEqual(len(recorded), 4)
+        for index, (_, fp, locator) in enumerate(recorded[:3], start=1):
+            expected_count = index * 2
+            self.assertTrue(fp["partial"])
+            self.assertEqual(fp["count"], expected_count)
+            self.assertEqual(fp["key_count"], 10)
+            self.assertIn("row_sha256", fp)
+            self.assertNotIn("sha256", fp)
+            self.assertNotIn("key_sha256", fp)
+            self.assertTrue(locator.startswith(f"partial={expected_count}/6;max="))
+
+        complete_fp = recorded[3][1]
+        complete_locator = recorded[3][2]
+        self.assertNotIn("partial", complete_fp)
+        self.assertEqual(complete_fp["count"], 6)
+        self.assertEqual(complete_fp["key_count"], 10)
+        self.assertIn("sha256", complete_fp)
+        self.assertIn("key_sha256", complete_fp)
+        self.assertTrue(complete_locator.startswith("count=6;max="))
+        self.assertIsNotNone(self._stat_checkpoint())
+
+    def test_row_one_source_mutated_writes_no_checkpoint(self) -> None:
+        original_put = self.store.put_event
+        calls = 0
+
+        def fail_row_one(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise s1.SourceMutated("row-1 collision")
+            return original_put(**kwargs)
+
+        with mock.patch.object(self.store, "put_event", side_effect=fail_row_one):
+            result = self.scan(checkpoint_every=1)
+        self.assertEqual(result["failed"], 1)
+        self.assertGreaterEqual(result["gaps"], 1)
+        self.assertNotIn("interrupted", result)
+        self.assertIsNone(self._table_checkpoint("cursorDiskKV"))
+        self.assertIsNone(self._stat_checkpoint())
+
+    def test_mid_scan_source_mutated_preserves_earlier_partial_checkpoint(self) -> None:
+        original_put = self.store.put_event
+        calls = 0
+
+        def flaky_put(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise s1.SourceMutated("mid-table collision")
+            return original_put(**kwargs)
+
+        with mock.patch.object(self.store, "put_event", side_effect=flaky_put):
+            result = self.scan(checkpoint_every=2)
+        self.assertEqual(result["failed"], 1)
+        self.assertNotIn("interrupted", result)
+        cp = self._table_checkpoint("cursorDiskKV")
+        self.assertIsNotNone(cp)
+        fp = json.loads(cp["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 2)
+        self.assertEqual(fp["key_count"], 10)
+        self.assertTrue(cp["committed_locator"].startswith("partial=2/6;max="))
+        self.assertIsNone(self._stat_checkpoint())
+
+    def test_sqlite_error_preserves_earlier_partial_checkpoint(self) -> None:
+        original_put = self.store.put_event
+        calls = 0
+
+        def failing_put(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise sqlite3.OperationalError("synthetic read failure")
+            return original_put(**kwargs)
+
+        with mock.patch.object(self.store, "put_event", side_effect=failing_put):
+            result = self.scan(checkpoint_every=2)
+        self.assertEqual(result["failed"], 1)
+        self.assertGreaterEqual(result["gaps"], 1)
+        cp = self._table_checkpoint("cursorDiskKV")
+        self.assertIsNotNone(cp)
+        fp = json.loads(cp["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 2)
+        self.assertEqual(fp["key_count"], 10)
+        self.assertTrue(cp["committed_locator"].startswith("partial=2/6;max="))
+        self.assertIsNone(self._stat_checkpoint())
+
+    def test_source_mutated_before_interrupt_does_not_flush_unsaved_row(self) -> None:
+        original_put = self.store.put_event
+        calls = 0
+        stop = False
+
+        def flaky_put(**kwargs):
+            nonlocal calls, stop
+            calls += 1
+            if calls == 4:
+                raise s1.SourceMutated("collision after unsaved row")
+            out = original_put(**kwargs)
+            if calls == 5:
+                stop = True
+            return out
+
+        with mock.patch.object(self.store, "put_event", side_effect=flaky_put):
+            result = self.scan(checkpoint_every=2, should_stop=lambda: stop)
+        self.assertEqual(result["failed"], 1)
+        self.assertTrue(result["interrupted"])
+        cp = self._table_checkpoint("cursorDiskKV")
+        self.assertIsNotNone(cp)
+        fp = json.loads(cp["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 2)
+        self.assertTrue(cp["committed_locator"].startswith("partial=2/6;max="))
+        self.assertIsNone(self._stat_checkpoint())
+
+    def test_non_dict_previous_checkpoint_json_handled_safely(self) -> None:
+        self.store.set_checkpoint(
+            adapter.PRODUCER,
+            adapter._table_checkpoint_uri(self.source, "cursorDiskKV"),
+            source_fingerprint="[1, 2, 3]",
+            committed_locator="corrupt",
+            adapter_version=adapter.ADAPTER_VERSION,
+        )
+        result = self.scan()
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["created"], 9)
+        fp = json.loads(self._table_checkpoint("cursorDiskKV")["source_fingerprint"])
+        self.assertNotIn("partial", fp)
+        self.assertEqual(fp["count"], 6)
+
+        with (
+            mock.patch.object(adapter, "_get_previous", return_value=["bad"]),
+            adapter.open_database_readonly(self.source) as con,
+        ):
+            scan_result = {
+                "rows_read": 0,
+                "created": 0,
+                "skipped": 0,
+                "json_parsed": 0,
+                "protobuf_parsed": 0,
+                "unparsed": 0,
+                "gaps": 0,
+                "failed": 0,
+            }
+            interrupted = adapter._scan_table(
+                self.store,
+                self.source,
+                con,
+                "cursorDiskKV",
+                batch="non-dict-mock",
+                dry_run=False,
+                result=scan_result,
+            )
+        self.assertFalse(interrupted)
+        self.assertEqual(scan_result["failed"], 0)
+
+    def test_should_stop_before_discover_and_scan_source_and_db_open(self) -> None:
+        self.store.set_checkpoint(
+            adapter.PRODUCER,
+            "cursor-ide://workspace:gone#table=cursorDiskKV",
+            source_fingerprint='{"count":1,"key_count":1}',
+            committed_locator="count=1;max=a",
+            adapter_version=adapter.ADAPTER_VERSION,
+        )
+        with mock.patch.object(
+            adapter, "discover_sources", side_effect=AssertionError("should not run")
+        ):
+            scan_res = adapter.scan(
+                self.store, roots=self.roots, should_stop=lambda: True
+            )
+        self.assertTrue(scan_res["interrupted"])
+        self.assertEqual(scan_res["sessions"], 0)
+        self.assertEqual(scan_res["gaps"], 0)
+
+        with mock.patch.object(
+            adapter, "open_database_readonly", side_effect=AssertionError("db opened")
+        ):
+            src_res = self.scan(should_stop=lambda: True)
+        self.assertTrue(src_res["interrupted"])
+        self.assertEqual(src_res["sessions"], 0)
+        self.assertEqual(src_res["files_read"], 0)
+
+        calls = 0
+
+        def stop_at_db() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls >= 2
+
+        with mock.patch.object(
+            adapter, "open_database_readonly", side_effect=AssertionError("db opened")
+        ):
+            db_res = self.scan(should_stop=stop_at_db)
+        self.assertTrue(db_res["interrupted"])
+        self.assertEqual(db_res["sessions"], 1)
+        self.assertEqual(db_res["files_read"], 0)
+        self.assertIsNone(self._stat_checkpoint())
+
+    def test_should_stop_mid_table_flushes_partial_skips_shrink_and_resumes(
+        self,
+    ) -> None:
+        # Seed a huge key_count so key-shrink gap would fire if not skipped on interrupt.
+        self.store.set_checkpoint(
+            adapter.PRODUCER,
+            adapter._table_checkpoint_uri(self.source, "cursorDiskKV"),
+            source_fingerprint='{"count":999,"key_count":999}',
+            committed_locator="count=999;max=z",
+            adapter_version=adapter.ADAPTER_VERSION,
+        )
+        original_put = self.store.put_event
+        calls = 0
+        stop = False
+
+        def stop_after_three(**kwargs):
+            nonlocal calls, stop
+            calls += 1
+            out = original_put(**kwargs)
+            if calls == 3:
+                stop = True
+            return out
+
+        with mock.patch.object(self.store, "put_event", side_effect=stop_after_three):
+            first = self.scan(checkpoint_every=100, should_stop=lambda: stop)
+
+        self.assertTrue(first["interrupted"])
+        self.assertEqual(first["created"], 3)
+        self.assertEqual(first["files_read"], 0)
+        self.assertEqual(first["gaps"], 0)
+        self.assertEqual(first["failed"], 0)
+        self.assertIsNone(self._stat_checkpoint())
+        cp = self._table_checkpoint("cursorDiskKV")
+        fp = json.loads(cp["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 3)
+        self.assertEqual(fp["key_count"], 10)
+        self.assertTrue(cp["committed_locator"].startswith("partial=3/6;max="))
+
+        # Resume completes cleanly with 0 duplicates and saves #db stat checkpoint.
+        resumed = self.scan(checkpoint_every=2)
+        self.assertNotIn("interrupted", resumed)
+        self.assertEqual(resumed["created"], 6)
+        self.assertEqual(resumed["skipped"], 3)
+        self.assertEqual(self.store.stats()["events"], 9)
+        final_fp = json.loads(self._table_checkpoint("cursorDiskKV")["source_fingerprint"])
+        self.assertNotIn("partial", final_fp)
+        self.assertEqual(final_fp["count"], 6)
+        self.assertIsNotNone(self._table_checkpoint("ItemTable"))
+        self.assertIsNotNone(self._stat_checkpoint())
+
+    def test_should_stop_mid_table_skips_vanished_db_error(self) -> None:
+        original_put = self.store.put_event
+        calls = 0
+        stop = False
+
+        def unlink_and_stop(**kwargs):
+            nonlocal calls, stop
+            calls += 1
+            out = original_put(**kwargs)
+            if calls == 2:
+                self.db_path.unlink()
+                stop = True
+            return out
+
+        with mock.patch.object(self.store, "put_event", side_effect=unlink_and_stop):
+            res = self.scan(checkpoint_every=10, should_stop=lambda: stop)
+        self.assertTrue(res["interrupted"])
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(res["gaps"], 0)
+
+    def test_should_stop_between_tables_and_before_workspace_json(self) -> None:
+        original_scan_table = adapter._scan_table
+        stop = False
+
+        def stop_after_first_table(store, source, con, table, **kwargs):
+            nonlocal stop
+            out = original_scan_table(store, source, con, table, **kwargs)
+            if table == "cursorDiskKV":
+                stop = True
+            return out
+
+        with mock.patch.object(
+            adapter, "_scan_table", side_effect=stop_after_first_table
+        ):
+            res = self.scan(should_stop=lambda: stop)
+        self.assertTrue(res["interrupted"])
+        self.assertEqual(res["created"], 6)
+        self.assertEqual(res["files_read"], 0)
+        self.assertIsNotNone(self._table_checkpoint("cursorDiskKV"))
+        self.assertIsNone(self._table_checkpoint("ItemTable"))
+        self.assertIsNone(self._stat_checkpoint())
+
+        resumed = self.scan()
+        self.assertNotIn("interrupted", resumed)
+        self.assertEqual(resumed["created"], 3)
+        self.assertEqual(self.store.stats()["events"], 9)
+        self.assertIsNotNone(self._stat_checkpoint())
+
+        # Stop right before _scan_workspace_json on a second workspace.
+        second_src = self._add_workspace("workspace-second")
+        stop_ws = False
+        original_db = adapter._scan_database
+
+        def stop_after_db(*args, **kwargs):
+            nonlocal stop_ws
+            original_db(*args, **kwargs)
+            stop_ws = True
+
+        with mock.patch.object(adapter, "_scan_database", side_effect=stop_after_db):
+            ws_res = adapter.scan_source(
+                self.store,
+                second_src,
+                batch="ws-stop",
+                should_stop=lambda: stop_ws,
+            )
+        self.assertTrue(ws_res["interrupted"])
+        self.assertEqual(ws_res["files_read"], 0)
+
+    def test_should_stop_between_sources_and_before_gap_sweep(self) -> None:
+        self._add_workspace("workspace-second")
+        self.store.set_checkpoint(
+            adapter.PRODUCER,
+            "cursor-ide://workspace:gone#table=cursorDiskKV",
+            source_fingerprint='{"count":1,"key_count":1}',
+            committed_locator="count=1;max=a",
+            adapter_version=adapter.ADAPTER_VERSION,
+        )
+        original_scan_source = adapter.scan_source
+        stop = False
+
+        def stop_after_first(store, source, **kwargs):
+            nonlocal stop
+            out = original_scan_source(store, source, **kwargs)
+            stop = True
+            return out
+
+        with mock.patch.object(adapter, "scan_source", side_effect=stop_after_first):
+            between = adapter.scan(
+                self.store, roots=self.roots, should_stop=lambda: stop
+            )
+        self.assertTrue(between["interrupted"])
+        self.assertEqual(between["sessions"], 1)
+        self.assertEqual(between["gaps"], 0)
+        self.assertEqual(between["failed"], 0)
+
+        # Now let all sources finish, then trigger stop right before gap sweep.
+        stop_before_sweep = False
+        seen_sources = 0
+
+        def stop_after_all(store, source, **kwargs):
+            nonlocal seen_sources, stop_before_sweep
+            seen_sources += 1
+            out = original_scan_source(store, source, **kwargs)
+            if seen_sources == 2:
+                stop_before_sweep = True
+            return out
+
+        with mock.patch.object(adapter, "scan_source", side_effect=stop_after_all):
+            sweep_res = adapter.scan(
+                self.store, roots=self.roots, should_stop=lambda: stop_before_sweep
+            )
+        self.assertTrue(sweep_res["interrupted"])
+        self.assertEqual(sweep_res["sessions"], 2)
+        self.assertEqual(sweep_res["gaps"], 0)
+        self.assertEqual(sweep_res["failed"], 0)
+
+    def test_dry_run_writes_zero_checkpoints_even_with_checkpoint_every_one(
+        self,
+    ) -> None:
+        stop = False
+        result = self.scan(dry_run=True, checkpoint_every=1, should_stop=lambda: stop)
+        self.assertEqual(result["created"], 0)
+        count = self.store.db.execute(
+            "SELECT COUNT(*) FROM ingest_checkpoint"
+        ).fetchone()[0]
+        self.assertEqual(count, 0)
+
+        # Interrupted dry-run also writes zero checkpoints.
+        calls = 0
+
+        def stop_mid() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls >= 4
+
+        interrupted = self.scan(dry_run=True, checkpoint_every=1, should_stop=stop_mid)
+        self.assertTrue(interrupted["interrupted"])
+        count_after = self.store.db.execute(
+            "SELECT COUNT(*) FROM ingest_checkpoint"
+        ).fetchone()[0]
+        self.assertEqual(count_after, 0)
+
+    def test_invalid_checkpoint_every_rejected(self) -> None:
+        for bad in (0, -1, True, False):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    adapter.scan(self.store, roots=self.roots, checkpoint_every=bad)
+                with self.assertRaises(ValueError):
+                    adapter.scan_source(
+                        self.store,
+                        self.source,
+                        batch="invalid",
+                        checkpoint_every=bad,
+                    )
+                with self.assertRaises(ValueError):
+                    adapter._scan_database(
+                        self.store,
+                        self.source,
+                        batch="invalid",
+                        dry_run=False,
+                        scan_started_ns=time.time_ns(),
+                        result={"failed": 0, "gaps": 0},
+                        checkpoint_every=bad,
+                    )
+                with (
+                    adapter.open_database_readonly(self.source) as con,
+                    self.assertRaises(ValueError),
+                ):
+                    adapter._scan_table(
+                        self.store,
+                        self.source,
+                        con,
+                        "cursorDiskKV",
+                        batch="invalid",
+                        dry_run=False,
+                        result={},
+                        checkpoint_every=bad,
+                    )
+        for bad_cli in ("0", "-1", "abc", "1.5"):
+            with self.subTest(cli=bad_cli):
+                with (
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    adapter.main(["scan", "--checkpoint-every", bad_cli])
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_sigterm_before_evidence_store_open_restores_handler_and_returns_143(
+        self,
+    ) -> None:
+        sentinel = lambda _s, _f: None
+        previous = signal.signal(signal.SIGTERM, sentinel)
+        fake_store = mock.Mock()
+        try:
+            def open_with_sigterm(**_kwargs):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return fake_store
+
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(
+                    adapter, "EvidenceStore", side_effect=open_with_sigterm
+                ),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = adapter.main(
+                    [
+                        "--db",
+                        str(self.root / "s1.sqlite3"),
+                        "--cas",
+                        str(self.root / "cas"),
+                        "scan",
+                    ]
+                )
+            self.assertEqual(rc, 143)
+            self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+            fake_store.close.assert_called_once_with()
+            payload = json.loads(stdout.getvalue())
+            self.assertTrue(payload["interrupted"])
+            self.assertEqual(payload["sessions"], 0)
+
+            with (
+                mock.patch.object(
+                    adapter, "EvidenceStore", side_effect=RuntimeError("boom")
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                adapter.main(["scan"])
+            self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def test_live_fifo_gated_subprocess_sigterm_returns_143(self) -> None:
+        ready_fifo = self.root / "ready.fifo"
+        gate_fifo = self.root / "gate.fifo"
+        os.mkfifo(ready_fifo)
+        os.mkfifo(gate_fifo)
+        db_file = self.root / "sub.sqlite3"
+        cas_dir = self.root / "sub-cas"
+        script_path = Path(adapter.__file__).resolve()
+        child_code = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import s1_cursor_ide as adapter
+roots_raw = json.loads(sys.argv[2])
+adapter.DEFAULT_ROOTS = {k: Path(v) for k, v in roots_raw.items()}
+ready_fifo, gate_fifo = sys.argv[3], sys.argv[4]
+orig_put = adapter.EvidenceStore.put_event
+calls = 0
+def gated_put(self, *args, **kwargs):
+    global calls
+    calls += 1
+    out = orig_put(self, *args, **kwargs)
+    if calls == 3:
+        fd = os.open(ready_fifo, os.O_WRONLY)
+        try:
+            os.write(fd, b"ready")
+        finally:
+            os.close(fd)
+        gfd = os.open(gate_fifo, os.O_RDONLY)
+        try:
+            os.read(gfd, 1)
+        finally:
+            os.close(gfd)
+    return out
+adapter.EvidenceStore.put_event = gated_put
+raise SystemExit(adapter.main(sys.argv[5:]))
+"""
+        roots_json = json.dumps({k: str(v) for k, v in self.roots.items()})
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                child_code,
+                str(script_path.parent),
+                roots_json,
+                str(ready_fifo),
+                str(gate_fifo),
+                "--db",
+                str(db_file),
+                "--cas",
+                str(cas_dir),
+                "scan",
+                "--checkpoint-every",
+                "2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_fd = -1
+        gate_fd = -1
+        try:
+            ready_fd = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+            deadline = time.monotonic() + 10.0
+            data = b""
+            while b"ready" not in data:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, "timed out waiting for ready FIFO")
+                readable, _, _ = select.select([ready_fd], [], [], remaining)
+                if readable:
+                    chunk = os.read(ready_fd, 64)
+                    if chunk:
+                        data += chunk
+                    else:
+                        time.sleep(0.01)
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.15)
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    gate_fd = os.open(gate_fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError:
+                    self.assertLess(time.monotonic(), deadline, "gate FIFO not opened")
+                    self.assertIsNone(proc.poll(), "child exited before gate open")
+                    time.sleep(0.01)
+            os.write(gate_fd, b"g")
+            os.close(gate_fd)
+            gate_fd = -1
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if ready_fd >= 0:
+                os.close(ready_fd)
+            if gate_fd >= 0:
+                os.close(gate_fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        self.assertEqual(proc.returncode, 143, stderr)
+        payload = json.loads(stdout.strip())
+        self.assertTrue(payload["interrupted"])
+        self.assertEqual(payload["created"], 3)
+        self.assertEqual(payload["files_read"], 0)
+        self.assertEqual(payload["failed"], 0)
+
+        sub_store = s1.EvidenceStore(db_file, cas_dir)
+        try:
+            cp = sub_store.checkpoint(
+                adapter.PRODUCER,
+                adapter._table_checkpoint_uri(self.source, "cursorDiskKV"),
+            )
+            self.assertIsNotNone(cp)
+            fp = json.loads(cp["source_fingerprint"])
+            self.assertTrue(fp["partial"])
+            self.assertEqual(fp["count"], 3)
+            self.assertEqual(fp["key_count"], 10)
+            self.assertTrue(cp["committed_locator"].startswith("partial=3/6;max="))
+            self.assertIsNone(
+                sub_store.checkpoint(adapter.PRODUCER, self.source.source_uri + "#db")
+            )
+            resumed = adapter.scan(sub_store, roots=self.roots, checkpoint_every=2)
+            self.assertNotIn("interrupted", resumed)
+            self.assertEqual(resumed["created"], 6)
+            self.assertEqual(resumed["skipped"], 3)
+            self.assertEqual(sub_store.stats()["events"], 9)
+        finally:
+            sub_store.close()
 
 
 if __name__ == "__main__":
