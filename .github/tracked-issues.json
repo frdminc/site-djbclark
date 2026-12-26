@@ -1511,6 +1511,166 @@
       "repo": "mailpile/Mailpile",
       "number": "71",
       "slug": "mailpile-mailpile-71"
+    },
+    {
+      "repo": "getpaseo/plugins",
+      "number": "7352",
+      "slug": "getpaseo-plugins-7352"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14689",
+      "slug": "getpaseo-paseo-14689"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14533",
+      "slug": "getpaseo-paseo-14533"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14416",
+      "slug": "getpaseo-paseo-14416"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14415",
+      "slug": "getpaseo-paseo-14415"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14114",
+      "slug": "getpaseo-paseo-14114"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14115",
+      "slug": "getpaseo-paseo-14115"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14112",
+      "slug": "getpaseo-paseo-14112"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "14089",
+      "slug": "getpaseo-paseo-14089"
+    },
+    {
+      "repo": "infernode-os/homebrew-tap",
+      "number": "1",
+      "slug": "infernode-os-homebrew-tap-1"
+    },
+    {
+      "repo": "trailhq/Trail-Code",
+      "number": "949",
+      "slug": "trailhq-trail-code-949"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "13629",
+      "slug": "getpaseo-paseo-13629"
+    },
+    {
+      "repo": "RoundRedDot/better-paseo",
+      "number": "133",
+      "slug": "roundreddot-better-paseo-133"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "13355",
+      "slug": "getpaseo-paseo-13355"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "13354",
+      "slug": "getpaseo-paseo-13354"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "13260",
+      "slug": "getpaseo-paseo-13260"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "13259",
+      "slug": "getpaseo-paseo-13259"
+    },
+    {
+      "repo": "gpambrozio/paseo-plugins",
+      "number": "133",
+      "slug": "gpambrozio-paseo-plugins-133"
+    },
+    {
+      "repo": "cachix/secretspec",
+      "number": "618",
+      "slug": "cachix-secretspec-618"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12952",
+      "slug": "getpaseo-paseo-12952"
+    },
+    {
+      "repo": "NousResearch/hermes-agent",
+      "number": "167617",
+      "slug": "nousresearch-hermes-agent-167617"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12922",
+      "slug": "getpaseo-paseo-12922"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12787",
+      "slug": "getpaseo-paseo-12787"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12778",
+      "slug": "getpaseo-paseo-12778"
+    },
+    {
+      "repo": "openai/mcpfs",
+      "number": "49",
+      "slug": "openai-mcpfs-49"
+    },
+    {
+      "repo": "aydnOktay/hermes-command-tray",
+      "number": "1",
+      "slug": "aydnoktay-hermes-command-tray-1"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12576",
+      "slug": "getpaseo-paseo-12576"
+    },
+    {
+      "repo": "getpaseo/plugins",
+      "number": "4978",
+      "slug": "getpaseo-plugins-4978"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12570",
+      "slug": "getpaseo-paseo-12570"
+    },
+    {
+      "repo": "microsoft/FreeHand",
+      "number": "360",
+      "slug": "microsoft-freehand-360"
+    },
+    {
+      "repo": "getpaseo/paseo",
+      "number": "12430",
+      "slug": "getpaseo-paseo-12430"
+    },
+    {
+      "repo": "realiti4/claude-swap",
+      "number": "671",
+      "slug": "realiti4-claude-swap-671"
     }
   ]
 }
