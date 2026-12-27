@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from s1_jsonl import fingerprint_prefix, iter_records, parse_locator  # noqa: E4
 
 PRODUCER = "grok"
 ADAPTER_VERSION = "grok-tail-1"
+DEFAULT_CHECKPOINT_EVERY = 200
 SESSIONS_ROOT = Path.home() / ".grok" / "sessions"
 
 # params.update.sessionUpdate -> (role, origin). Unlisted subtypes (hook
@@ -50,6 +53,16 @@ UPDATE_MAP: dict[str, tuple[str, str]] = {
     "tool_call": ("tool", "tool"),
     "tool_call_update": ("tool", "tool"),
 }
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
 
 
 def resolved_root(root: Path) -> Path:
@@ -86,7 +99,12 @@ def ingest_file(
     *,
     batch: str,
     dry_run: bool = False,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be >= 0")
+
     uri = path.resolve().as_uri()
     checkpoint = store.checkpoint(PRODUCER, uri)
 
@@ -108,12 +126,28 @@ def ingest_file(
                     from_locator=checkpoint["committed_locator"],
                 )
 
-    created = seen = skipped = 0
+    created = seen = skipped = unsaved = 0
+    interrupted = False
     last_locator = checkpoint["committed_locator"] if checkpoint else None
     # The directory name is the session uuid; records' sessionId overrides.
     session_id: str | None = path.parent.name or None
 
+    def flush_checkpoint() -> None:
+        nonlocal unsaved
+        if dry_run or unsaved <= 0 or last_locator is None:
+            return
+        store.set_checkpoint(
+            PRODUCER, uri,
+            source_fingerprint=fingerprint_prefix(path, parse_locator(last_locator)),
+            committed_locator=last_locator,
+            adapter_version=ADAPTER_VERSION,
+        )
+        unsaved = 0
+
     for begin, end, raw in iter_records(path, start):
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         seen += 1
         locator = f"{begin}:{end}#{seen}"
         try:
@@ -179,15 +213,20 @@ def ingest_file(
                 assigned_by=ADAPTER_VERSION, confidence=1.0,
             )
         last_locator = locator
+        unsaved += 1
+        if checkpoint_every > 0 and unsaved >= checkpoint_every:
+            flush_checkpoint()
 
-    if not dry_run and seen:
-        store.set_checkpoint(
-            PRODUCER, uri,
-            source_fingerprint=fingerprint_prefix(path, parse_locator(last_locator)),
-            committed_locator=last_locator,
-            adapter_version=ADAPTER_VERSION,
-        )
-    return {"file": path.name, "read": seen, "created": created, "skipped": skipped}
+    flush_checkpoint()
+    result: dict[str, Any] = {
+        "file": path.name,
+        "read": seen,
+        "created": created,
+        "skipped": skipped,
+    }
+    if interrupted:
+        result["interrupted"] = True
+    return result
 
 
 def updates_paths(root: Path) -> list[Path]:
@@ -208,6 +247,15 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--path", default=None, help="one updates.jsonl instead of all")
     scan.add_argument("--dry-run", action="store_true")
     scan.add_argument("--limit", type=int, default=None, help="stop after N files")
+    scan.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed records "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of file only)"
+        ),
+    )
     scan.add_argument("--quiet", action="store_true")
 
     args = parser.parse_args(argv)
@@ -216,37 +264,75 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
 
     root = Path(args.sessions).expanduser()
+    explicit_path: Path | None = None
     if args.path:
         candidate = Path(args.path).expanduser()
         if not is_allowed(candidate, root):
             parser.error(f"{candidate} is not an allow-listed updates.jsonl under {root}")
-        paths = [candidate]
-    else:
-        paths = updates_paths(root)
-    if args.limit:
-        paths = paths[: args.limit]
+        explicit_path = candidate
 
-    batch = f"grok-tail:{now_iso()}"
-    totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
-    for path in paths:
-        if not path.exists():
-            continue
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
+    interrupted = False
+    try:
+        store = EvidenceStore(**kwargs)
+        paths = [explicit_path] if explicit_path is not None else updates_paths(root)
+        if args.limit:
+            paths = paths[: args.limit]
+
+        batch = f"grok-tail:{now_iso()}"
+        totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
+        for path in paths:
+            if stop_requested:
+                interrupted = True
+                break
+            if not path.exists():
+                continue
+            try:
+                result = ingest_file(
+                    store,
+                    path,
+                    batch=batch,
+                    dry_run=args.dry_run,
+                    checkpoint_every=args.checkpoint_every,
+                    should_stop=lambda: stop_requested,
+                )
+            except OSError as exc:
+                print(f"  {path.name}: unreadable ({exc})", file=sys.stderr)
+                continue
+            if result.get("interrupted") and result["read"] == 0 and result["skipped"] == 0:
+                interrupted = True
+                break
+            totals["files"] += 1
+            for key in ("read", "created", "skipped"):
+                totals[key] += result[key]
+            if not args.quiet and result["read"]:
+                print(f"  {result['file'][:44]:44} read={result['read']:6} new={result['created']:6}")
+            if result.get("interrupted") or stop_requested:
+                interrupted = True
+                break
+        if stop_requested:
+            interrupted = True
+        summary: dict[str, Any] = {"dry_run": args.dry_run, **totals}
+        if interrupted:
+            summary["interrupted"] = True
+        print(json.dumps(summary, indent=2), flush=True)
+    finally:
         try:
-            result = ingest_file(store, path, batch=batch, dry_run=args.dry_run)
-        except OSError as exc:
-            print(f"  {path.name}: unreadable ({exc})", file=sys.stderr)
-            continue
-        totals["files"] += 1
-        for key in ("read", "created", "skipped"):
-            totals[key] += result[key]
-        if not args.quiet and result["read"]:
-            print(f"  {result['file'][:44]:44} read={result['read']:6} new={result['created']:6}")
-    print(json.dumps({"dry_run": args.dry_run, **totals}, indent=2))
-    store.close()
-    return 0
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+    return 128 + int(signal.SIGTERM) if interrupted else 0
 
 
 if __name__ == "__main__":
