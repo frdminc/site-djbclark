@@ -391,6 +391,344 @@ class ClineTestCase(unittest.TestCase):
             b"{not json\n",
         )
 
+    @staticmethod
+    def _hub_rows(start: int, stop: int, prefix: str):
+        return [
+            (
+                seq,
+                "assistant.delta",
+                "session-fixture",
+                f'{{"text":"{prefix}-{seq}"}}',
+                1000 + seq,
+            )
+            for seq in range(start, stop + 1)
+        ]
+
+    def _replace_db(self, rows) -> None:
+        self.db.unlink(missing_ok=True)
+        self.create_db(rows)
+
+    def _append_db(self, rows) -> None:
+        con = sqlite3.connect(self.db)
+        try:
+            with con:
+                con.executemany("INSERT INTO hub_events VALUES(?,?,?,?,?)", rows)
+        finally:
+            con.close()
+
+    def test_hub_replacement_lower_seq_and_growth_past_checkpoint_is_detected(
+        self,
+    ) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 100, "gen1"))
+        first = self.scan()
+        self.assertEqual((first["rows_read"], first["created"], first["failed"]), (100, 100, 0))
+        checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+        self.assertEqual(checkpoint["committed_locator"], "sequence:100")
+        self.assertTrue(checkpoint["source_fingerprint"].startswith("100:sha256:"))
+        original_events = {
+            r["source_seq"]: (r["event_id"], r["raw_sha256"])
+            for r in self.store.db.execute(
+                "SELECT source_seq, event_id, raw_sha256 FROM event WHERE source_uri=?",
+                (uri,),
+            )
+        }
+
+        self._replace_db(self._hub_rows(1, 50, "gen2"))
+        replaced = self.scan()
+        self.assertEqual(
+            (replaced["rows_read"], replaced["created"], replaced["gaps"], replaced["failed"]),
+            (0, 0, 1, 1),
+        )
+        gap = self.store.db.execute(
+            "SELECT reason, from_locator, to_locator FROM ingest_gap WHERE source_uri=?",
+            (uri,),
+        ).fetchone()
+        self.assertEqual(gap["reason"], adapter.HUB_REPLACED)
+        self.assertEqual(gap["to_locator"], "sequence:50")
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+
+        repeat = self.scan()
+        self.assertEqual(
+            (repeat["rows_read"], repeat["created"], repeat["gaps"], repeat["failed"]),
+            (0, 0, 0, 1),
+        )
+
+        self._append_db(self._hub_rows(51, 115, "gen2"))
+        grown = self.scan()
+        self.assertEqual(
+            (grown["rows_read"], grown["created"], grown["gaps"], grown["failed"]),
+            (0, 0, 0, 1),
+        )
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+        self.assertEqual(self.store.stats()["gaps"], 1)
+        after_events = {
+            r["source_seq"]: (r["event_id"], r["raw_sha256"])
+            for r in self.store.db.execute(
+                "SELECT source_seq, event_id, raw_sha256 FROM event WHERE source_uri=?",
+                (uri,),
+            )
+        }
+        self.assertEqual(after_events, original_events)
+
+    def test_hub_replacement_already_above_checkpoint_detected_by_anchor_digest(
+        self,
+    ) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 100, "gen1"))
+        self.assertEqual(self.scan()["created"], 100)
+        checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+
+        self._replace_db(self._hub_rows(1, 110, "gen2"))
+        result = self.scan()
+        self.assertEqual(
+            (result["rows_read"], result["created"], result["gaps"], result["failed"]),
+            (0, 0, 1, 1),
+        )
+        gap = self.store.db.execute(
+            "SELECT reason, to_locator FROM ingest_gap WHERE source_uri=?",
+            (uri,),
+        ).fetchone()
+        self.assertEqual((gap["reason"], gap["to_locator"]), (adapter.HUB_REPLACED, "sequence:110"))
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+        repeat = self.scan()
+        self.assertEqual((repeat["rows_read"], repeat["gaps"], repeat["failed"]), (0, 0, 1))
+        self.assertEqual(self.store.stats()["events"], 100)
+
+    def test_hub_replacement_rolled_past_checkpoint_without_anchor_stays_latched(
+        self,
+    ) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 100, "gen1"))
+        self.assertEqual(self.scan()["created"], 100)
+        checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+
+        self._replace_db(self._hub_rows(1, 50, "gen2"))
+        first = self.scan()
+        self.assertEqual((first["gaps"], first["failed"]), (1, 1))
+
+        # Replaced DB grows past 100 and rolls off sequence <= 100 so anchor cannot be verified.
+        self._replace_db(self._hub_rows(101, 110, "gen2"))
+        grown = self.scan()
+        self.assertEqual(
+            (grown["rows_read"], grown["created"], grown["gaps"], grown["failed"]),
+            (0, 0, 0, 1),
+        )
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+        self.assertEqual(self.store.stats()["events"], 100)
+
+    def test_hub_replacement_to_empty_table_is_detected(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 10, "gen1"))
+        self.assertEqual(self.scan()["created"], 10)
+        checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+
+        self._replace_db([])
+        first = self.scan()
+        repeat = self.scan()
+        self.assertEqual((first["rows_read"], first["gaps"], first["failed"]), (0, 1, 1))
+        self.assertEqual((repeat["rows_read"], repeat["gaps"], repeat["failed"]), (0, 0, 1))
+        gap = self.store.db.execute(
+            "SELECT reason, to_locator FROM ingest_gap WHERE source_uri=?",
+            (uri,),
+        ).fetchone()
+        self.assertEqual((gap["reason"], gap["to_locator"]), (adapter.HUB_REPLACED, None))
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+
+    def test_hub_replacement_missing_anchor_row_inside_range_is_detected(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 5, "gen1"))
+        self.assertEqual(self.scan()["created"], 5)
+        checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+
+        con = sqlite3.connect(self.db)
+        try:
+            with con:
+                con.execute("DELETE FROM hub_events WHERE sequence=5")
+                con.executemany(
+                    "INSERT INTO hub_events VALUES(?,?,?,?,?)",
+                    self._hub_rows(6, 6, "gen1"),
+                )
+        finally:
+            con.close()
+        result = self.scan()
+        self.assertEqual(
+            (result["rows_read"], result["created"], result["gaps"], result["failed"]),
+            (0, 0, 1, 1),
+        )
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+
+    def test_hub_replacement_dry_run_writes_nothing_before_real_scan(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 100, "gen1"))
+        self.assertEqual(self.scan()["created"], 100)
+        before = (
+            self.store.stats()["events"],
+            self.store.stats()["gaps"],
+            dict(self.store.checkpoint(adapter.PRODUCER, uri)),
+        )
+
+        self._replace_db(self._hub_rows(1, 50, "gen2"))
+        dry = self.scan(dry_run=True)
+        self.assertEqual(
+            (dry["rows_read"], dry["created"], dry["gaps"], dry["failed"]),
+            (0, 0, 0, 1),
+        )
+        after_dry = (
+            self.store.stats()["events"],
+            self.store.stats()["gaps"],
+            dict(self.store.checkpoint(adapter.PRODUCER, uri)),
+        )
+        self.assertEqual(after_dry, before)
+
+        real = self.scan()
+        self.assertEqual(
+            (real["rows_read"], real["created"], real["gaps"], real["failed"]),
+            (0, 0, 1, 1),
+        )
+        dry_after = self.scan(dry_run=True)
+        self.assertEqual(
+            (dry_after["rows_read"], dry_after["created"], dry_after["gaps"], dry_after["failed"]),
+            (0, 0, 0, 1),
+        )
+        self.assertEqual(self.store.stats()["gaps"], 1)
+
+    def test_normal_append_after_checkpoint_advances_anchor_fingerprint(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 5, "gen1"))
+        self.assertEqual(self.scan()["created"], 5)
+        first_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+
+        self._append_db(self._hub_rows(6, 10, "gen1"))
+        appended = self.scan()
+        self.assertEqual(
+            (appended["rows_read"], appended["created"], appended["gaps"], appended["failed"]),
+            (5, 5, 0, 0),
+        )
+        second_cp = self.store.checkpoint(adapter.PRODUCER, uri)
+        self.assertEqual(second_cp["committed_locator"], "sequence:10")
+        self.assertTrue(second_cp["source_fingerprint"].startswith("10:sha256:"))
+        self.assertNotEqual(second_cp["source_fingerprint"], first_fp)
+
+        idle = self.scan()
+        self.assertEqual(
+            (idle["rows_read"], idle["created"], idle["gaps"], idle["failed"]),
+            (0, 0, 0, 0),
+        )
+
+    def test_legacy_checkpoint_without_anchor_sha_appends_and_detects_replacement(
+        self,
+    ) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 5, "gen1"))
+        self.assertEqual(self.scan()["created"], 5)
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE ingest_checkpoint SET source_fingerprint='5' WHERE producer=? AND source_uri=?",
+                (adapter.PRODUCER, uri),
+            )
+        self._append_db(self._hub_rows(6, 7, "gen1"))
+        appended = self.scan()
+        self.assertEqual((appended["created"], appended["gaps"], appended["failed"]), (2, 0, 0))
+        self.assertTrue(
+            self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"].startswith(
+                "7:sha256:"
+            )
+        )
+
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE ingest_checkpoint SET source_fingerprint='7' WHERE producer=? AND source_uri=?",
+                (adapter.PRODUCER, uri),
+            )
+        self._replace_db(self._hub_rows(1, 10, "gen2"))
+        replaced = self.scan()
+        self.assertEqual(
+            (replaced["rows_read"], replaced["created"], replaced["gaps"], replaced["failed"]),
+            (0, 0, 1, 1),
+        )
+        self.assertEqual(self.store.stats()["events"], 7)
+
+    def test_hub_replacement_after_missing_hub_does_not_auto_recover(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 10, "gen1"))
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T14:00:00Z"):
+            self.assertEqual(self.scan()["created"], 10)
+            checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+            self.remove_data_root()
+            self.assertEqual((self.scan()["failed"], self.scan()["failed"]), (1, 0))
+            self.sessions.mkdir(parents=True)
+            self.db.parent.mkdir()
+            self.create_db(self._hub_rows(1, 5, "gen2"))
+            result = self.scan()
+        self.assertEqual(
+            (result["rows_read"], result["created"], result["gaps"], result["failed"]),
+            (0, 0, 1, 1),
+        )
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+
+    def test_original_hub_restored_after_missing_hub_recovers_with_anchor(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 5, "gen1"))
+        original_bytes = self.db.read_bytes()
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T14:00:00Z"):
+            self.assertEqual(self.scan()["created"], 5)
+            first_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+            self.remove_data_root()
+            self.assertEqual(self.scan()["failed"], 1)
+            self.sessions.mkdir(parents=True)
+            self.db.parent.mkdir()
+            self.db.write_bytes(original_bytes)
+            recovered = self.scan()
+            self.assertEqual((recovered["gaps"], recovered["failed"]), (0, 0))
+            second_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+            self.assertTrue(second_fp.startswith(f"{first_fp}:recovered:"))
+            self.remove_data_root()
+            rearmed = self.scan()
+            self.assertEqual((rearmed["gaps"], rearmed["failed"]), (1, 1))
+
+    def test_original_hub_restored_after_replacement_recovers_and_rearms(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 10, "gen1"))
+        original_bytes = self.db.read_bytes()
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T14:00:00Z"):
+            self.assertEqual(self.scan()["created"], 10)
+            first_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+
+            # First replacement records HUB_REPLACED once and fails on repeat scan.
+            self._replace_db(self._hub_rows(1, 4, "gen2"))
+            replaced1 = self.scan()
+            self.assertEqual((replaced1["gaps"], replaced1["failed"]), (1, 1))
+            repeat1 = self.scan()
+            self.assertEqual((repeat1["gaps"], repeat1["failed"]), (0, 1))
+
+            # Restoring the original DB (matching anchor digest at sequence 10) auto-recovers.
+            self.db.write_bytes(original_bytes)
+            recovered = self.scan()
+            self.assertEqual(
+                (recovered["rows_read"], recovered["created"], recovered["gaps"], recovered["failed"]),
+                (0, 0, 0, 0),
+            )
+            second_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+            self.assertTrue(second_fp.startswith(f"{first_fp}:recovered:"))
+
+            # Idle scan after recovery does not churn checkpoint fingerprint.
+            idle = self.scan()
+            self.assertEqual((idle["gaps"], idle["failed"]), (0, 0))
+            self.assertEqual(
+                self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"],
+                second_fp,
+            )
+
+            # Second distinct replacement records a brand-new HUB_REPLACED gap.
+            self._replace_db(self._hub_rows(1, 12, "gen3"))
+            replaced2 = self.scan()
+            self.assertEqual(
+                (replaced2["rows_read"], replaced2["created"], replaced2["gaps"], replaced2["failed"]),
+                (0, 0, 1, 1),
+            )
+            self.assertEqual(self.store.stats()["gaps"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
