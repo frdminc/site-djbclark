@@ -155,3 +155,10 @@ def test_hermes_mac_bridge_plist_renders_valid_xml():
     assert pl["RunAtLoad"] is True
     assert "127.0.0.1:6806:127.0.0.1:6806" in pl["ProgramArguments"]
     assert pl["ProgramArguments"][-1] == "vps-hub"
+
+
+def test_active_m6_runner_update_does_not_kickstart_timers():
+    load_task = next(
+        t for t in TASK["block"] if t.get("name") == "Load active M6 LaunchAgents"
+    )
+    assert "_agent_script" not in load_task.get("vars", {})

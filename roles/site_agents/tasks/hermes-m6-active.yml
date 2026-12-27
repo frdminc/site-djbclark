@@ -116,7 +116,9 @@
         _agent_label: "com.djbclark.hermes-m6.{{ item.item.id }}"
         _agent_plist_path: "{{ site_agents_launchagents_dir }}/com.djbclark.hermes-m6.{{ item.item.id }}.plist"
         _agent_plist: "{{ item }}"
-        _agent_script: "{{ _hermes_m6_active_runner }}"
+        # Omit _agent_script: M6 schedules are periodic timers (RunAtLoad=false,
+        # KeepAlive=false) and pick up runner.py on their next tick without
+        # firing launchctl kickstart -k off-schedule across all 11 active jobs.
       loop: "{{ _hermes_m6_active_plists.results }}"
       loop_control:
         label: "{{ item.item.id }}"
