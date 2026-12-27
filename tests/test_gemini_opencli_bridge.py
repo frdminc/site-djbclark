@@ -557,5 +557,388 @@ class ExtractHelpersTests(unittest.TestCase):
         self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
 
 
+class HardeningStateAndLockTests(unittest.TestCase):
+    def test_state_dir_rejects_unset_blank_and_ctrl_home(self) -> None:
+        for bad_home in (None, "", "   ", "bad\nhome", "bad\x1bhome", "bad\x00home"):
+            fake_env = {"HOME": bad_home} if bad_home is not None else {}
+            with mock.patch.object(bridge.os.environ, "get", side_effect=fake_env.get):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge._state_dir()
+                self.assertEqual(ctx.exception.error_type, bridge.ErrorType.DAEMON_UNAVAILABLE)
+
+    def test_state_dir_rejects_explicit_empty_whitespace_and_ctrl_env(self) -> None:
+        for bad_dir in ("", "   ", "dir\nbad", "dir\x1bbad", "dir\x00bad"):
+            fake_env = {"GEMINI_BRIDGE_STATE_DIR": bad_dir}
+            with mock.patch.object(bridge.os.environ, "get", side_effect=fake_env.get):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge._state_dir()
+
+    def test_state_dir_rejects_tilde_without_safe_home_and_bad_xdg(self) -> None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GEMINI_BRIDGE_STATE_DIR", "XDG_STATE_HOME", "HOME")
+        }
+        with mock.patch.dict(os.environ, {**env, "GEMINI_BRIDGE_STATE_DIR": "~/state"}, clear=True):
+            with self.assertRaises(bridge.BridgeError):
+                bridge._state_dir()
+        with mock.patch.dict(os.environ, {**env, "XDG_STATE_HOME": "   "}, clear=True):
+            with self.assertRaises(bridge.BridgeError):
+                bridge._state_dir()
+
+    def test_coerce_dir_path_prevents_double_slash_root_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HOME": tmp}, clear=False):
+                self.assertEqual(bridge._coerce_dir_path("~//sub"), Path(tmp) / "sub")
+
+    def test_lock_path_sanitizes_empty_and_dot_segments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                for profile in ("", ".", "..", "..."):
+                    self.assertEqual(bridge._lock_path(profile), Path(tmp) / "default.lock")
+
+    def test_session_lock_rejects_invalid_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                for bad_timeout in (
+                    float("nan"),
+                    float("inf"),
+                    float("-inf"),
+                    1e100,
+                    -1,
+                    True,
+                    False,
+                    "5",
+                ):
+                    with self.assertRaises(ValueError):
+                        bridge.SessionLock("hermes-gemini", bad_timeout)  # type: ignore[arg-type]
+
+    def test_session_lock_refuses_symlink_parent_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            link_dir = Path(tmp) / "link"
+            link_dir.symlink_to(real_dir)
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": str(link_dir)}, clear=False):
+                with self.assertRaises(OSError):
+                    with bridge.SessionLock("hermes-gemini", 0.1):
+                        pass
+
+    def test_session_lock_refuses_symlink_lockfile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("keep", encoding="utf-8")
+            lock_path = Path(tmp) / "hermes-gemini.lock"
+            lock_path.symlink_to(target)
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                with self.assertRaises(OSError):
+                    with bridge.SessionLock("hermes-gemini", 0.1):
+                        pass
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    def test_session_lock_refuses_fifo_lockfile_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "hermes-gemini.lock"
+            os.mkfifo(lock_path)
+            started = time.monotonic()
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                with self.assertRaises(OSError):
+                    with bridge.SessionLock("hermes-gemini", 0.5):
+                        pass
+            self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_session_lock_exit_closes_fd_when_unlock_raises_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                lock = bridge.SessionLock("hermes-gemini", 1.0)
+                lock.__enter__()
+                held_fd = lock._fd
+                self.assertIsNotNone(held_fd)
+                real_flock = bridge.fcntl.flock
+
+                def fail_unlock(fd: int, op: int) -> None:
+                    if op == bridge.fcntl.LOCK_UN:
+                        raise OSError("unlock failed")
+                    real_flock(fd, op)
+
+                with mock.patch.object(bridge.fcntl, "flock", side_effect=fail_unlock):
+                    with mock.patch.object(bridge.os, "close", wraps=os.close) as close_mock:
+                        lock.__exit__(None, None, None)
+                        close_mock.assert_called_once_with(held_fd)
+                self.assertIsNone(lock._fd)
+
+
+class HardeningAuditTests(unittest.TestCase):
+    def test_write_audit_entry_refuses_symlink_and_symlink_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("keep", encoding="utf-8")
+            audit_link = Path(tmp) / "audit.jsonl"
+            audit_link.symlink_to(target)
+            result = bridge.BridgeResult(ok=True, command="status", latency_ms=5)
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                bridge._write_audit_entry("hermes-gemini", result)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            link_dir = Path(tmp) / "linkdir"
+            link_dir.symlink_to(real_dir)
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": str(link_dir)}, clear=False):
+                bridge._write_audit_entry("hermes-gemini", result)
+            self.assertFalse((real_dir / "audit.jsonl").exists())
+
+    def test_write_audit_entry_refuses_fifo_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.jsonl"
+            os.mkfifo(audit_path)
+            result = bridge.BridgeResult(ok=True, command="status", latency_ms=5)
+            started = time.monotonic()
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                bridge._write_audit_entry("hermes-gemini", result)
+            self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_write_audit_entry_enforces_0600_and_allow_nan_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.jsonl"
+            audit_path.write_text("", encoding="utf-8")
+            os.chmod(audit_path, 0o644)
+            result = bridge.BridgeResult(
+                ok=True, command="status", latency_ms=float("nan")  # type: ignore[arg-type]
+            )
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                with mock.patch.object(bridge.time, "time", return_value=float("inf")):
+                    with mock.patch.object(bridge.json, "dumps", wraps=json.dumps) as dumps_mock:
+                        bridge._write_audit_entry("hermes-gemini", result)
+            self.assertFalse(dumps_mock.call_args.kwargs.get("allow_nan", True))
+            mode = os.stat(audit_path).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            entry = json.loads(audit_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["ts"], 0.0)
+            self.assertEqual(entry["latency_ms"], 0)
+
+    def test_write_audit_entry_sanitizes_capture_config_error_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = bridge.BridgeResult(
+                ok=True, command="ask", data={"response": "hello"}, latency_ms=1
+            )
+            with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_STATE_DIR": tmp}, clear=False):
+                with mock.patch.object(
+                    bridge,
+                    "_resolve_capture_max_chars",
+                    side_effect=bridge.CaptureConfigError("bad\x1b[31m\nconfig"),
+                ):
+                    with mock.patch("builtins.print") as print_mock:
+                        bridge._write_audit_entry("hermes-gemini", result)
+            printed = print_mock.call_args.args[0]
+            self.assertFalse(bridge._has_ctrl(printed))
+            self.assertIs(print_mock.call_args.kwargs.get("file"), sys.stderr)
+
+
+class HardeningSubprocessAndValidationTests(unittest.TestCase):
+    def test_run_opencli_passes_devnull_utf8_replace_and_catches_overflow(self) -> None:
+        with mock.patch.object(bridge, "resolve_opencli_bin", return_value="opencli"):
+            with mock.patch("subprocess.run", return_value=cp(stdout="{}")) as run_mock:
+                bridge.run_opencli(["gemini", "status"], timeout=5)
+        kwargs = run_mock.call_args.kwargs
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+        self.assertEqual(kwargs.get("encoding"), "utf-8")
+        self.assertEqual(kwargs.get("errors"), "replace")
+
+        with mock.patch.object(bridge, "resolve_opencli_bin", return_value="opencli"):
+            with mock.patch("subprocess.run", side_effect=OverflowError("too large")):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge.run_opencli(["gemini", "status"], timeout=5)
+        self.assertEqual(ctx.exception.error_type, bridge.ErrorType.TIMEOUT)
+
+        for bad_timeout in (float("nan"), float("inf"), 0, -1, True, 1e100):
+            with self.assertRaises(ValueError):
+                bridge.run_opencli(["gemini", "status"], timeout=bad_timeout)  # type: ignore[arg-type]
+
+    def test_raise_if_failed_rejects_bool_and_none_returncode_and_sanitizes(self) -> None:
+        for bad_rc in (False, True, None):
+            fake = subprocess.CompletedProcess(
+                args=["opencli"],
+                returncode=bad_rc,  # type: ignore[arg-type]
+                stdout="err\x1b[31m\x00line\nnext",
+                stderr="more\rtext",
+            )
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge._raise_if_failed(fake)
+            self.assertFalse(bridge._has_ctrl(ctx.exception.message))
+            self.assertNotIn("\n", ctx.exception.message)
+
+    def test_parse_json_output_rejects_strict_json_violations(self) -> None:
+        for bad_json in (
+            '{"a": 1, "a": 2}',
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e999",
+            "-1e999",
+        ):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge._parse_json_output(bad_json)
+            self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+
+        with mock.patch.object(bridge.json, "loads", side_effect=RecursionError("too deep")):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge._parse_json_output("[]")
+            self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+
+    def test_validate_profile_rejects_invalid_values(self) -> None:
+        for bad_profile in ("", "-bad", "a/b", "a\\b", "a b", ".", "..", "a\x00b", "a\nb"):
+            with self.assertRaises(ValueError):
+                bridge._validate_profile(bad_profile)
+        self.assertEqual(bridge._validate_profile("hermes-gemini"), "hermes-gemini")
+
+    def test_do_ask_validates_profile_and_timeout_bounds(self) -> None:
+        runner = SequenceRunner([])
+        with self.assertRaises(ValueError):
+            bridge.do_ask("-bad", "hi", ask_timeout=10, read_timeout=10, runner=runner)
+        with self.assertRaises(ValueError):
+            bridge.do_ask(
+                "hermes-gemini",
+                "hi",
+                ask_timeout=bridge._MAX_TIMEOUT_S,
+                read_timeout=10,
+                runner=runner,
+            )
+        with self.assertRaises(ValueError):
+            bridge.do_ask("hermes-gemini", "hi", ask_timeout=10, read_timeout=float("nan"), runner=runner)
+
+    def test_resolve_capture_max_chars_rejects_whitespace_and_non_ascii_digits(self) -> None:
+        for bad_value in (" 10", "10 ", "10\n", "\u0661\u0660", "+10", "1_0", ""):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    bridge.CAPTURE_CONTENT_ENV: "1",
+                    bridge.CAPTURE_CONTENT_MAX_CHARS_ENV: bad_value,
+                },
+                clear=False,
+            ):
+                with self.assertRaises(bridge.CaptureConfigError):
+                    bridge._resolve_capture_max_chars()
+
+    def test_main_keyboard_interrupt_and_cli_validation(self) -> None:
+        with mock.patch.object(bridge, "build_parser", side_effect=KeyboardInterrupt):
+            self.assertEqual(bridge.main(["status"]), 130)
+
+        for argv in (
+            ["status", "--lease-state-dir", ""],
+            ["status", "--lease-state-dir", "   "],
+            ["status", "--profile=-bad"],
+            ["status", "--profile", "a/b"],
+            ["status", "--owner", "   "],
+            ["status", "--owner", "bad\nowner"],
+            ["status", "--lock-timeout", "nan"],
+            ["ask", "hello", "--timeout", "nan"],
+            ["ask", "hello", "--timeout", "0"],
+            ["ask", "hello", "--timeout", str(bridge._MAX_TIMEOUT_S)],
+        ):
+            self.assertEqual(bridge.main(argv), 2, f"expected exit 2 for {argv!r}")
+
+    def test_main_enforces_allow_nan_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_result = bridge.BridgeResult(ok=True, command="status", data={"x": float("nan")})
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_BRIDGE_STATE_DIR": tmp,
+                    "OPENCLI_PROFILE_LEASE_STATE_DIR": tmp,
+                },
+                clear=False,
+            ):
+                with mock.patch.object(bridge, "_run_command", return_value=bad_result):
+                    with mock.patch.object(bridge.json, "dumps", wraps=json.dumps) as dumps_mock:
+                        with mock.patch("builtins.print") as print_mock:
+                            rc = bridge.main(["status"])
+            self.assertEqual(rc, bridge.EXIT_CODES[bridge.ErrorType.UI_MISMATCH])
+            self.assertTrue(
+                any(call.kwargs.get("allow_nan") is False for call in dumps_mock.call_args_list)
+            )
+            printed = print_mock.call_args.args[0]
+            self.assertNotIn("NaN", printed)
+            self.assertFalse(json.loads(printed)["ok"])
+
+    def test_run_opencli_rejects_invalid_args_and_nul_bytes(self) -> None:
+        with mock.patch.object(bridge, "resolve_opencli_bin", return_value="/usr/bin/opencli"):
+            with mock.patch("subprocess.run", return_value=cp(stdout="{}")) as run_mock:
+                for bad_args in (
+                    ["gemini", "ask", "hello\x00world"],
+                    [],
+                    "gemini status",
+                    [123],
+                    [b"gemini"],
+                ):
+                    with self.assertRaises(bridge.BridgeError) as ctx:
+                        bridge.run_opencli(bad_args, timeout=5)  # type: ignore[arg-type]
+                    self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+                    self.assertNotIn("hello", ctx.exception.message)
+                    self.assertNotIn("world", ctx.exception.message)
+                run_mock.assert_not_called()
+
+                bridge.run_opencli(("gemini", "status"), timeout=5)  # type: ignore[arg-type]
+                run_mock.assert_called_once()
+                self.assertEqual(run_mock.call_args.args[0], ["/usr/bin/opencli", "gemini", "status"])
+
+    def test_run_opencli_catches_subprocess_value_error(self) -> None:
+        with mock.patch.object(bridge, "resolve_opencli_bin", return_value="/usr/bin/opencli"):
+            with mock.patch(
+                "subprocess.run",
+                side_effect=ValueError("embedded null byte\x00\nline"),
+            ):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge.run_opencli(["gemini", "status"], timeout=5)
+        self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+        self.assertIn("failed to invoke opencli", ctx.exception.message)
+        self.assertFalse(bridge._has_ctrl(ctx.exception.message))
+        self.assertNotIn("\n", ctx.exception.message)
+
+    def test_do_ask_rejects_nul_and_non_string_prompt(self) -> None:
+        runner = SequenceRunner([])
+        for bad_prompt in ("hello\x00world", None):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge.do_ask(
+                    "hermes-gemini",
+                    bad_prompt,  # type: ignore[arg-type]
+                    ask_timeout=10,
+                    read_timeout=10,
+                    runner=runner,
+                )
+            self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+            self.assertNotIn("hello", ctx.exception.message)
+            self.assertNotIn("world", ctx.exception.message)
+        self.assertEqual(runner.calls, [])
+
+    def test_main_rejects_nul_prompt_with_structured_json_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_BRIDGE_STATE_DIR": tmp,
+                    "OPENCLI_PROFILE_LEASE_STATE_DIR": tmp,
+                },
+                clear=False,
+            ):
+                with mock.patch("subprocess.run") as run_mock:
+                    with mock.patch("builtins.print") as print_mock:
+                        rc = bridge.main(["ask", "hello\x00world"])
+            run_mock.assert_not_called()
+            self.assertEqual(rc, bridge.EXIT_CODES[bridge.ErrorType.UI_MISMATCH])
+            printed = print_mock.call_args.args[0]
+            payload = json.loads(printed)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["command"], "ask")
+            self.assertEqual(payload["error_type"], bridge.ErrorType.UI_MISMATCH)
+            self.assertIn("NUL", payload["error_message"])
+            self.assertNotIn("hello", printed)
+            self.assertNotIn("world", printed)
+
+
 if __name__ == "__main__":
     unittest.main()
