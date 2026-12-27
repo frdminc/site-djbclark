@@ -1395,7 +1395,13 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
         # Legacy /api/auth/oauth/login returns 401 on mock server; --oauth-login-path override works cleanly via CLI.
         from unittest import mock
         import contextlib, io
-        with mock.patch.dict(os.environ, {"HERMES_MCP_TOKEN": mcp_tok, "HERMES_DASHBOARD_BASIC_AUTH_SECRET": signing_sec, "HERMES_ENDPOINTS_NO_SECRETSPEC": "1"}):
+        clean_env = {k: v for k, v in os.environ.items() if k != "HERMES_HOST"}
+        clean_env.update({
+            "HERMES_MCP_TOKEN": mcp_tok,
+            "HERMES_DASHBOARD_BASIC_AUTH_SECRET": signing_sec,
+            "HERMES_ENDPOINTS_NO_SECRETSPEC": "1",
+        })
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(ep_mod.shutil, "which", return_value="/usr/bin/sudo-secretspec"):
             buf_ok = io.StringIO()
             with contextlib.redirect_stdout(buf_ok):
                 rc_ok = ep_mod.main([
