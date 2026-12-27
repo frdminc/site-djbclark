@@ -16,7 +16,9 @@ import argparse
 import hashlib
 import json
 import re
+import signal
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,8 @@ from s1_jsonl import fingerprint_prefix, iter_records, parse_locator
 
 PRODUCER = "cursor-project-transcript"
 ADAPTER_VERSION = "cursor-project-transcript-tail-1"
+DEFAULT_CHECKPOINT_EVERY = 200
+SIGTERM_EXIT_CODE = 143
 PROJECTS_ROOT = Path.home() / ".cursor" / "projects"
 SESSION_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -40,6 +44,16 @@ ROLE_MAP = {
     "system": ("system", "system"),
     "tool": ("tool", "tool"),
 }
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
 
 
 def transcript_paths(root: Path = PROJECTS_ROOT) -> list[Path]:
@@ -155,10 +169,14 @@ def ingest_file(
     root: Path,
     batch: str,
     dry_run: bool = False,
-) -> dict[str, int]:
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Tail one allow-listed transcript while preserving each exact source line."""
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     uri = source_uri(path, root)
-    result = {
+    result: dict[str, Any] = {
         "read": 0,
         "created": 0,
         "skipped": 0,
@@ -166,6 +184,9 @@ def ingest_file(
         "unparsed": 0,
         "failed": 0,
     }
+    if should_stop is not None and should_stop():
+        result["interrupted"] = True
+        return result
     project = path.parent.parent.parent
     session = path.parent
     if not _path_is_allowed(path, root, project, session):
@@ -204,79 +225,105 @@ def ingest_file(
             )
             start = 0
 
-    previous_locator = checkpoint["committed_locator"] if checkpoint else None
+    last_committed_locator: str | None = None
+    unsaved = 0
+    interrupted = False
+
+    def flush_checkpoint() -> None:
+        nonlocal unsaved
+        if (
+            dry_run
+            or result["failed"]
+            or not unsaved
+            or last_committed_locator is None
+        ):
+            return
+        committed = parse_locator(last_committed_locator)
+        store.set_checkpoint(
+            PRODUCER,
+            uri,
+            source_fingerprint=fingerprint_prefix(path, committed),
+            committed_locator=last_committed_locator,
+            adapter_version=ADAPTER_VERSION,
+        )
+        unsaved = 0
+
     try:
-        for begin, end, raw in iter_records(path, start):
-            result["read"] += 1
-            try:
-                value = json.loads(raw)
-                parsed = isinstance(value, dict) and isinstance(
-                    value.get("message"), dict
+        if should_stop is not None and should_stop():
+            interrupted = True
+        else:
+            for begin, end, raw in iter_records(path, start):
+                if should_stop is not None and should_stop():
+                    interrupted = True
+                    break
+                result["read"] += 1
+                try:
+                    value = json.loads(raw)
+                    parsed = isinstance(value, dict) and isinstance(
+                        value.get("message"), dict
+                    )
+                    record = value if isinstance(value, dict) else {}
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                    record, parsed = {}, False
+                result["unparsed"] += int(not parsed)
+                role, origin, event_type, message = _record_fields(record)
+                ts_utc, ts_source = _timestamp(record, message, path)
+                digest = hashlib.sha256(raw).hexdigest()
+                locator = f"{begin}:{end}#{result['read']}:sha256:{digest}"
+                if dry_run:
+                    continue
+                try:
+                    event_id, created = store.put_event(
+                        producer=PRODUCER,
+                        source_uri=uri,
+                        source_locator=locator,
+                        raw=raw,
+                        ts_utc=ts_utc,
+                        ts_source=ts_source,
+                        role=role,
+                        origin=origin,
+                        event_type=event_type,
+                        producer_session_id=session.name,
+                        source_seq=begin,
+                        scope=PRODUCER,
+                        ingest_batch=batch,
+                        content_encoding="utf-8",
+                        media_type="application/x-ndjson",
+                        sensitivity="sensitive",
+                    )
+                except SourceMutated:
+                    result["gaps"] += _record_gap(
+                        store,
+                        uri,
+                        "transcript event identity collision",
+                        from_locator=locator,
+                    )
+                    result["failed"] = 1
+                    continue
+                result["created"] += int(created)
+                result["skipped"] += int(not created)
+                store.assign_conversation(
+                    event_id,
+                    f"cursor-project-transcript:{path.parent.parent.name}:{session.name}",
+                    assigned_by=ADAPTER_VERSION,
+                    confidence=1.0,
                 )
-                record = value if isinstance(value, dict) else {}
-            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-                record, parsed = {}, False
-            result["unparsed"] += int(not parsed)
-            role, origin, event_type, message = _record_fields(record)
-            ts_utc, ts_source = _timestamp(record, message, path)
-            digest = hashlib.sha256(raw).hexdigest()
-            locator = f"{begin}:{end}#{result['read']}:sha256:{digest}"
-            if dry_run:
-                previous_locator = locator
-                continue
-            try:
-                event_id, created = store.put_event(
-                    producer=PRODUCER,
-                    source_uri=uri,
-                    source_locator=locator,
-                    raw=raw,
-                    ts_utc=ts_utc,
-                    ts_source=ts_source,
-                    role=role,
-                    origin=origin,
-                    event_type=event_type,
-                    producer_session_id=session.name,
-                    source_seq=begin,
-                    scope=PRODUCER,
-                    ingest_batch=batch,
-                    content_encoding="utf-8",
-                    media_type="application/x-ndjson",
-                    sensitivity="sensitive",
-                )
-            except SourceMutated:
-                result["gaps"] += _record_gap(
-                    store,
-                    uri,
-                    "transcript event identity collision",
-                    from_locator=locator,
-                )
-                result["failed"] = 1
-                continue
-            result["created"] += int(created)
-            result["skipped"] += int(not created)
-            store.assign_conversation(
-                event_id,
-                f"cursor-project-transcript:{path.parent.parent.name}:{session.name}",
-                assigned_by=ADAPTER_VERSION,
-                confidence=1.0,
-            )
-            previous_locator = locator
+                last_committed_locator = locator
+                unsaved += 1
+                if checkpoint_every > 0 and unsaved >= checkpoint_every:
+                    flush_checkpoint()
+        flush_checkpoint()
     except OSError:
         result["gaps"] += _record_gap(
             store, uri, "allow-listed transcript JSONL unavailable", dry_run=dry_run
         )
         result["failed"] = 1
+        if interrupted:
+            result["interrupted"] = True
         return result
 
-    if not dry_run and not result["failed"] and result["read"] and previous_locator:
-        committed = parse_locator(previous_locator)
-        store.set_checkpoint(
-            PRODUCER,
-            uri,
-            source_fingerprint=fingerprint_prefix(path, committed),
-            committed_locator=previous_locator,
-            adapter_version=ADAPTER_VERSION,
-        )
+    if interrupted:
+        result["interrupted"] = True
     return result
 
 
@@ -287,10 +334,14 @@ def scan(
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
-) -> dict[str, int]:
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Scan allow-listed project transcripts; never inspect neighboring state."""
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     root = root.expanduser()
-    totals = {
+    totals: dict[str, Any] = {
         "files": 0,
         "read": 0,
         "created": 0,
@@ -304,14 +355,39 @@ def scan(
         paths = paths[: max(0, limit)]
     batch = batch or f"{PRODUCER}:{now_iso()}"
     present: set[str] = set()
+    interrupted = False
     for path in paths:
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         uri = source_uri(path, root)
         present.add(uri)
-        values = ingest_file(store, path, root=root, batch=batch, dry_run=dry_run)
+        values = ingest_file(
+            store,
+            path,
+            root=root,
+            batch=batch,
+            dry_run=dry_run,
+            checkpoint_every=checkpoint_every,
+            should_stop=should_stop,
+        )
+        if (
+            values.get("interrupted")
+            and values["read"] == 0
+            and values["gaps"] == 0
+            and values["failed"] == 0
+        ):
+            interrupted = True
+            break
         totals["files"] += 1
         for key in ("read", "created", "skipped", "gaps", "failed", "unparsed"):
             totals[key] += values[key]
-    if limit is None and not dry_run:
+        if values.get("interrupted") or (should_stop is not None and should_stop()):
+            interrupted = True
+            break
+    if should_stop is not None and should_stop():
+        interrupted = True
+    if limit is None and not dry_run and not interrupted:
         previous = {
             str(row[0])
             for row in store.db.execute(
@@ -331,6 +407,8 @@ def scan(
                 uri,
                 "previously captured project transcript is no longer present",
             )
+    if interrupted:
+        totals["interrupted"] = True
     return totals
 
 
@@ -349,24 +427,58 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument(
         "--limit", type=int, default=None, help="limit transcript files"
     )
+    command.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed records "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of file only)"
+        ),
+    )
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
     if args.db:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
+    interrupted = False
     try:
+        store = EvidenceStore(**kwargs)
         result = scan(
             store,
             root=Path(args.projects).expanduser(),
             dry_run=args.dry_run,
             limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
         )
-        print(json.dumps({"dry_run": int(args.dry_run), **result}, sort_keys=True))
-        return 1 if result["failed"] else 0
+        interrupted = bool(result.get("interrupted") or stop_requested)
+        if interrupted and not result.get("interrupted"):
+            result["interrupted"] = True
+        print(
+            json.dumps({"dry_run": int(args.dry_run), **result}, sort_keys=True),
+            flush=True,
+        )
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+    if interrupted:
+        return SIGTERM_EXIT_CODE
+    return 1 if result["failed"] else 0
 
 
 if __name__ == "__main__":
