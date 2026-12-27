@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import signal
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,12 +29,24 @@ from s1_jsonl import fingerprint_prefix, iter_records, parse_locator
 
 PRODUCER = "qwen"
 ADAPTER_VERSION = "qwen-tail-1"
+DEFAULT_CHECKPOINT_EVERY = 200
+SIGTERM_EXIT_CODE = 128 + int(signal.SIGTERM)
 PROJECTS_ROOT = Path.home() / ".qwen" / "projects"
 ROLE_MAP = {
     "user": ("user", "human"),
     "assistant": ("assistant", "model"),
     "system": ("system", "system"),
 }
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
 
 
 def _path_is_allowed(path: Path, root: Path, project: Path) -> bool:
@@ -115,9 +129,22 @@ def ingest_chat(
     root: Path,
     batch: str,
     dry_run: bool = False,
-) -> dict[str, int]:
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     uri = source_uri(path, root)
-    result = {"read": 0, "created": 0, "skipped": 0, "gaps": 0, "unparsed": 0}
+    result: dict[str, Any] = {
+        "read": 0,
+        "created": 0,
+        "skipped": 0,
+        "gaps": 0,
+        "unparsed": 0,
+    }
+    if should_stop is not None and should_stop():
+        result["interrupted"] = True
+        return result
     checkpoint = store.checkpoint(PRODUCER, uri)
     start = 0
     if checkpoint is not None:
@@ -150,8 +177,29 @@ def ingest_chat(
             # both the earlier evidence and this rewritten generation.
             start = 0
 
-    last_locator = checkpoint["committed_locator"] if checkpoint else None
+    last_committed_locator: str | None = None
+    unsaved = 0
+    interrupted = False
+
+    def flush_checkpoint() -> None:
+        nonlocal unsaved
+        if dry_run or not unsaved or last_committed_locator is None:
+            return
+        store.set_checkpoint(
+            PRODUCER,
+            uri,
+            source_fingerprint=fingerprint_prefix(
+                path, parse_locator(last_committed_locator)
+            ),
+            committed_locator=last_committed_locator,
+            adapter_version=ADAPTER_VERSION,
+        )
+        unsaved = 0
+
     for begin, end, raw in iter_records(path, start):
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         result["read"] += 1
         try:
             value = json.loads(raw)
@@ -165,7 +213,6 @@ def ingest_chat(
         digest = hashlib.sha256(raw).hexdigest()
         locator = f"{begin}:{end}#{result['read']}:sha256:{digest}"
         if dry_run:
-            last_locator = locator
             continue
         session_id = record.get("session_id") or record.get("sessionId")
         try:
@@ -203,17 +250,14 @@ def ingest_chat(
             assigned_by=ADAPTER_VERSION,
             confidence=1.0,
         )
-        last_locator = locator
+        last_committed_locator = locator
+        unsaved += 1
+        if checkpoint_every > 0 and unsaved >= checkpoint_every:
+            flush_checkpoint()
 
-    if not dry_run and result["read"] and last_locator:
-        offset = parse_locator(last_locator)
-        store.set_checkpoint(
-            PRODUCER,
-            uri,
-            source_fingerprint=fingerprint_prefix(path, offset),
-            committed_locator=last_locator,
-            adapter_version=ADAPTER_VERSION,
-        )
+    flush_checkpoint()
+    if interrupted:
+        result["interrupted"] = True
     return result
 
 
@@ -286,9 +330,13 @@ def scan(
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
-) -> dict[str, int]:
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     root = root.expanduser()
-    totals = {
+    totals: dict[str, Any] = {
         "files": 0,
         "read": 0,
         "created": 0,
@@ -297,6 +345,7 @@ def scan(
         "failed": 0,
         "unparsed": 0,
     }
+    interrupted = False
     paths = chat_paths(root)
     if limit is not None:
         paths = paths[: max(0, limit)]
@@ -304,18 +353,40 @@ def scan(
     present: set[str] = set()
     runtime_present: set[str] = set()
     for path in paths:
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         uri = source_uri(path, root)
         present.add(uri)
         try:
-            values = ingest_chat(store, path, root=root, batch=batch, dry_run=dry_run)
+            values = ingest_chat(
+                store,
+                path,
+                root=root,
+                batch=batch,
+                dry_run=dry_run,
+                checkpoint_every=checkpoint_every,
+                should_stop=should_stop,
+            )
         except OSError:
             totals["gaps"] += _record_gap(
                 store, uri, "allow-listed chat JSONL unavailable", dry_run=dry_run
             )
             continue
+        chat_interrupted = bool(values.get("interrupted", False))
         for key, value in values.items():
-            totals[key] += value
+            if key != "interrupted":
+                totals[key] += value
+        if chat_interrupted and not values["read"] and not values["gaps"]:
+            interrupted = True
+            break
         totals["files"] += 1
+        if chat_interrupted:
+            interrupted = True
+            break
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         runtime = path.with_name(path.stem + ".runtime.json")
         if runtime.exists():
             if _path_is_allowed(runtime, root, path.parent.parent):
@@ -326,7 +397,9 @@ def scan(
             for key, value in values.items():
                 totals[key] += value
             totals["files"] += 1
-    if limit is None and not dry_run:
+    if should_stop is not None and should_stop():
+        interrupted = True
+    if limit is None and not dry_run and not interrupted:
         for row in store.db.execute(
             "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
             (PRODUCER,),
@@ -349,6 +422,8 @@ def scan(
                     uri,
                     "previously captured runtime snapshot is no longer present",
                 )
+    if interrupted:
+        totals["interrupted"] = True
     return totals
 
 
@@ -363,21 +438,55 @@ def main(argv: list[str] | None = None) -> int:
     )
     command.add_argument("--dry-run", action="store_true")
     command.add_argument("--limit", type=int, default=None, help="limit chat files")
+    command.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed records "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of file only)"
+        ),
+    )
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
     if args.db:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+
+    stop_requested = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
     try:
+        store = EvidenceStore(**kwargs)
         result = scan(
-            store, root=Path(args.projects), dry_run=args.dry_run, limit=args.limit
+            store,
+            root=Path(args.projects),
+            dry_run=args.dry_run,
+            limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
         )
-        print(json.dumps({"dry_run": int(args.dry_run), **result}, sort_keys=True))
-        return 1 if result["failed"] else 0
+        interrupted = bool(result.get("interrupted") or stop_requested)
+        if interrupted:
+            result["interrupted"] = True
+        print(
+            json.dumps({"dry_run": int(args.dry_run), **result}, sort_keys=True),
+            flush=True,
+        )
+        return SIGTERM_EXIT_CODE if interrupted else (1 if result["failed"] else 0)
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":
