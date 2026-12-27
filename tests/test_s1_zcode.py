@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import importlib
+import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
@@ -209,6 +213,196 @@ class TestZcodeSink(ZcodeAdapterTestCase):
         result = self.sink()
         self.assertEqual((result["failed"], result["gaps"]), (1, 1))
         self.assertEqual(self.checkpoint("part")["committed_locator"], before)
+
+
+class _BytesPath(os.PathLike):
+    def __fspath__(self) -> bytes:
+        return b"db.sqlite"
+
+
+class _BadPathLike(os.PathLike):
+    def __fspath__(self) -> int:
+        return 123  # type: ignore[return-value]
+
+
+class TestZcodeGuards(unittest.TestCase):
+    def test_sys_path_insert_is_idempotent(self) -> None:
+        bin_dir = str(Path(adapter.__file__).resolve().parent)
+        self.assertIn(bin_dir, sys.path)
+        before = sys.path.count(bin_dir)
+        importlib.reload(adapter)
+        self.assertEqual(sys.path.count(bin_dir), before)
+
+    def test_default_source_db_handles_home_runtime_error(self) -> None:
+        expected = Path(".zcode") / "cli" / "db" / "db.sqlite"
+        try:
+            with patch.object(Path, "home", side_effect=RuntimeError("no home")):
+                self.assertEqual(adapter._default_source_db(), expected)
+                importlib.reload(adapter)
+                self.assertEqual(adapter.SOURCE_DB, expected)
+        finally:
+            importlib.reload(adapter)
+
+    def test_default_source_db_uses_home_when_available(self) -> None:
+        fake_home = Path("/example/home")
+        with patch.object(Path, "home", return_value=fake_home):
+            self.assertEqual(
+                adapter._default_source_db(),
+                fake_home / ".zcode" / "cli" / "db" / "db.sqlite",
+            )
+
+    def test_sink_rejects_invalid_source_db(self) -> None:
+        invalid_paths = [
+            "",
+            "   ",
+            "\t\n",
+            b"x",
+            "a\x00b",
+            123,
+            _BytesPath(),
+            _BadPathLike(),
+        ]
+        store = MagicMock()
+        with patch.object(adapter, "_sqlite_sink") as mock_sink:
+            for value in invalid_paths:
+                with self.subTest(value=value):
+                    with self.assertRaises(ValueError):
+                        adapter.sink(store, value)  # type: ignore[arg-type]
+            mock_sink.assert_not_called()
+
+    def test_sink_validates_limit_and_allows_none_and_zero(self) -> None:
+        store = MagicMock()
+        dummy = {"read": 0, "created": 0, "failed": 0}
+        with patch.object(adapter, "_sqlite_sink", return_value=dummy) as mock_sink:
+            for bad_limit in (True, False, -1, -100, "5", 1.5):
+                with self.subTest(limit=bad_limit):
+                    with self.assertRaises(ValueError):
+                        adapter.sink(store, "db.sqlite", limit=bad_limit)
+            mock_sink.assert_not_called()
+            for good_limit in (None, 0, 5):
+                with self.subTest(limit=good_limit):
+                    res = adapter.sink(store, "db.sqlite", limit=good_limit)
+                    self.assertEqual(res, dummy)
+            self.assertEqual(mock_sink.call_count, 3)
+            self.assertEqual(mock_sink.call_args_list[0].kwargs["limit"], None)
+            self.assertEqual(mock_sink.call_args_list[1].kwargs["limit"], 0)
+            self.assertEqual(mock_sink.call_args_list[2].kwargs["limit"], 5)
+
+    def test_main_invalid_args_exit_2_without_opening_store(self) -> None:
+        cases = [
+            ["--source-db", "", "sink"],
+            ["--source-db", "   ", "sink"],
+            ["--source-db", "a\x00b", "sink"],
+            ["--db", "", "sink"],
+            ["--db", "   ", "sink"],
+            ["--db", "s1\x00.sqlite3", "sink"],
+            ["--cas", "", "sink"],
+            ["--cas", "   ", "sink"],
+            ["--cas", "cas\x00dir", "sink"],
+            ["--source-db", "db.sqlite", "sink", "--limit", "-1"],
+        ]
+        with patch.object(adapter, "EvidenceStore") as mock_store_cls:
+            for argv in cases:
+                with self.subTest(argv=argv):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        rc = adapter.main(argv)
+                    self.assertEqual(rc, 2)
+                    self.assertTrue(stderr.getvalue().startswith("s1-zcode: "))
+            mock_store_cls.assert_not_called()
+
+    def test_main_handles_limit_zero_and_missing_failed_key(self) -> None:
+        store = MagicMock()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.object(adapter, "EvidenceStore", return_value=store) as mock_cls:
+            with patch.object(
+                adapter, "sink", return_value={"read": 0, "created": 0}
+            ) as mock_sink:
+                with redirect_stdout(stdout):
+                    with redirect_stderr(stderr):
+                        rc = adapter.main(
+                            ["--source-db", "db.sqlite", "sink", "--limit", "0"]
+                        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {"dry_run": False, "read": 0, "created": 0},
+        )
+        mock_cls.assert_called_once_with()
+        mock_sink.assert_called_once_with(
+            store, Path("db.sqlite"), dry_run=False, limit=0
+        )
+        store.close.assert_called_once_with()
+
+    def test_main_returns_1_on_failed_result_and_closes_store(self) -> None:
+        store = MagicMock()
+        stdout = io.StringIO()
+        with patch.object(adapter, "EvidenceStore", return_value=store):
+            with patch.object(adapter, "sink", return_value={"read": 1, "failed": 1}):
+                with redirect_stdout(stdout):
+                    rc = adapter.main(["--source-db", "db.sqlite", "sink"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(stdout.getvalue())["failed"], 1)
+        store.close.assert_called_once_with()
+
+    def test_main_handles_runtime_errors_with_sanitized_stderr(self) -> None:
+        errors = [
+            (OSError("disk\nfull\x1b[31m\x7fok"), "s1-zcode: disk full [31m ok"),
+            (
+                sqlite3.OperationalError("db\r\nlocked\x00now"),
+                "s1-zcode: db locked now",
+            ),
+            (ValueError("bad\tval\x07here"), "s1-zcode: bad val here"),
+        ]
+        for exc, expected_line in errors:
+            with self.subTest(phase="sink", exc=type(exc).__name__):
+                store = MagicMock()
+                stderr = io.StringIO()
+                with patch.object(adapter, "EvidenceStore", return_value=store):
+                    with patch.object(adapter, "sink", side_effect=exc):
+                        with redirect_stderr(stderr):
+                            rc = adapter.main(["--source-db", "db.sqlite", "sink"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(stderr.getvalue(), expected_line + "\n")
+                store.close.assert_called_once_with()
+            with self.subTest(phase="open", exc=type(exc).__name__):
+                stderr = io.StringIO()
+                with patch.object(adapter, "EvidenceStore", side_effect=exc):
+                    with redirect_stderr(stderr):
+                        rc = adapter.main(["--source-db", "db.sqlite", "sink"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(stderr.getvalue(), expected_line + "\n")
+
+    def test_main_keyboard_interrupt_returns_130_and_closes_store(self) -> None:
+        store = MagicMock()
+        with patch.object(adapter, "EvidenceStore", return_value=store):
+            with patch.object(adapter, "sink", side_effect=KeyboardInterrupt):
+                rc = adapter.main(["--source-db", "db.sqlite", "sink"])
+        self.assertEqual(rc, 130)
+        store.close.assert_called_once_with()
+
+        with patch.object(adapter, "EvidenceStore", side_effect=KeyboardInterrupt):
+            rc_open = adapter.main(["--source-db", "db.sqlite", "sink"])
+        self.assertEqual(rc_open, 130)
+
+    def test_main_rejects_nan_in_json_output(self) -> None:
+        store = MagicMock()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.object(adapter, "EvidenceStore", return_value=store):
+            with patch.object(
+                adapter, "sink", return_value={"read": float("nan"), "failed": 0}
+            ):
+                with redirect_stdout(stdout):
+                    with redirect_stderr(stderr):
+                        rc = adapter.main(["--source-db", "db.sqlite", "sink"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertTrue(stderr.getvalue().startswith("s1-zcode: "))
+        self.assertIn("JSON", stderr.getvalue())
+        store.close.assert_called_once_with()
 
 
 if __name__ == "__main__":
