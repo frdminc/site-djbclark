@@ -1328,9 +1328,16 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
             elif self.path == "/api/sessions":
                 self.send_response(401)
                 self.end_headers()
-            elif self.path == "/api/auth/oauth/login":
+            elif self.path == "/auth/login?provider=nous":
                 self.send_response(302)
-                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/api/auth/oauth/callback")
+                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/auth/callback")
+                self.end_headers()
+            elif self.path == "/custom/oauth/login":
+                self.send_response(302)
+                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/auth/callback")
+                self.end_headers()
+            elif self.path == "/api/auth/oauth/login":
+                self.send_response(401)
                 self.end_headers()
             elif self.path == "/v1/models":
                 if self.headers.get("Authorization") != f"Bearer {gate_tok}":
@@ -1378,7 +1385,43 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
 
         dash_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", signing_sec, expected_public_url=f"http://127.0.0.1:{port}")
         assert dash_res["ok"] is True and dash_res["manual_login_receipt_required"] is True
+        assert dash_res["oauth_login_path"] == "/auth/login?provider=nous"
         assert signing_sec not in json.dumps(dash_res)
+
+        # Mismatched expected_public_url host fails redirect_uri validation.
+        mismatch_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", signing_sec, expected_public_url=f"http://100.113.53.87:{port}")
+        assert mismatch_res["ok"] is False and mismatch_res["oauth_redirect_ok"] is False
+
+        # Legacy /api/auth/oauth/login returns 401 on mock server; --oauth-login-path override works cleanly via CLI.
+        from unittest import mock
+        import contextlib, io
+        with mock.patch.dict(os.environ, {"HERMES_MCP_TOKEN": mcp_tok, "HERMES_DASHBOARD_BASIC_AUTH_SECRET": signing_sec, "HERMES_ENDPOINTS_NO_SECRETSPEC": "1"}):
+            buf_ok = io.StringIO()
+            with contextlib.redirect_stdout(buf_ok):
+                rc_ok = ep_mod.main([
+                    "--mcp-url", f"http://127.0.0.1:{port}/hermes-mcp/mcp",
+                    "--dashboard-url", f"http://127.0.0.1:{port}",
+                    "--expected-public-url", f"http://127.0.0.1:{port}",
+                    "--oauth-login-path", "/custom/oauth/login",
+                    "--skip-host-match",
+                ])
+            cli_ok = json.loads(buf_ok.getvalue())
+            assert rc_ok == 0 and cli_ok["dashboard"]["ok"] is True
+            assert cli_ok["dashboard"]["oauth_login_path"] == "/custom/oauth/login"
+            assert mcp_tok not in buf_ok.getvalue() and signing_sec not in buf_ok.getvalue()
+
+            buf_legacy = io.StringIO()
+            with contextlib.redirect_stdout(buf_legacy):
+                rc_legacy = ep_mod.main([
+                    "--mcp-url", f"http://127.0.0.1:{port}/hermes-mcp/mcp",
+                    "--dashboard-url", f"http://127.0.0.1:{port}",
+                    "--expected-public-url", f"http://127.0.0.1:{port}",
+                    "--oauth-login-path", "/api/auth/oauth/login",
+                    "--skip-host-match",
+                ])
+            cli_legacy = json.loads(buf_legacy.getvalue())
+            assert rc_legacy == 1 and cli_legacy["dashboard"]["oauth_login_status"] == 401
+            assert cli_legacy["dashboard"]["oauth_redirect_ok"] is False
 
         # Short signing secret (<48B) fails!
         short_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", base64.b64encode(b"short").decode(), expected_public_url=f"http://127.0.0.1:{port}")

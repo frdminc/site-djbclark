@@ -15,7 +15,7 @@ and pre-cutover MCP safety (initialize + tools/list ONLY):
      - Protected endpoint (GET /api/sessions) without cookie/auth MUST return 401/403.
      - Validates HERMES_DASHBOARD_BASIC_AUTH_SECRET (session-cookie signing key, NOT the basic-auth
        password!) is present in broker env and decodes as valid base64 of >= 48 bytes (never printed).
-     - Checks Nous OAuth initiation (/api/auth/oauth/login, no-redirect) redirect_uri targets
+     - Checks Nous OAuth initiation (/auth/login?provider=nous, no-redirect) redirect_uri targets
        http://100.82.208.87:9119 (never stale bigmac IP).
      - Explicitly records `manual_login_receipt_required: true` (honest scope: real basic-auth
        password login using dashboard.basic_auth.username + scrypt password_hash & interactive
@@ -44,6 +44,7 @@ from typing import Any
 
 DEFAULT_MCP_URL = "https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp"
 DEFAULT_DASHBOARD_BASE = "http://100.82.208.87:9119"
+DEFAULT_OAUTH_LOGIN_PATH = "/auth/login?provider=nous"
 EXPECTED_AUTH_PROVIDERS = ["basic", "nous"]
 EXPECTED_AUTH_FLOWS = {"cookie", "native_pkce"}
 
@@ -210,7 +211,7 @@ def check_dashboard_endpoint(
     signing_secret: str | None,
     expected_public_url: str = DEFAULT_DASHBOARD_BASE,
     protected_path: str = "/api/sessions",
-    oauth_login_path: str = "/api/auth/oauth/login",
+    oauth_login_path: str = DEFAULT_OAUTH_LOGIN_PATH,
     timeout_s: float = 10.0,
 ) -> dict[str, Any]:
     base = base_url.rstrip("/")
@@ -289,6 +290,7 @@ def check_dashboard_endpoint(
         "protected_path": protected_path,
         "protected_unauth_status": prot_code,
         "unauth_rejected": unauth_rejected,
+        "oauth_login_path": oauth_login_path,
         "oauth_login_status": login_code,
         "oauth_redirect_ok": oauth_redirect_ok,
         "manual_login_receipt_required": True,
@@ -361,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mcp-url", default=DEFAULT_MCP_URL)
     parser.add_argument("--dashboard-url", default=DEFAULT_DASHBOARD_BASE)
     parser.add_argument("--expected-public-url", default=DEFAULT_DASHBOARD_BASE)
+    parser.add_argument("--oauth-login-path", default=DEFAULT_OAUTH_LOGIN_PATH)
     parser.add_argument("--expect-host", default="vps-hub")
     parser.add_argument("--skip-host-match", action="store_true")
     parser.add_argument("--allow-env-override", action="store_true")
@@ -375,7 +378,13 @@ def main(argv: list[str] | None = None) -> int:
     bearer = os.environ.get("HERMES_MCP_TOKEN", "").strip() or None
     signing_secret = os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_SECRET", "").strip() or None
     mcp = check_mcp_endpoint(args.mcp_url, bearer, args.timeout_s)
-    dash = check_dashboard_endpoint(args.dashboard_url, signing_secret, args.expected_public_url, timeout_s=args.timeout_s)
+    dash = check_dashboard_endpoint(
+        args.dashboard_url,
+        signing_secret,
+        args.expected_public_url,
+        oauth_login_path=args.oauth_login_path,
+        timeout_s=args.timeout_s,
+    )
     ch = check_change_hermes_target(args.repo, args.expect_host, args.skip_host_match, args.allow_env_override)
 
     unverifiable = bool(mcp.get("unverifiable") or dash.get("unverifiable"))
