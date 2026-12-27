@@ -10,8 +10,9 @@ Environment:
   FLEET_WATCH_STATE                   state directory (default ~/.local/state/fleet-watch)
   FLEET_WATCH_CHECKS_D_TIMEOUT        per-script timeout in seconds (default 60, 1..300)
   FLEET_WATCH_CHECKS_D_TOTAL_TIMEOUT  total pass timeout in seconds (default 180, 1..600)
-  FLEET_WATCH_CHECKS_D_FAIL_AFTER     consecutive failures before Hermes alert (default 3, 1..100)
-  HERMES_BIN / HERMES_PING_TARGET     Hermes binary and target (inherited from fleet-watch)
+  FLEET_WATCH_CHECKS_D_FAIL_AFTER        consecutive failures before Hermes alert (default 3, 1..100)
+  FLEET_WATCH_CHECKS_D_UNCHECKABLE_AFTER consecutive uncheckable runs before Hermes alert (default 3, 1..100)
+  HERMES_BIN / HERMES_PING_TARGET        Hermes binary and target (inherited from fleet-watch)
 
 Security and isolation invariants:
   - <state-dir> is opened by descriptor-walking every path component from `/` using
@@ -43,6 +44,10 @@ Security and isolation invariants:
     alerts indefinitely.
   - State persistence is bounded (MAX_TRACKED_SCRIPTS, MAX_STATE_BYTES), catches read/fstat
     OSErrors explicitly, and preserves on-disk state on transient read I/O errors.
+  - Exit code 0 is ok; exit code 2 is `uncheckable` (printed and stored as `uncheckable`,
+    reported in the pass summary, preserves previous failure count and recovery state, does
+    not send a finding alert on its own, and escalates once after DEFAULT_UNCHECKABLE_AFTER
+    consecutive passes); all other non-zero exit codes count as failures.
 """
 from __future__ import annotations
 
@@ -74,6 +79,7 @@ MAX_SCRIPT_TIMEOUT = 300.0
 DEFAULT_TOTAL_TIMEOUT = 180.0
 MAX_TOTAL_TIMEOUT = 600.0
 DEFAULT_FAIL_AFTER = 3
+DEFAULT_UNCHECKABLE_AFTER = 3
 MAX_OUTPUT_BYTES = 32 * 1024
 MAX_STATE_BYTES = 256 * 1024
 MAX_TRACKED_SCRIPTS = 500
@@ -572,11 +578,22 @@ def _load_state(state_fd: int) -> tuple[dict[str, dict[str, Any]], str | None, b
     out: dict[str, dict[str, Any]] = {}
     for k, v in data["scripts"].items():
         if isinstance(k, str) and isinstance(v, dict):
-            out[k] = {
-                "failures": int(v.get("failures", 0)) if isinstance(v.get("failures"), int) and not isinstance(v.get("failures"), bool) else 0,
+            failures = int(v.get("failures", 0)) if isinstance(v.get("failures"), int) and not isinstance(v.get("failures"), bool) else 0
+            uncheckable_streak = (
+                int(v.get("uncheckable_streak", 0))
+                if isinstance(v.get("uncheckable_streak"), int) and not isinstance(v.get("uncheckable_streak"), bool)
+                else 0
+            )
+            entry_state: dict[str, Any] = {
+                "failures": max(0, failures),
                 "alerted": bool(v.get("alerted", False)),
                 "last_status": str(v.get("last_status", "failed"))[:32] if isinstance(v.get("last_status"), str) else "failed",
+                "uncheckable_streak": max(0, uncheckable_streak),
+                "uncheckable_alerted": bool(v.get("uncheckable_alerted", False)),
             }
+            if isinstance(v.get("last_failure_status"), str) and v.get("last_failure_status"):
+                entry_state["last_failure_status"] = v["last_failure_status"][:32]
+            out[k] = entry_state
     return out, None, False
 
 
@@ -585,7 +602,15 @@ def _save_state(state_fd: int, scripts: dict[str, dict[str, Any]]) -> str | None
     if len(scripts) > MAX_TRACKED_SCRIPTS:
         prioritized = sorted(
             scripts.items(),
-            key=lambda kv: (0 if (kv[1].get("alerted") or kv[1].get("failures", 0) > 0) else 1, kv[0]),
+            key=lambda kv: (
+                0 if (
+                    kv[1].get("alerted")
+                    or kv[1].get("failures", 0) > 0
+                    or kv[1].get("uncheckable_alerted")
+                    or kv[1].get("uncheckable_streak", 0) > 0
+                ) else 1,
+                kv[0],
+            ),
         )[:MAX_TRACKED_SCRIPTS]
         bounded = dict(prioritized)
     else:
@@ -748,7 +773,7 @@ def _run_one_script(
     exec_deadline: float,
     pass_deadline: float,
     scheduled: bool,
-) -> tuple[bool, str, str]:
+) -> tuple[str, str, str]:
     """Execute one drop-in script anchored via validated parent dir_fd with live bounded pipes and full pgrp teardown."""
     checks_dir = state_dir / "checks.d"
     owned_parent_fd: int | None = None
@@ -769,7 +794,7 @@ def _run_one_script(
             os.close(tfd)
         if owned_parent_fd is not None:
             os.close(owned_parent_fd)
-        return False, "skipped", v_err or "invalid target"
+        return "failed", "skipped", v_err or "invalid target"
 
     env = dict(os.environ)
     env["FLEET_WATCH_STATE_DIR"] = str(state_dir)
@@ -781,9 +806,9 @@ def _run_one_script(
         # Descriptor-relative inode check anchored to the validated parent dir_fd right before spawn.
         lst = os.lstat(leaf_name, dir_fd=parent_fd)
         if lst.st_dev != tst.st_dev or lst.st_ino != tst.st_ino:
-            return False, "skipped", "target changed before exec"
+            return "failed", "skipped", "target changed before exec"
         if time.monotonic() >= exec_deadline:
-            return False, "timeout", "budget exhausted before exec"
+            return "failed", "timeout", "budget exhausted before exec"
         # Python stdlib on macOS lacks fexecve; non-writable validated ancestor chain + parent_fd check bind path.
         exec_path = str(canon_target)
         proc = subprocess.Popen(
@@ -796,7 +821,7 @@ def _run_one_script(
             close_fds=True,
         )
     except OSError as exc:
-        return False, "exec-error", _sanitize(str(exc), 120)
+        return "failed", "exec-error", _sanitize(str(exc), 120)
     finally:
         os.close(tfd)
         if owned_parent_fd is not None:
@@ -855,16 +880,18 @@ def _run_one_script(
             pass
 
     if timed_out:
-        return False, "timeout", "timed out"
+        return "failed", "timeout", "timed out"
 
     rc = proc.poll()
     if rc == 0:
-        return True, "ok", ""
+        return "ok", "ok", ""
     err_txt = err_buf.decode("utf-8", errors="replace").strip()
     out_txt = out_buf.decode("utf-8", errors="replace").strip()
     first_line = (err_txt or out_txt).splitlines()[:1]
     detail = _sanitize(first_line[0], 120) if first_line else ""
-    return False, f"exit {rc}", detail
+    if rc == 2:
+        return "uncheckable", "uncheckable", detail
+    return "failed", f"exit {rc}", detail
 
 
 def cmd_ls(state_dir: Path) -> int:
@@ -897,6 +924,7 @@ def cmd_run(
     script_timeout: float,
     total_timeout: float,
     fail_after: int,
+    uncheckable_after: int = DEFAULT_UNCHECKABLE_AFTER,
 ) -> int:
     state_fd, checks_fd, resolved_state, entries, fatal = discover_checks_anchored(state_dir)
     if fatal is not None:
@@ -946,20 +974,36 @@ def cmd_run(
             for name in sorted(state):
                 rec = state[name]
                 if int(rec.get("failures", 0)) >= fail_after and not rec.get("alerted"):
-                    status_lbl = str(rec.get("last_status") or "failed")
+                    status_lbl = str(rec.get("last_failure_status") or "")
+                    if not status_lbl:
+                        cur_lbl = str(rec.get("last_status") or "failed")
+                        status_lbl = "failed" if cur_lbl == "uncheckable" else cur_lbl
                     msg = f"checks.d: {name} failed {rec['failures']}x ({status_lbl})"
                     if _send_ping(msg, deadline_mono=pass_deadline):
                         rec["alerted"] = True
+                        rec["uncheckable_alerted"] = False
+                if int(rec.get("uncheckable_streak", 0)) >= uncheckable_after and not rec.get("uncheckable_alerted"):
+                    msg = f"checks.d: {name} uncheckable {rec['uncheckable_streak']}x"
+                    if _send_ping(msg, deadline_mono=pass_deadline):
+                        rec["uncheckable_alerted"] = True
 
             pending_pings: list[tuple[str, str, str]] = []
+            ok_count = 0
+            failed_count = 0
+            skipped_count = 0
+            not_run_count = 0
+            uncheckable_names: list[str] = []
 
-            for e in entries:
+            for idx, e in enumerate(entries):
                 if not e.valid:
+                    skipped_count += 1
                     print(f"checks.d: skip {e.name}: {e.reason}", file=sys.stderr)
                     continue
                 now = time.monotonic()
                 rem = pass_deadline - now
                 if rem <= 0.1:
+                    not_run_count = sum(1 for rem_e in entries[idx:] if rem_e.valid)
+                    skipped_count += sum(1 for rem_e in entries[idx:] if not rem_e.valid)
                     print(
                         f"checks.d: total pass budget ({total_timeout:g}s) exhausted before {e.name}",
                         file=sys.stderr,
@@ -970,7 +1014,7 @@ def cmd_run(
                 teardown_headroom = min(TEARDOWN_RESERVE_SECS, rem * 0.4)
                 exec_budget = min(script_timeout, rem - teardown_headroom)
                 exec_deadline = now + exec_budget
-                ok, status_label, detail = _run_one_script(
+                outcome, status_label, detail = _run_one_script(
                     e,
                     state_dir=resolved_state,
                     checks_fd=checks_fd,
@@ -978,19 +1022,59 @@ def cmd_run(
                     pass_deadline=pass_deadline,
                     scheduled=scheduled,
                 )
-                rec = state.setdefault(e.name, {"failures": 0, "alerted": False, "last_status": "ok"})
-                if ok:
+                rec = state.setdefault(
+                    e.name,
+                    {
+                        "failures": 0,
+                        "alerted": False,
+                        "last_status": "ok",
+                        "uncheckable_streak": 0,
+                        "uncheckable_alerted": False,
+                    },
+                )
+                if outcome == "ok":
+                    ok_count += 1
                     was_alerted = bool(rec.get("alerted"))
+                    was_uncheckable_alerted = bool(rec.get("uncheckable_alerted"))
                     rec["failures"] = 0
+                    rec["uncheckable_streak"] = 0
                     rec["last_status"] = "ok"
+                    rec.pop("last_failure_status", None)
                     if was_alerted:
                         pending_pings.append((e.name, "recover", f"checks.d: {e.name} recovered"))
+                    elif was_uncheckable_alerted:
+                        pending_pings.append(
+                            (e.name, "recover_uncheckable", f"checks.d: {e.name} recovered (was uncheckable)")
+                        )
                     if not scheduled:
                         print(f"ok\t{e.name}")
+                elif outcome == "uncheckable":
+                    uncheckable_names.append(e.name)
+                    prev_failures = int(rec.get("failures", 0))
+                    prev_status = str(rec.get("last_status") or "")
+                    if prev_failures > 0 and "last_failure_status" not in rec and prev_status and prev_status != "uncheckable":
+                        rec["last_failure_status"] = prev_status
+                    rec["uncheckable_streak"] = int(rec.get("uncheckable_streak", 0)) + 1
+                    rec["last_status"] = "uncheckable"
+                    if prev_failures > 0 or rec["uncheckable_streak"] >= uncheckable_after:
+                        had_failure = True
+                    if show_output and not scheduled and detail:
+                        print(f"checks.d: {e.name} uncheckable: {detail}", file=sys.stderr)
+                    else:
+                        print(f"checks.d: {e.name} uncheckable", file=sys.stderr)
+                    if rec["uncheckable_streak"] >= uncheckable_after and not rec.get("uncheckable_alerted"):
+                        pending_pings.append(
+                            (e.name, "uncheckable_alert", f"checks.d: {e.name} uncheckable {rec['uncheckable_streak']}x")
+                        )
                 else:
+                    failed_count += 1
                     had_failure = True
                     rec["failures"] = int(rec.get("failures", 0)) + 1
                     rec["last_status"] = status_label
+                    rec["last_failure_status"] = status_label
+                    rec["uncheckable_streak"] = 0
+                    if rec.get("alerted"):
+                        rec["uncheckable_alerted"] = False
                     if show_output and not scheduled and detail:
                         print(f"checks.d: {e.name} {status_label}: {detail}", file=sys.stderr)
                     else:
@@ -1000,11 +1084,38 @@ def cmd_run(
                             (e.name, "alert", f"checks.d: {e.name} failed {rec['failures']}x ({status_label})")
                         )
 
+            if uncheckable_names:
+                preview = ", ".join(uncheckable_names[:20])
+                if len(uncheckable_names) > 20:
+                    preview += f", ... (+{len(uncheckable_names) - 20} more)"
+                parts = [
+                    f"{ok_count} ok",
+                    f"{len(uncheckable_names)} uncheckable",
+                    f"{failed_count} failed",
+                ]
+                if skipped_count:
+                    parts.append(f"{skipped_count} skipped")
+                if not_run_count:
+                    parts.append(f"{not_run_count} not run")
+                print(
+                    f"checks.d: summary: {', '.join(parts)} (uncheckable: {preview})",
+                    file=sys.stderr,
+                )
+
             for script_name, kind, msg in pending_pings:
                 if _send_ping(msg, deadline_mono=pass_deadline):
                     rec = state.get(script_name)
                     if rec is not None:
-                        rec["alerted"] = (kind == "alert")
+                        if kind == "alert":
+                            rec["alerted"] = True
+                            rec["uncheckable_alerted"] = False
+                        elif kind == "recover":
+                            rec["alerted"] = False
+                            rec["uncheckable_alerted"] = False
+                        elif kind == "uncheckable_alert":
+                            rec["uncheckable_alerted"] = True
+                        elif kind == "recover_uncheckable":
+                            rec["uncheckable_alerted"] = False
 
             if not preserve_state:
                 save_err = _save_state(state_fd, state)
@@ -1043,6 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     script_timeout = _env_float("FLEET_WATCH_CHECKS_D_TIMEOUT", DEFAULT_SCRIPT_TIMEOUT, MIN_SCRIPT_TIMEOUT, MAX_SCRIPT_TIMEOUT)
     total_timeout = _env_float("FLEET_WATCH_CHECKS_D_TOTAL_TIMEOUT", DEFAULT_TOTAL_TIMEOUT, MIN_SCRIPT_TIMEOUT, MAX_TOTAL_TIMEOUT)
     fail_after = _env_int("FLEET_WATCH_CHECKS_D_FAIL_AFTER", DEFAULT_FAIL_AFTER, 1, 100)
+    uncheckable_after = _env_int("FLEET_WATCH_CHECKS_D_UNCHECKABLE_AFTER", DEFAULT_UNCHECKABLE_AFTER, 1, 100)
 
     if args.scheduled and args.cmd is None:
         return cmd_run(
@@ -1053,6 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
             script_timeout=script_timeout,
             total_timeout=total_timeout,
             fail_after=fail_after,
+            uncheckable_after=uncheckable_after,
         )
     if args.cmd == "ls":
         return cmd_ls(state_dir)
@@ -1075,6 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
             script_timeout=script_timeout,
             total_timeout=total_timeout,
             fail_after=fail_after,
+            uncheckable_after=uncheckable_after,
         )
     parser.print_help()
     return 2
