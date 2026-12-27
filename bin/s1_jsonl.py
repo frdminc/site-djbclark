@@ -19,10 +19,36 @@ allow-lists; only the byte mechanics live here.
 from __future__ import annotations
 
 import hashlib
+import io
+import os
+import stat
 from pathlib import Path
 from typing import Iterator
 
 FINGERPRINT_BYTES = 4096
+_MAX_LINE_BYTES = 16 * 1024 * 1024
+
+
+def _open_regular_rb(path: Path) -> io.BufferedReader:
+    """Open a regular file for binary reading without blocking on FIFOs."""
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError("path must be a string or PathLike")
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("path must be a non-empty string without NUL bytes")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(raw, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("path is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def iter_records(path: Path, start: int) -> Iterator[tuple[int, int, bytes]]:
@@ -31,31 +57,44 @@ def iter_records(path: Path, start: int) -> Iterator[tuple[int, int, bytes]]:
     A line without a trailing newline is still being written; we stop there and
     pick it up on the next pass rather than ingesting a half record.
     """
-    with path.open("rb") as handle:
+    if not isinstance(start, int) or isinstance(start, bool) or start < 0:
+        raise ValueError("start must be a non-negative integer")
+    with _open_regular_rb(path) as handle:
         handle.seek(start)
         offset = start
         while True:
-            line = handle.readline()
+            line = handle.readline(_MAX_LINE_BYTES + 1)
             if not line:
                 return
+            if len(line) > _MAX_LINE_BYTES:
+                raise ValueError(f"JSONL record exceeds {_MAX_LINE_BYTES} bytes")
             if not line.endswith(b"\n"):
                 return  # incomplete tail; do not commit
             end = offset + len(line)
-            stripped = line.strip()
-            if stripped:
+            if line.strip():
                 yield offset, end, line
             offset = end
 
 
 def parse_locator(locator: str | None) -> int:
     """Byte offset just past the last committed record, or 0."""
-    if not locator:
+    if not isinstance(locator, str) or not locator:
+        return 0
+    if any(ord(c) < 32 or ord(c) == 127 for c in locator):
+        return 0
+    span = locator.split("#", 1)[0]
+    begin_s, sep, end_s = span.partition(":")
+    if sep != ":" or not (end_s.isascii() and end_s.isdigit()):
+        return 0
+    if begin_s and not (begin_s.isascii() and begin_s.isdigit()):
         return 0
     try:
-        span = locator.split("#", 1)[0]
-        return int(span.split(":", 1)[1])
-    except (IndexError, ValueError):
+        end = int(end_s)
+        if begin_s and int(begin_s) > end:
+            return 0
+    except ValueError:
         return 0
+    return end
 
 
 def fingerprint_prefix(path: Path, upto: int) -> str:
@@ -70,8 +109,10 @@ def fingerprint_prefix(path: Path, upto: int) -> str:
     exactly the same span that produced the stored value. Once the file is
     longer than the cap the value stops moving and stays a cheap constant.
     """
+    if not isinstance(upto, int) or isinstance(upto, bool):
+        raise ValueError("upto must be an integer")
     window = min(upto, FINGERPRINT_BYTES)
     if window <= 0:
         return ""
-    with path.open("rb") as handle:
+    with _open_regular_rb(path) as handle:
         return hashlib.sha256(handle.read(window)).hexdigest()
