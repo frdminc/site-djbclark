@@ -30,11 +30,13 @@ import hashlib
 import json
 import os
 import shlex
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -45,9 +47,21 @@ from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
 
 PRODUCER = "hermes"
 ADAPTER_VERSION = "hermes-sink-1"
+DEFAULT_CHECKPOINT_EVERY = 200
+SIGTERM_EXIT_CODE = 128 + int(signal.SIGTERM)
 STATE_DB = Path.home() / ".hermes" / "state.db"
 LEGACY_SOURCE_URI = "file:///Users/djbclark/.hermes/state.db"
 DEFAULT_REMOTE_EXPORT_CMD = "/home/djbclark/ops/site-public-djbclark/bin/s1_hermes.py"
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
 
 # Content columns only. Anything Hermes rewrites in place is excluded — see the
 # module docstring for why that is a correctness requirement, not tidiness.
@@ -504,13 +518,36 @@ def sink(
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(checkpoint_every, bool) or checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative")
     if not state_db.exists():
-        return {"read": 0, "created": 0, "skipped": 0, "from_id": 0, "to_id": 0,
-                "state_db_missing": True}
+        missing_result: dict[str, Any] = {
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "from_id": 0,
+            "to_id": 0,
+            "state_db_missing": True,
+        }
+        if should_stop is not None and should_stop():
+            missing_result["interrupted"] = True
+        return missing_result
     uri = source_uri or state_db.resolve().as_uri()
     batch = batch or f"hermes-sink:{now_iso()}"
     last_id = _last_checkpoint_id(store, uri)
+    if should_stop is not None and should_stop():
+        return {
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "from_id": last_id,
+            "to_id": last_id,
+            "source_uri": uri,
+            "interrupted": True,
+        }
 
     # Read-only: never hold a write lock on Hermes's live database.
     con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True)
@@ -521,27 +558,63 @@ def sink(
 
     created = seen = skipped = 0
     max_id = last_id
+    committed_max_id: int | None = None
+    unsaved = 0
+    interrupted = False
+
+    def flush_checkpoint() -> None:
+        nonlocal unsaved
+        if not dry_run and unsaved > 0 and committed_max_id is not None:
+            store.set_checkpoint(
+                PRODUCER,
+                uri,
+                source_fingerprint=f"messages:max={committed_max_id}",
+                committed_locator=f"messages:{committed_max_id}",
+                adapter_version=ADAPTER_VERSION,
+            )
+            unsaved = 0
+
     try:
-        for row in con.execute(query, (last_id,)):
-            seen += 1
-            rid, was_created, was_skipped = _ingest_one_row(store, uri, batch, row, dry_run=dry_run)
-            if was_created:
-                created += 1
-            if was_skipped:
-                skipped += 1
-            max_id = max(max_id, rid)
+        if should_stop is not None and should_stop():
+            interrupted = True
+        else:
+            for row in con.execute(query, (last_id,)):
+                if should_stop is not None and should_stop():
+                    interrupted = True
+                    break
+                seen += 1
+                rid, was_created, was_skipped = _ingest_one_row(
+                    store, uri, batch, row, dry_run=dry_run
+                )
+                if was_created:
+                    created += 1
+                if was_skipped:
+                    skipped += 1
+                elif not dry_run:
+                    committed_max_id = (
+                        rid
+                        if committed_max_id is None
+                        else max(committed_max_id, rid)
+                    )
+                    unsaved += 1
+                    if checkpoint_every > 0 and unsaved >= checkpoint_every:
+                        flush_checkpoint()
+                max_id = max(max_id, rid)
     finally:
         con.close()
 
-    if not dry_run and seen:
-        store.set_checkpoint(
-            PRODUCER, uri,
-            source_fingerprint=f"messages:max={max_id}",
-            committed_locator=f"messages:{max_id}",
-            adapter_version=ADAPTER_VERSION,
-        )
-    return {"read": seen, "created": created, "skipped": skipped,
-            "from_id": last_id, "to_id": max_id, "source_uri": uri}
+    flush_checkpoint()
+    result: dict[str, Any] = {
+        "read": seen,
+        "created": created,
+        "skipped": skipped,
+        "from_id": last_id,
+        "to_id": max_id,
+        "source_uri": uri,
+    }
+    if interrupted:
+        result["interrupted"] = True
+    return result
 
 
 def build_s1_boundary_receipt(
@@ -605,6 +678,15 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("sink", help="ingest new Hermes messages, resuming")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--limit", type=int, default=None)
+    s.add_argument(
+        "--checkpoint-every",
+        type=_non_negative_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        help=(
+            f"flush checkpoint every N committed rows "
+            f"(default {DEFAULT_CHECKPOINT_EVERY}; 0 = end of scan only)"
+        ),
+    )
     s.add_argument("--source-uri", default=None, help="Logical source_uri (defaults to LEGACY_SOURCE_URI with --remote-ssh)")
     s.add_argument("--remote-ssh", default=None, help="Read-only SSH host running `s1_hermes.py export` (e.g. vps-hub)")
     s.add_argument("--remote-cmd", default=DEFAULT_REMOTE_EXPORT_CMD)
@@ -654,8 +736,18 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    stop_requested = False
+    previous_sigterm: Any = None
+    if not args.remote_ssh:
+
+        def _on_term(_signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    store: EvidenceStore | None = None
     try:
+        store = EvidenceStore(**kwargs)
         if args.remote_ssh:
             eff_uri = args.source_uri or LEGACY_SOURCE_URI
             if args.emit_receipt is not None and (
@@ -691,19 +783,35 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 args.emit_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                 os.chmod(args.emit_receipt, 0o600)
-        else:
-            if not state_db.exists():
-                print(f"s1_hermes: no state.db at {state_db}: skipped")
-                return 0
-            result = sink(store, state_db, source_uri=args.source_uri,
-                          dry_run=args.dry_run, limit=args.limit)
-        print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
-        return 0
+            print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
+            return 0
+        if not state_db.exists():
+            print(f"s1_hermes: no state.db at {state_db}: skipped")
+            return SIGTERM_EXIT_CODE if stop_requested else 0
+        result = sink(
+            store,
+            state_db,
+            source_uri=args.source_uri,
+            dry_run=args.dry_run,
+            limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
+        )
+        interrupted = bool(result.get("interrupted") or stop_requested)
+        if interrupted:
+            result["interrupted"] = True
+        print(json.dumps({"dry_run": args.dry_run, **result}, indent=2), flush=True)
+        return SIGTERM_EXIT_CODE if interrupted else 0
     except StreamProtocolError as exc:
         print(f"s1_hermes: stream error (checkpoint preserved): {exc}", file=sys.stderr)
         return 2
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":
