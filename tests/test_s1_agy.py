@@ -356,6 +356,126 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertFalse(complete)
         self.assertEqual([parts for _, parts, _ in entries], [("notes.md",)])
 
+    def _make_nested_brain_dir(self, depth: int) -> tuple[Path, tuple[str, ...]]:
+        parts = tuple(f"d{index}" for index in range(depth))
+        target = self.session.brain_root.joinpath(*parts)
+        target.mkdir(parents=True)
+        return target, parts
+
+    def _brain_depth_gaps(self) -> list[sqlite3.Row]:
+        return self.store.db.execute(
+            "SELECT producer, source_uri, reason, from_locator, to_locator "
+            "FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=?",
+            (adapter.PRODUCER, self.session.source_uri, adapter.BRAIN_DEPTH_EXCEEDED),
+        ).fetchall()
+
+    def test_brain_depth_just_below_limit_is_complete_without_gap(self) -> None:
+        leaf, parts = self._make_nested_brain_dir(adapter.MAX_BRAIN_DEPTH - 1)
+        artifact = leaf / "notes.md"
+        artifact.write_bytes(b"below limit")
+        old = time.time_ns() - adapter.RACY_WINDOW_NS - 1_000_000_000
+        for path in (self.session.db_path, artifact, self.session.brain_root):
+            os.utime(path, ns=(old, old))
+        truncated: list[str] = []
+        entries, complete = adapter._brain_walk(self.session, truncated=truncated)
+        self.assertTrue(complete)
+        self.assertEqual(truncated, [])
+        self.assertEqual([item[1] for item in entries], [(*parts, "notes.md")])
+        result = self.scan()
+        self.assertEqual((result["brain_files"], result["gaps"], result["failed"]), (1, 0, 0))
+        self.assertEqual(self._brain_depth_gaps(), [])
+        checkpoint = adapter.load_stat_checkpoint(
+            self.store,
+            adapter.PRODUCER,
+            self.session.source_uri + "#brain",
+            adapter.ADAPTER_VERSION,
+        )
+        self.assertIn(adapter._BRAIN_GATE_KEY, checkpoint)
+
+    def test_brain_depth_at_limit_stops_and_records_deduped_gap(self) -> None:
+        boundary, parts = self._make_nested_brain_dir(adapter.MAX_BRAIN_DEPTH)
+        boundary_rel = "/".join(parts)
+        parent = boundary.parent
+        (parent / "parent.md").write_bytes(b"at max minus one")
+        (boundary / "notes.md").write_bytes(b"at limit")
+        # Sensitive directories at the boundary remain pruned without emitting a gap.
+        sensitive = parent / "auth_dir"
+        sensitive.mkdir()
+        (sensitive / "secret.md").write_bytes(b"must not be walked")
+        old = time.time_ns() - adapter.RACY_WINDOW_NS - 1_000_000_000
+        for path in (
+            self.session.db_path,
+            parent / "parent.md",
+            boundary / "notes.md",
+            self.session.brain_root,
+        ):
+            os.utime(path, ns=(old, old))
+        truncated: list[str] = []
+        entries, complete = adapter._brain_walk(self.session, truncated=truncated)
+        self.assertFalse(complete)
+        self.assertEqual(truncated, [boundary_rel])
+        self.assertEqual([item[1] for item in entries], [(*parts[:-1], "parent.md")])
+
+        dry = self.scan(dry_run=True)
+        self.assertEqual((dry["gaps"], dry["failed"]), (0, 0))
+        self.assertEqual(self._brain_depth_gaps(), [])
+
+        first = self.scan()
+        self.assertEqual((first["brain_files"], first["gaps"], first["failed"]), (1, 1, 0))
+        gaps = self._brain_depth_gaps()
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(
+            (gaps[0]["producer"], gaps[0]["source_uri"], gaps[0]["from_locator"], gaps[0]["to_locator"]),
+            (adapter.PRODUCER, self.session.source_uri, boundary_rel, None),
+        )
+        checkpoint = adapter.load_stat_checkpoint(
+            self.store,
+            adapter.PRODUCER,
+            self.session.source_uri + "#brain",
+            adapter.ADAPTER_VERSION,
+        )
+        self.assertNotIn(adapter._BRAIN_GATE_KEY, checkpoint)
+
+        repeat = self.scan()
+        self.assertEqual((repeat["gaps"], repeat["failed"]), (0, 0))
+        self.assertEqual(len(self._brain_depth_gaps()), 1)
+        locators = {
+            row[0]
+            for row in self.store.db.execute(
+                "SELECT source_locator FROM event WHERE producer='agy'"
+            )
+        }
+        self.assertTrue(any("parent.md" in loc for loc in locators))
+        self.assertFalse(any("notes.md" in loc or "secret.md" in loc for loc in locators))
+
+    def test_brain_depth_above_limit_stops_at_bound_and_records_deduped_gap(self) -> None:
+        deep, parts = self._make_nested_brain_dir(adapter.MAX_BRAIN_DEPTH + 2)
+        boundary_rel = "/".join(parts[: adapter.MAX_BRAIN_DEPTH])
+        (self.session.brain_root / "notes.md").write_bytes(b"root note")
+        (deep / "deep.md").write_bytes(b"beyond limit")
+        truncated: list[str] = []
+        entries, complete = adapter._brain_walk(self.session, truncated=truncated)
+        self.assertFalse(complete)
+        self.assertEqual(truncated, [boundary_rel])
+        self.assertEqual([item[1] for item in entries], [("notes.md",)])
+
+        first = self.scan()
+        self.assertEqual((first["brain_files"], first["gaps"], first["failed"]), (1, 1, 0))
+        gaps = self._brain_depth_gaps()
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0]["from_locator"], boundary_rel)
+
+        repeat = self.scan()
+        self.assertEqual((repeat["gaps"], repeat["failed"]), (0, 0))
+        self.assertEqual(len(self._brain_depth_gaps()), 1)
+        locators = {
+            row[0]
+            for row in self.store.db.execute(
+                "SELECT source_locator FROM event WHERE producer='agy'"
+            )
+        }
+        self.assertFalse(any("deep.md" in loc for loc in locators))
+
     def test_entry_type_failure_marks_walk_incomplete(self) -> None:
         brain = self.session.brain_root
         brain.mkdir(parents=True)

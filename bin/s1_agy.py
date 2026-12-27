@@ -651,6 +651,7 @@ def _sensitive_name(path: Path) -> bool:
 
 
 MAX_BRAIN_DEPTH = 64  # deeper trees are not walked and mark the walk incomplete
+BRAIN_DEPTH_EXCEEDED = "allow-listed brain subtree exceeds depth cap"
 _DIR_FLAGS = (
     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 )
@@ -658,12 +659,16 @@ _DIR_FLAGS = (
 
 def _brain_walk(
     session: Session,
+    *,
+    truncated: list[str] | None = None,
 ) -> tuple[list[tuple[Path, tuple[str, ...], os.stat_result | None]], bool]:
     """Allow-listed brain files as ((path, relative parts, lstat or None), complete).
 
-    ``complete`` is False when a directory could not be opened or listed or an
-    entry's type could not be read, so the caller never treats a partial walk
-    as a finished one.
+    ``complete`` is False when a directory could not be opened or listed, an
+    entry's type could not be read, or a subtree reached ``MAX_BRAIN_DEPTH``, so
+    the caller never treats a partial walk as a finished one. When ``truncated``
+    is provided, relative paths of directories stopped by ``MAX_BRAIN_DEPTH``
+    are appended to it in sorted order.
 
     Every directory is opened ``O_NOFOLLOW|O_DIRECTORY`` relative to its parent's
     descriptor and listed through that descriptor, so a directory swapped for a
@@ -683,6 +688,8 @@ def _brain_walk(
         nonlocal complete
         if len(parts) >= MAX_BRAIN_DEPTH:
             complete = False
+            if truncated is not None:
+                truncated.append("/".join(parts))
             return
         try:
             with os.scandir(fd) as entries:
@@ -729,6 +736,8 @@ def _brain_walk(
     finally:
         os.close(root_fd)
     out.sort(key=lambda item: item[1])
+    if truncated is not None:
+        truncated.sort()
     return out, complete
 
 
@@ -830,7 +839,16 @@ def _ingest_brain(
             result["skipped"] += 1
             return result
     current = {}
-    entries, settled = _brain_walk(session)
+    truncated: list[str] = []
+    entries, settled = _brain_walk(session, truncated=truncated)
+    for relative in truncated:
+        result["gaps"] += _record_gap(
+            store,
+            session.source_uri,
+            BRAIN_DEPTH_EXCEEDED,
+            from_locator=relative,
+            dry_run=dry_run,
+        )
     for path, parts, info in entries:
         relative = "/".join(parts)
         if info is None:
