@@ -27,13 +27,16 @@ Run from repo root:  bin/registry_lint.py --reconcile
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tomllib
 from collections import defaultdict
+from collections.abc import Hashable
 from pathlib import Path
 
 import yaml
@@ -41,6 +44,13 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 REQUIRED_PORT_KEYS = {"port", "owner", "service", "status"}
 VALID_STATUS = {"active", "planned", "default-claim"}
+
+_MAX_TEXT_BYTES = 4 * 1024 * 1024
+_SUBPROCESS_TIMEOUT = 30
+_SHORT_TIMEOUT = 10
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 # Flip to True to make the inbox literal-ID guard (lint_telegram_inbox_literals,
 # below) a hard lint failure instead of a warning. Planned for step F7 of
@@ -88,29 +98,161 @@ ROLE_DEFAULT_PORT_SOURCES: list[dict[str, str]] = [
 ]
 
 
+def _sanitize_line(msg: object) -> str:
+    text = str(msg).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return "".join(ch for ch in text if ord(ch) >= 32 and not (0x7F <= ord(ch) <= 0x9F))
+
+
+def _read_regular_text(path: Path, *, max_bytes: int | None = None) -> str:
+    limit = _MAX_TEXT_BYTES if max_bytes is None else max_bytes
+    if limit < 0:
+        raise ValueError("max_bytes must be non-negative")
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise ValueError(f"file exceeds maximum size ({limit} bytes): {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = limit + 1 - total
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"file exceeds maximum size ({limit} bytes): {path}")
+            chunks.append(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks).decode("utf-8", errors="strict")
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects duplicate keys, duplicate merge keys,
+    and unhashable keys in YAML mappings."""
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        if (
+            not getattr(node, "_flattened", False)
+            and sum(1 for k, _v in node.value if k.tag == "tag:yaml.org,2002:merge") > 1
+        ):
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found duplicate merge key '<<'",
+                node.start_mark,
+            )
+        super().flatten_mapping(node)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        self.flatten_mapping(node)
+        mapping: dict = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            try:
+                is_dup = key in mapping
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                ) from exc
+            if is_dup:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _load_yaml_data(path: Path) -> object:
+    text = _read_regular_text(path)
+    try:
+        return yaml.load(text, Loader=_StrictSafeLoader)
+    except RecursionError as exc:
+        raise ValueError("YAML nesting too deep") from exc
+
+
 def fail(msg: str) -> None:
-    print(f"registry-lint: FAIL: {msg}")
+    print(f"registry-lint: FAIL: {_sanitize_line(msg)}")
 
 
 def lint_ports(findings: list[str]) -> None:
-    data = yaml.safe_load((REPO / "registry" / "ports.yml").read_text())
-    for host, hostdata in (data.get("hosts") or {}).items():
+    data = _load_yaml_data(REPO / "registry" / "ports.yml")
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        findings.append("registry/ports.yml: root must be a mapping")
+        return
+    hosts = data.get("hosts")
+    if hosts is None:
+        hosts = {}
+    if not isinstance(hosts, dict):
+        findings.append("registry/ports.yml: hosts must be a mapping")
+        return
+    for host, hostdata in hosts.items():
+        if not isinstance(hostdata, dict):
+            findings.append(f"{host}: host entry must be a mapping")
+            continue
+        raw_ports = hostdata.get("ports")
+        if raw_ports is None:
+            raw_ports = []
+        if not isinstance(raw_ports, list):
+            findings.append(f"{host}: ports must be a list")
+            continue
         seen: dict[tuple[int, str], list[dict]] = defaultdict(list)
-        for entry in hostdata.get("ports") or []:
+        for entry in raw_ports:
+            if not isinstance(entry, dict):
+                findings.append(f"{host}: port entry {entry!r} must be a mapping")
+                continue
             missing = REQUIRED_PORT_KEYS - entry.keys()
             if missing:
                 findings.append(f"{host}: entry {entry} missing keys {sorted(missing)}")
                 continue
             port = entry["port"]
-            if not isinstance(port, int) or not 1 <= port <= 65535:
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
                 findings.append(f"{host}: invalid port {port!r}")
                 continue
-            if entry["status"] not in VALID_STATUS:
-                findings.append(f"{host}: port {port} invalid status {entry['status']!r}")
-            seen[(port, str(entry.get("bind", "*")))].append(entry)
+            status = entry["status"]
+            if not isinstance(status, str) or status not in VALID_STATUS:
+                findings.append(f"{host}: port {port} invalid status {status!r}")
+            owner = entry["owner"]
+            if not isinstance(owner, str):
+                findings.append(f"{host}: port {port} invalid owner {owner!r}")
+            service = entry["service"]
+            if not isinstance(service, str) or not service.strip():
+                findings.append(f"{host}: port {port} invalid service {service!r}")
+            bind = entry.get("bind", "*")
+            if "bind" in entry and not isinstance(bind, str):
+                findings.append(f"{host}: port {port} invalid bind {bind!r}")
+            seen[(port, bind if isinstance(bind, str) else str(bind))].append(entry)
         for (port, bind), entries in seen.items():
             if len(entries) > 1:
-                owners = sorted({e["owner"] for e in entries})
+                owners = sorted({str(e["owner"]) for e in entries})
                 findings.append(
                     f"{host}: port {port} bind {bind} claimed {len(entries)}x "
                     f"(owners: {', '.join(owners)})"
@@ -130,38 +272,65 @@ def lint_ports(findings: list[str]) -> None:
 
 
 def lint_role_default_ports(findings: list[str]) -> None:
-    ports_data = yaml.safe_load((REPO / "registry" / "ports.yml").read_text())
-    hosts = ports_data.get("hosts") or {}
+    try:
+        ports_data = _load_yaml_data(REPO / "registry" / "ports.yml")
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        findings.append(f"registry/ports.yml: cannot read/parse: {exc}")
+        return
+    if ports_data is None:
+        ports_data = {}
+    if not isinstance(ports_data, dict):
+        findings.append("registry/ports.yml: root must be a mapping")
+        return
+    hosts = ports_data.get("hosts")
+    if hosts is None:
+        hosts = {}
+    if not isinstance(hosts, dict):
+        findings.append("registry/ports.yml: hosts must be a mapping")
+        return
 
     for spec in ROLE_DEFAULT_PORT_SOURCES:
         path = REPO / spec["file"]
         try:
-            role_defaults = yaml.safe_load(path.read_text())
-        except (OSError, yaml.YAMLError) as exc:
+            role_defaults = _load_yaml_data(path)
+        except (OSError, UnicodeError, ValueError, yaml.YAMLError, RecursionError) as exc:
             findings.append(f"role defaults {spec['file']}: cannot read/parse: {exc}")
             continue
         if not isinstance(role_defaults, dict) or spec["yaml_key"] not in role_defaults:
             findings.append(f"role defaults {spec['file']}: missing key {spec['yaml_key']!r}")
             continue
         role_port = role_defaults[spec["yaml_key"]]
-        if not isinstance(role_port, int) or isinstance(role_port, bool):
+        if isinstance(role_port, bool) or not isinstance(role_port, int):
             findings.append(
                 f"role defaults {spec['file']}: {spec['yaml_key']} is not a plain integer "
                 f"({role_port!r}) -- the registry drift lint needs a literal, not a Jinja expression"
             )
             continue
+        if not 1 <= role_port <= 65535:
+            findings.append(
+                f"role defaults {spec['file']}: {spec['yaml_key']} out of valid port range ({role_port!r})"
+            )
+            continue
 
         matched = False
         for host, hostdata in hosts.items():
-            for entry in hostdata.get("ports") or []:
+            if not isinstance(hostdata, dict):
+                continue
+            raw_ports = hostdata.get("ports")
+            if not isinstance(raw_ports, list):
+                continue
+            for entry in raw_ports:
+                if not isinstance(entry, dict):
+                    continue
                 if entry.get("service") != spec["service"]:
                     continue
                 matched = True
-                if entry.get("port") != role_port:
+                entry_port = entry.get("port")
+                if isinstance(entry_port, bool) or entry_port != role_port:
                     findings.append(
                         f"{spec['file']}: {spec['yaml_key']}={role_port} does not match "
                         f"registry/ports.yml host {host!r} service {spec['service']!r} "
-                        f"port={entry.get('port')!r} -- keep the role default and the registry entry in sync"
+                        f"port={entry_port!r} -- keep the role default and the registry entry in sync"
                     )
         if not matched:
             findings.append(
@@ -171,9 +340,23 @@ def lint_role_default_ports(findings: list[str]) -> None:
 
 
 def lint_paths(findings: list[str]) -> None:
-    data = yaml.safe_load((REPO / "registry" / "paths.yml").read_text())
+    data = _load_yaml_data(REPO / "registry" / "paths.yml")
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        findings.append("registry/paths.yml: root must be a mapping")
+        return
+    prefixes_map = data.get("prefixes")
+    if prefixes_map is None:
+        prefixes_map = {}
+    if not isinstance(prefixes_map, dict):
+        findings.append("registry/paths.yml: prefixes must be a mapping")
+        return
     owner_by_prefix: dict[str, str] = {}
-    for stack, prefixes in (data.get("prefixes") or {}).items():
+    for stack, prefixes in prefixes_map.items():
+        if not isinstance(prefixes, (list, tuple)):
+            findings.append(f"registry/paths.yml: prefixes[{stack!r}] must be a list")
+            continue
         for p in prefixes:
             if not isinstance(p, str):  # brew_services entries are dicts
                 continue
@@ -189,34 +372,72 @@ def lint_telegram_inbox_schema(findings: list[str]) -> None:
     destination has a bound_to."""
     path = REPO / "registry" / "telegram-inbox.toml"
     try:
-        data = tomllib.loads(path.read_text())
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raw = _read_regular_text(path)
+        data = tomllib.loads(raw)
+    except (OSError, UnicodeError, ValueError, tomllib.TOMLDecodeError, RecursionError) as exc:
         findings.append(f"registry/telegram-inbox.toml: cannot read/parse: {exc}")
         return
 
-    destinations = data.get("destinations") or {}
-    routes = data.get("routes") or {}
-    cron_routes = ((data.get("cron") or {}).get("routes")) or {}
+    if not isinstance(data, dict):
+        findings.append("registry/telegram-inbox.toml: root must be a table")
+        return
+
+    destinations = data.get("destinations")
+    if destinations is None:
+        destinations = {}
+    if not isinstance(destinations, dict):
+        findings.append("registry/telegram-inbox.toml: [destinations] must be a table")
+        return
+
+    routes = data.get("routes")
+    if routes is None:
+        routes = {}
+    if not isinstance(routes, dict):
+        findings.append("registry/telegram-inbox.toml: [routes] must be a table")
+        routes = {}
+
+    cron = data.get("cron")
+    if cron is None:
+        cron = {}
+    if not isinstance(cron, dict):
+        findings.append("registry/telegram-inbox.toml: [cron] must be a table")
+        cron_routes: dict = {}
+    else:
+        raw_cron_routes = cron.get("routes")
+        if raw_cron_routes is None:
+            cron_routes = {}
+        elif not isinstance(raw_cron_routes, dict):
+            findings.append("registry/telegram-inbox.toml: [cron.routes] must be a table")
+            cron_routes = {}
+        else:
+            cron_routes = raw_cron_routes
 
     default = data.get("default")
-    if default not in destinations:
+    if not isinstance(default, str) or default not in destinations:
         findings.append(f"registry/telegram-inbox.toml: default {default!r} is not a [destinations] key")
 
     for route_name, dest_name in routes.items():
-        if dest_name not in destinations:
+        if not isinstance(dest_name, str) or dest_name not in destinations:
             findings.append(
                 f"registry/telegram-inbox.toml: [routes] {route_name!r} names unknown destination {dest_name!r}"
             )
     for job_id, dest_name in cron_routes.items():
-        if dest_name not in destinations:
+        if not isinstance(dest_name, str) or dest_name not in destinations:
             findings.append(
                 f"registry/telegram-inbox.toml: [cron.routes] {job_id!r} names unknown destination {dest_name!r}"
             )
 
     seen_threads: dict[int, str] = {}
     for name, dest in destinations.items():
+        if not isinstance(dest, dict):
+            findings.append(f"registry/telegram-inbox.toml: destination {name!r} must be a table")
+            continue
         thread_id = dest.get("thread_id")
-        if thread_id in seen_threads:
+        if isinstance(thread_id, bool) or not isinstance(thread_id, int):
+            findings.append(
+                f"registry/telegram-inbox.toml: destination {name!r} has invalid thread_id {thread_id!r}"
+            )
+        elif thread_id in seen_threads:
             findings.append(
                 f"registry/telegram-inbox.toml: thread_id {thread_id} claimed by both "
                 f"{seen_threads[thread_id]!r} and {name!r}"
@@ -235,16 +456,21 @@ def lint_telegram_inbox_env(findings: list[str]) -> None:
     try:
         result = subprocess.run(
             [str(script), "export", "--check"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SUBPROCESS_TIMEOUT,
+            check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         findings.append(f"bin/inbox-target export --check: cannot run: {exc}")
         return
     if result.returncode != 0:
+        detail = (result.stderr or "").strip() or (result.stdout or "").strip()
         findings.append(
             "registry/telegram-inbox.env is stale (bin/inbox-target export --check failed): "
-            + (result.stderr.strip() or result.stdout.strip())
+            + detail
         )
 
 
@@ -274,22 +500,45 @@ def lint_telegram_inbox_literals(findings: list[str], strict: bool = False) -> N
         cmd += ["-e", pattern]
     cmd += ["bin", "roles", ".github", "--glob", "!bin/registry_lint.py"]
     try:
-        result = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
-    except OSError as exc:
-        print(f"registry-lint: inbox literal-ID guard skipped (rg failed to run: {exc})")
+        result = subprocess.run(
+            cmd,
+            cwd=REPO,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SUBPROCESS_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"registry-lint: inbox literal-ID guard skipped (rg failed to run: {_sanitize_line(exc)})")
         return
-    hits = [line for line in result.stdout.splitlines() if line]
+    if (
+        isinstance(result.returncode, int)
+        and not isinstance(result.returncode, bool)
+        and result.returncode not in (0, 1)
+    ):
+        err = (result.stderr or "").strip()
+        print(
+            "registry-lint: inbox literal-ID guard skipped "
+            f"(rg exited {result.returncode}: {_sanitize_line(err)})"
+        )
+        return
+    hits = [line for line in (result.stdout or "").splitlines() if line]
     for line in hits:
         path = line.split(":", 1)[0]
         if strict:
             if path in TELEGRAM_INBOX_LITERAL_STRICT_ALLOWLIST:
-                print(f"registry-lint: WARN: telegram inbox literal outside registry/ (allowlisted): {line}")
+                print(
+                    "registry-lint: WARN: telegram inbox literal outside registry/ "
+                    f"(allowlisted): {_sanitize_line(line)}"
+                )
             else:
                 findings.append(f"telegram inbox literal outside registry/ (not allowlisted): {line}")
         elif TELEGRAM_INBOX_LITERAL_GUARD_HARD_FAIL:
             findings.append(f"telegram inbox literal outside registry/: {line}")
         else:
-            print(f"registry-lint: WARN: telegram inbox literal outside registry/: {line}")
+            print(f"registry-lint: WARN: telegram inbox literal outside registry/: {_sanitize_line(line)}")
 
 
 def lint_generated_paths() -> None:
@@ -300,17 +549,42 @@ def lint_generated_paths() -> None:
     ]
     for rel_path in artifacts:
         path = REPO / rel_path
-        if not path.exists():
-            continue
-        if not path.is_file():
-            fail(f"{rel_path} exists but is not a regular file")
-            sys.exit(2)
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeError) as exc:
-            fail(f"cannot read {rel_path}: {exc}")
-            sys.exit(2)
-        
+        if isinstance(path, Path):
+            try:
+                if path.is_symlink():
+                    fail(f"{rel_path} exists but is a symlink")
+                    sys.exit(2)
+                    continue
+                if not path.exists():
+                    continue
+                if not path.is_file():
+                    fail(f"{rel_path} exists but is not a regular file")
+                    sys.exit(2)
+                    continue
+                lines = _read_regular_text(path).splitlines()
+            except (OSError, UnicodeError, ValueError) as exc:
+                fail(f"cannot read {rel_path}: {exc}")
+                sys.exit(2)
+                continue
+        else:
+            # Compatibility path for unit tests that patch REPO with a MagicMock.
+            if path.is_symlink() is True:
+                fail(f"{rel_path} exists but is a symlink")
+                sys.exit(2)
+                continue
+            if not path.exists():
+                continue
+            if not path.is_file():
+                fail(f"{rel_path} exists but is not a regular file")
+                sys.exit(2)
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError, ValueError) as exc:
+                fail(f"cannot read {rel_path}: {exc}")
+                sys.exit(2)
+                continue
+
         for i, line in enumerate(lines, 1):
             stripped = line.strip()
             if re.match(r'^(?:path:|cd)\s+["\']?/', stripped):
@@ -324,35 +598,49 @@ def live_listen_ports() -> dict[int, list[tuple[str, str]]]:
     column-width variation in lsof's default human-readable format)."""
     proc = subprocess.run(
         ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_SUBPROCESS_TIMEOUT,
         check=True,
     )
     ports: dict[int, list[tuple[str, str]]] = defaultdict(list)
     pid = command = None
     for line in proc.stdout.splitlines():
+        if not line:
+            continue
         tag, value = line[0], line[1:]
         if tag == "p":
             pid = value
         elif tag == "c":
             command = value
         elif tag == "n" and pid is not None and command is not None:
-            m = re.search(r":(\d+)$", value)
+            m = re.search(r":([0-9]+)$", value)
             if m:
-                ports[int(m.group(1))].append((pid, command))
+                digits = m.group(1)
+                if len(digits) <= 5:
+                    port = int(digits)
+                    if 1 <= port <= 65535:
+                        ports[port].append((pid, command))
     return ports
 
 
 def pid_cmdline(pid: str) -> str:
+    if not isinstance(pid, str) or not pid.isascii() or not pid.isdigit():
+        return ""
     try:
         proc = subprocess.run(
             ["ps", "-p", pid, "-o", "command="],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SHORT_TIMEOUT,
             check=True,
         )
         return proc.stdout.strip()
-    except (subprocess.CalledProcessError, OSError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return ""
 
 
@@ -360,8 +648,13 @@ def default_reconcile_host() -> str:
     """This machine's short hostname if registry/ports.yml has a section for it, else "mac"."""
     name = socket.gethostname().split(".")[0].lower()
     try:
-        hosts = (yaml.safe_load((REPO / "registry" / "ports.yml").read_text()) or {}).get("hosts") or {}
-    except (OSError, yaml.YAMLError):
+        data = _load_yaml_data(REPO / "registry" / "ports.yml")
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, RecursionError):
+        return "mac"
+    if not isinstance(data, dict):
+        return "mac"
+    hosts = data.get("hosts")
+    if not isinstance(hosts, dict):
         return "mac"
     return name if name in hosts else "mac"
 
@@ -374,19 +667,50 @@ def reconcile(host: str = "mac") -> int:
         print("registry-reconcile: skipped (requires macOS + lsof)")
         return 0
 
-    data = yaml.safe_load((REPO / "registry" / "ports.yml").read_text())
-    hostdata = (data.get("hosts") or {}).get(host)
+    try:
+        data = _load_yaml_data(REPO / "registry" / "ports.yml")
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        print(f"registry-reconcile: could not read/parse registry/ports.yml: {_sanitize_line(exc)}")
+        return 0
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        print("registry-reconcile: registry/ports.yml root must be a mapping")
+        return 0
+    hosts = data.get("hosts")
+    if not isinstance(hosts, dict):
+        print(f"registry-reconcile: no host {_sanitize_line(host)!r} in registry/ports.yml")
+        return 0
+    hostdata = hosts.get(host)
     if hostdata is None:
-        print(f"registry-reconcile: no host {host!r} in registry/ports.yml")
+        print(f"registry-reconcile: no host {_sanitize_line(host)!r} in registry/ports.yml")
+        return 0
+    if not isinstance(hostdata, dict):
+        print(f"registry-reconcile: host {_sanitize_line(host)!r} entry in registry/ports.yml must be a mapping")
         return 0
 
-    declared: dict[int, dict] = {e["port"]: e for e in hostdata.get("ports") or [] if "port" in e}
-    ephemeral_patterns = [e["pattern"] for e in hostdata.get("ephemeral_processes") or []]
+    raw_ports = hostdata.get("ports")
+    declared: dict[int, dict] = {}
+    if isinstance(raw_ports, list):
+        for e in raw_ports:
+            if not isinstance(e, dict):
+                continue
+            port = e.get("port")
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                continue
+            declared[port] = e
+
+    raw_ephemeral = hostdata.get("ephemeral_processes")
+    ephemeral_patterns: list[str] = []
+    if isinstance(raw_ephemeral, list):
+        for e in raw_ephemeral:
+            if isinstance(e, dict) and isinstance(e.get("pattern"), str):
+                ephemeral_patterns.append(e["pattern"])
 
     try:
         live = live_listen_ports()
-    except (subprocess.CalledProcessError, OSError) as exc:
-        print(f"registry-reconcile: could not run lsof: {exc}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        print(f"registry-reconcile: could not run lsof: {_sanitize_line(exc)}")
         return 0
 
     # Advisory note per the release-vs-deployed-skew case in #107: this
@@ -396,19 +720,29 @@ def reconcile(host: str = "mac") -> int:
     try:
         head = subprocess.run(
             ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SHORT_TIMEOUT,
+            check=True,
         ).stdout.strip()
         origin_master = subprocess.run(
             ["git", "-C", str(REPO), "rev-parse", "--short", "origin/master"],
-            capture_output=True, text=True, check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SHORT_TIMEOUT,
+            check=True,
         ).stdout.strip()
         if head and origin_master and head != origin_master:
             print(
-                f"registry-reconcile: NOTE this checkout ({head}) differs from "
-                f"origin/master ({origin_master}) -- undeclared-live findings below "
+                f"registry-reconcile: NOTE this checkout ({_sanitize_line(head)}) differs from "
+                f"origin/master ({_sanitize_line(origin_master)}) -- undeclared-live findings below "
                 f"may reflect release/branch lag rather than real drift"
             )
-    except (subprocess.CalledProcessError, OSError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         pass  # advisory only; not knowing origin/master is not itself a finding
 
     undeclared: list[str] = []
@@ -418,15 +752,16 @@ def reconcile(host: str = "mac") -> int:
         cmdlines = [pid_cmdline(pid) or cmd for pid, cmd in holders]
         if any(pat in cmdline for pat in ephemeral_patterns for cmdline in cmdlines):
             continue
-        who = ", ".join(sorted(set(cmdlines))) or "?"
+        sanitized_cmdlines = [s for s in (_sanitize_line(c) for c in cmdlines) if s]
+        who = ", ".join(sorted(set(sanitized_cmdlines))) or "?"
         undeclared.append(f"{port} ({who})")
 
     stale: list[str] = []
     for port, entry in sorted(declared.items()):
         if entry.get("status") == "active" and port not in live:
-            stale.append(f"{port} ({entry.get('service', '?')})")
+            stale.append(f"{port} ({_sanitize_line(entry.get('service', '?'))})")
 
-    print(f"registry-reconcile: host={host!r} declared={len(declared)} live={len(live)}")
+    print(f"registry-reconcile: host={_sanitize_line(host)!r} declared={len(declared)} live={len(live)}")
     if undeclared:
         print("  live but undeclared (possible new/unregistered listener):")
         for line in undeclared:
@@ -440,7 +775,7 @@ def reconcile(host: str = "mac") -> int:
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--reconcile",
@@ -460,13 +795,13 @@ def main() -> int:
             "TELEGRAM_INBOX_LITERAL_STRICT_ALLOWLIST (default stays warn-only; not yet wired into CI)"
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    if args.reconcile:
-        return reconcile(args.host or default_reconcile_host())
-
-    findings: list[str] = []
     try:
+        if args.reconcile:
+            return reconcile(args.host or default_reconcile_host())
+
+        findings: list[str] = []
         lint_ports(findings)
         lint_role_default_ports(findings)
         lint_paths(findings)
@@ -474,7 +809,9 @@ def main() -> int:
         lint_telegram_inbox_schema(findings)
         lint_telegram_inbox_env(findings)
         lint_telegram_inbox_literals(findings, strict=args.strict)
-    except (OSError, yaml.YAMLError) as exc:
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, RecursionError) as exc:
         fail(str(exc))
         return 2
     for f in findings:
