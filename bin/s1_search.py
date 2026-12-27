@@ -70,14 +70,20 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 import re
+import signal
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+_DEFAULT_CLOCK = time.monotonic
+_DEFAULT_SLEEP = time.sleep
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -716,13 +722,19 @@ class SearchIndex:
         check_quiet_hours: bool = False,
         quiet_hours_start: int = QUIET_HOURS_START,
         quiet_hours_end: int = QUIET_HOURS_END,
+        deadline: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        stop_check: Callable[[], bool] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> dict[str, Any]:
         """Index events that have no current-version entry. Resumable by design.
 
         Pulls pending rows in small LIMIT batches (never the whole backlog at
         once), commits every ``progress`` events so a SIGTERM from the cycle
         deadline keeps most work, and sleeps ``pace_ms`` after each commit so
-        indexing yields the disks and CPU to everything else.
+        indexing yields the disks and CPU to everything else. Cooperative
+        ``deadline`` and ``stop_check`` checkpoints stop cleanly between events
+        and skip the trailing ``pending()`` anti-join.
         """
         if progress < 1:
             raise ValueError("progress must be positive")
@@ -730,27 +742,76 @@ class SearchIndex:
             raise ValueError("fetch_batch must be positive")
         if pace_ms < 0:
             raise ValueError("pace_ms must be non-negative")
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+        ):
+            raise ValueError(f"deadline must be finite float or None (got {deadline!r})")
 
-        if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
+        # Resolve untouched defaults dynamically so mock.patch on time.sleep /
+        # time.monotonic continues to intercept callers that omit them.
+        now_fn = time.monotonic if clock is _DEFAULT_CLOCK else clock
+        sleep_fn = time.sleep if sleep is _DEFAULT_SLEEP else sleep
+
+        def _stop_reason() -> str | None:
+            if stop_check is not None and stop_check():
+                return "sigterm"
+            if deadline is not None and now_fn() >= deadline:
+                return "deadline"
+            return None
+
+        if stop_check is not None and stop_check():
             return {
                 "indexed": 0,
                 "cas_missing": 0,
-                "remaining": self.pending(),
+                "remaining": None,
+                "skipped": "sigterm",
+            }
+
+        if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
+            quiet_remaining: int | None = (
+                None if deadline is not None and now_fn() >= deadline else self.pending()
+            )
+            return {
+                "indexed": 0,
+                "cas_missing": 0,
+                "remaining": quiet_remaining,
                 "skipped": "quiet_hours",
+            }
+
+        reason = _stop_reason()
+        if reason is not None:
+            return {
+                "indexed": 0,
+                "cas_missing": 0,
+                "remaining": None,
+                "skipped": reason,
             }
 
         done = missing = considered = 0
         last_lsn: int | None = None
         drained = False
-        stopped_quiet_hours = False
+        stopped_reason: str | None = None
+        first_batch = True
         target = limit  # None = drain; int = hard cap on rows considered
         while target is None or considered < target:
+            if not first_batch:
+                reason = _stop_reason()
+                if reason is not None:
+                    stopped_reason = reason
+                    break
+            first_batch = False
             room = fetch_batch if target is None else min(fetch_batch, target - considered)
             rows = self._pending_batch(limit=room, after_lsn=last_lsn)
             if not rows:
                 drained = target is None
                 break
             for row in rows:
+                reason = _stop_reason()
+                if reason is not None:
+                    stopped_reason = reason
+                    break
                 last_lsn = int(row["ingest_lsn"])
                 considered += 1
                 try:
@@ -768,25 +829,39 @@ class SearchIndex:
                 if done % progress == 0:
                     self.db.commit()
                     print(f"  indexed {done}", flush=True)
-                    if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
-                        stopped_quiet_hours = True
+                    if stop_check is not None and stop_check():
+                        stopped_reason = "sigterm"
                         break
+                    if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
+                        stopped_reason = "quiet_hours"
+                        break
+                    if deadline is not None:
+                        now = now_fn()
+                        if now >= deadline or (pace_ms and now + pace_ms / 1000.0 >= deadline):
+                            stopped_reason = "deadline"
+                            break
                     if pace_ms:
-                        time.sleep(pace_ms / 1000.0)
+                        sleep_fn(pace_ms / 1000.0)
                 if target is not None and considered >= target:
                     break
-            if stopped_quiet_hours:
+            if stopped_reason is not None:
                 break
             if len(rows) < room:
                 drained = target is None
                 break
         self.db.commit()
-        if stopped_quiet_hours:
+        if stopped_reason is not None:
+            remaining: int | None = (
+                self.pending()
+                if stopped_reason == "quiet_hours"
+                and (deadline is None or now_fn() < deadline)
+                else None
+            )
             return {
                 "indexed": done,
                 "cas_missing": missing,
-                "remaining": self.pending(),
-                "stopped": "quiet_hours",
+                "remaining": remaining,
+                "stopped": stopped_reason,
             }
         # pending() is a full-table anti-join (~seconds on the live store).
         # After a clean drain with no CAS misses, remaining is zero by construction.
@@ -1048,6 +1123,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="alias for --no-quiet-hours: index even during quiet hours (07:00-23:00)",
     )
+    b.add_argument(
+        "--time-budget-seconds",
+        type=float,
+        default=None,
+        help="cooperatively stop indexing after this many monotonic seconds and exit 0 "
+             "(default: unbounded; 0 exits immediately before querying, skipping pending() "
+             "even during quiet hours; an already-pending SIGTERM exits 143 before querying)",
+    )
     q = sub.add_parser("search")
     q.add_argument("query")
     q.add_argument("--mode", choices=("fts", "trigram", "exact"), default="fts")
@@ -1077,6 +1160,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    if (
+        args.command == "index"
+        and args.time_budget_seconds is not None
+        and (not math.isfinite(args.time_budget_seconds) or args.time_budget_seconds < 0)
+    ):
+        print(
+            f"index: --time-budget-seconds must be finite and >= 0 "
+            f"(got {args.time_budget_seconds!r})",
+            file=sys.stderr,
+        )
+        return 2
     kwargs: dict[str, Any] = {}
     if args.db:
         kwargs["db_path"] = args.db
@@ -1120,15 +1214,45 @@ def _run(args: argparse.Namespace, store: EvidenceStore) -> int:
     if args.command == "index":
         pace_ms = 0 if args.fast else args.pace_ms
         enforce_quiet = args.quiet_hours and not getattr(args, "force", False)
-        print(json.dumps(index.build(
-            limit=args.limit,
-            progress=args.commit_every,
-            fetch_batch=args.fetch_batch,
-            pace_ms=pace_ms,
-            check_quiet_hours=enforce_quiet,
-            quiet_hours_start=args.quiet_hours_start,
-            quiet_hours_end=args.quiet_hours_end,
-        ), indent=2))
+        deadline = (
+            None
+            if args.time_budget_seconds is None
+            else time.monotonic() + args.time_budget_seconds
+        )
+        stop_requested = False
+
+        def _on_term(_signum: int, _frame: Any) -> None:
+            # Flag only: never commit or print inside a signal handler.
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_sigterm: Any = None
+        installed_sigterm = False
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
+        ):
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+            installed_sigterm = True
+        try:
+            result = index.build(
+                limit=args.limit,
+                progress=args.commit_every,
+                fetch_batch=args.fetch_batch,
+                pace_ms=pace_ms,
+                check_quiet_hours=enforce_quiet,
+                quiet_hours_start=args.quiet_hours_start,
+                quiet_hours_end=args.quiet_hours_end,
+                deadline=deadline,
+                stop_check=lambda: stop_requested,
+            )
+        finally:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        print(json.dumps(result, indent=2))
+        if result.get("stopped") == "sigterm" or result.get("skipped") == "sigterm":
+            return 143
+        return 0
     elif args.command == "search":
         _print(index.search(args.query, mode=args.mode, limit=args.limit))
     elif args.command == "neighbours":
