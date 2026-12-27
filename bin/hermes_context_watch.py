@@ -24,8 +24,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import re
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -41,11 +45,53 @@ ACTIVE_WINDOW_H = 6           # levels 1-2 only for sessions touched this recent
 STALE_AFTER_H = 12            # level 3: idle this long
 LOOKBACK_H = 72
 
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~])")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def _as_text(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _clean_field(value: Any, default: str = "") -> str:
+    text = _ANSI_CSI_RE.sub("", _as_text(value, ""))
+    text = _CONTROL_RE.sub(" ", text)
+    text = " ".join(text.split())
+    return text or default
+
+
+def _as_timestamp(value: Any, fallback: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    try:
+        ts = float(value)
+    except OverflowError:
+        return fallback
+    if not math.isfinite(ts):
+        return fallback
+    return ts
+
+
+def _as_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    if value < 0:
+        return 0
+    return int(value)
+
 
 def scan() -> list[dict[str, Any]]:
     if not DB.exists():
         return []
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
+    con = sqlite3.connect(f"{DB.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
     try:
         rows = con.execute(
             """
@@ -67,10 +113,16 @@ def scan() -> list[dict[str, Any]]:
     now = time.time()
     out: list[dict[str, Any]] = []
     for sid, source, title, last, est in rows:
+        last_ts = _as_timestamp(last, now)
+        idle_h = (now - last_ts) / 3600.0
+        if not math.isfinite(idle_h) or idle_h < 0.0:
+            idle_h = 0.0
         out.append({
-            "id": sid, "source": source, "title": title or "(untitled)",
-            "idle_h": (now - (last or now)) / 3600.0,
-            "tokens": (est or 0) + OVERHEAD_TOKENS,
+            "id": _as_text(sid),
+            "source": _as_text(source, "unknown") or "unknown",
+            "title": _as_text(title) or "(untitled)",
+            "idle_h": idle_h,
+            "tokens": _as_nonneg_int(est) + OVERHEAD_TOKENS,
         })
     return sorted(out, key=lambda r: -r["tokens"])
 
@@ -88,19 +140,56 @@ def level(r: dict[str, Any]) -> int:
 
 def load_state() -> dict[str, int]:
     try:
-        return json.loads(STATE.read_text())
-    except (OSError, ValueError):
+        raw = json.loads(STATE.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError):
         return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: v
+        for k, v in raw.items()
+        if isinstance(k, str)
+        and isinstance(v, int)
+        and not isinstance(v, bool)
+        and v >= 0
+    }
 
 
 def save_state(state: dict[str, int]) -> None:
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(state))
+    payload = json.dumps(state, ensure_ascii=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"{STATE.name}.", suffix=".tmp", dir=STATE.parent
+    )
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with f:
+            f.write(payload)
+            f.flush()
+        os.replace(tmp, STATE)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def message(r: dict[str, Any], lvl: int) -> str:
     k = f"{int(r['tokens']) // 1000}k"
-    head = f"{r['title'][:60]} ({r['source']}, {r['id'][-6:]})"
+    title = _clean_field(r.get("title"), "(untitled)")[:60]
+    source = _clean_field(r.get("source"), "unknown")
+    sid = _clean_field(r.get("id"))[-6:]
+    head = f"{title} ({source}, {sid})"
     if lvl == 1:
         return (f"⚠ Context ~{k} tokens: {head}\n"
                 f"  Every turn re-sends all of it. Send /compress to shrink it now.")
@@ -133,21 +222,33 @@ def check() -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Warn about heavy Hermes session contexts")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check")
-    sub.add_parser("list")
-    args = ap.parse_args(argv)
-    if args.cmd == "list":
-        for r in scan():
-            print(f"{r['tokens']:>8} tok  level={level(r)}  idle={r['idle_h']:5.1f}h  "
-                  f"{r['source']:<9} {r['id'][-6:]}  {r['title'][:50]}")
+    try:
+        ap = argparse.ArgumentParser(description="Warn about heavy Hermes session contexts")
+        sub = ap.add_subparsers(dest="cmd", required=True)
+        sub.add_parser("check")
+        sub.add_parser("list")
+        args = ap.parse_args(argv)
+        if args.cmd == "list":
+            for r in scan():
+                title = _clean_field(r.get("title"), "(untitled)")[:50]
+                source = _clean_field(r.get("source"), "unknown")
+                sid = _clean_field(r.get("id"))[-6:]
+                print(f"{r['tokens']:>8} tok  level={level(r)}  idle={r['idle_h']:5.1f}h  "
+                      f"{source:<9} {sid}  {title}")
+            return 0
+        out = check()
+        if out:
+            print("\n\n".join(out))
         return 0
-    out = check()
-    if out:
-        print("\n\n".join(out))
-    return 0
+    except KeyboardInterrupt:
+        return 130
+    except (sqlite3.Error, OSError) as exc:
+        print(f"hermes_context_watch: {type(exc).__name__}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
