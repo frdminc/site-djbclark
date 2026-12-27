@@ -22,11 +22,14 @@ This gives three Telegram outcomes, not an endless stream:
     or state file is cleared)
 """
 
+import errno
 import json
+import math
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -67,7 +70,9 @@ STARTUP_GRACE_S = 300
 # worse (a cold start under load takes minutes, and every client loses its session),
 # so only a run of consecutive slow checks (~10 min at StartInterval 120) restarts it.
 HEALTH_TIMEOUT_S = 30
+RESTART_TIMEOUT_S = 30
 SLOW_CHECKS_BEFORE_RESTART = 5
+_VALID_STATUSES = ("healthy", "down", "escalated")
 
 
 def log(msg):
@@ -81,29 +86,96 @@ def log(msg):
     print(line, end="")
 
 
-def load_state() -> dict:
-    try:
-        with open(STATE_FILE) as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {
-            "status": "healthy",
-            "consecutive_failures": 0,
-            "last_escalation": 0,
-            "attempts_since_healthy": 0,
-        }
+def _default_state() -> dict:
     return {
         "status": "healthy",
         "consecutive_failures": 0,
+        "consecutive_slow": 0,
         "last_escalation": 0,
         "attempts_since_healthy": 0,
     }
 
 
+def _safe_count(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
+def _safe_timestamp(value: object) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except OverflowError:
+        return None
+    return value
+
+
+def _normalize_state(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        return _default_state()
+    status = raw.get("status")
+    last_escalation = _safe_timestamp(raw.get("last_escalation"))
+    state = {
+        "status": status if status in _VALID_STATUSES else "healthy",
+        "consecutive_failures": _safe_count(raw.get("consecutive_failures")),
+        "consecutive_slow": _safe_count(raw.get("consecutive_slow")),
+        "last_escalation": last_escalation if last_escalation is not None else 0,
+        "attempts_since_healthy": _safe_count(raw.get("attempts_since_healthy")),
+    }
+    last_restart_at = _safe_timestamp(raw.get("last_restart_at"))
+    if last_restart_at is not None:
+        state["last_restart_at"] = last_restart_at
+    return state
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return _default_state()
+    except (OSError, ValueError, OverflowError, RecursionError) as e:
+        log(f"state load failed, using default: {e!r}")
+        return _default_state()
+    if not isinstance(data, dict):
+        log(f"state invalid (expected dict, got {type(data).__name__}), using default")
+        return _default_state()
+    return _normalize_state(data)
+
+
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
+    path = Path(STATE_FILE)
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".basic_memory_watchdog_state.",
+            suffix=".tmp",
+            dir=path.parent,
+        )
+        tmp = Path(tmp_name)
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as exc:
+        print(f"watchdog state save failed: {exc}", file=sys.stderr)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def health_check():
@@ -143,16 +215,24 @@ def health_check():
         log(f"health_check slow: {e!r}")
         return "slow"
     except urllib.error.URLError as e:
-        if isinstance(e.reason, (TimeoutError, socket.timeout)) or "ConnectionRefusedError" in str(e.reason):
-            if "Connection refused" in str(e.reason):
-                log(f"health_check failed: {e!r} (Connection refused — process likely dead)")
-                return "down"
+        reason = e.reason
+        if (
+            isinstance(reason, ConnectionRefusedError)
+            or (
+                isinstance(reason, OSError)
+                and reason.errno in (errno.ECONNREFUSED, 61, 111)
+            )
+            or "Connection refused" in str(reason)
+        ):
+            log(f"health_check failed: {e!r} (Connection refused — process likely dead)")
+            return "down"
+        if isinstance(reason, (TimeoutError, socket.timeout)):
             log(f"health_check slow: {e!r}")
             return "slow"
         log(f"health_check failed: {e!r}")
         return "down"
     except OSError as e:
-        if e.errno in (61, 111):  # Connection refused
+        if e.errno in (errno.ECONNREFUSED, 61, 111):  # Connection refused
             log(f"health_check failed: {e!r} (Connection refused — process likely dead)")
             return "down"
         log(f"health_check failed: {e!r}")
@@ -173,19 +253,33 @@ def notify(text):
 
 
 def restart_service():
-    subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{__import__('os').getuid()}/{LABEL}"],
-        check=False,
-    )
+    try:
+        subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"],
+            timeout=RESTART_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"restart_service failed: {e!r}")
 
 
 def main():
-    state = load_state()
+    raw_state = load_state()
+    normalized = _normalize_state(raw_state)
+    if isinstance(raw_state, dict):
+        if "last_restart_at" in raw_state and "last_restart_at" not in normalized:
+            raw_state.pop("last_restart_at")
+        raw_state.update(normalized)
+        state = raw_state
+    else:
+        state = normalized
+
     result = health_check()
     now = time.time()
+    status = state.get("status", "healthy")
 
     if result == "ok":
-        if state["status"] != "healthy":
+        if status != "healthy":
             log("recovered")
             # MCP clients connect once at session start and do not retry, so a session that
             # started during the outage stays without basic-memory until it reconnects.
@@ -201,7 +295,7 @@ def main():
         return
 
     if result == "slow":
-        state["consecutive_slow"] = state.get("consecutive_slow", 0) + 1
+        state["consecutive_slow"] = _safe_count(state.get("consecutive_slow", 0)) + 1
         if state["consecutive_slow"] < SLOW_CHECKS_BEFORE_RESTART:
             log(
                 f"slow, not restarting ({state['consecutive_slow']}/{SLOW_CHECKS_BEFORE_RESTART})"
@@ -209,8 +303,8 @@ def main():
             save_state(state)
             return
 
-    last_restart_at = state.get("last_restart_at")
-    if state.get("status") == "down" and isinstance(last_restart_at, (int, float)):
+    last_restart_at = _safe_timestamp(state.get("last_restart_at"))
+    if status == "down" and last_restart_at is not None:
         elapsed = now - last_restart_at
         if 0 <= elapsed < STARTUP_GRACE_S:
             log(
@@ -219,12 +313,13 @@ def main():
             return
 
     # unhealthy
-    state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
+    state["consecutive_failures"] = _safe_count(state.get("consecutive_failures", 0)) + 1
     log(f"unhealthy (consecutive_failures={state['consecutive_failures']})")
 
-    if state.get("status") == "escalated":
+    if status == "escalated":
         # already gave up this incident; only re-notify on a cooldown, no restarts
-        if now - state.get("last_escalation", 0) > ESCALATION_COOLDOWN_S:
+        last_escalation = _safe_timestamp(state.get("last_escalation"))
+        if now - (last_escalation if last_escalation is not None else 0) > ESCALATION_COOLDOWN_S:
             notify(
                 "⚠️ Basic Memory MCP is still down. Watchdog has stopped auto-restarting "
                 "this incident (hit the retry limit) -- needs a manual look."
@@ -233,7 +328,7 @@ def main():
         save_state(state)
         return
 
-    attempts = state.get("attempts_since_healthy", 0)
+    attempts = _safe_count(state.get("attempts_since_healthy", 0))
     if attempts >= MAX_RESTART_ATTEMPTS:
         log("giving up -- escalating, will not auto-restart further")
         notify(
@@ -246,7 +341,7 @@ def main():
         save_state(state)
         return
 
-    if state["status"] == "healthy":
+    if status == "healthy":
         notify(
             "🔻 Basic Memory MCP went down (health check failed). Restarting it now..."
         )
