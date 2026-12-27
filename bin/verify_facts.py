@@ -49,11 +49,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -68,22 +71,259 @@ ENTAIL_MODEL = "gemini-3.1-pro-high"
 # Must match the window mine_sessions.py used to build the passages.
 NEIGHBOUR_WINDOW = 3
 
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_MAX_FACTS_BYTES = 32 * 1024 * 1024
+_MAX_TIMEOUT_S = 86400.0
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _has_ctrl(value: str) -> bool:
+    return bool(_CTRL_RE.search(value))
+
+
+def _sanitize_text(value: object, *, limit: int | None = None) -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = str(value)
+    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    text = _CTRL_RE.sub("", text)
+    if limit is not None:
+        text = text[:limit]
+    return text
+
+
+def _safe_home() -> Path | None:
+    raw = os.environ.get("HOME", "")
+    if _has_ctrl(raw):
+        return None
+    home = raw.strip()
+    if not home:
+        return None
+    return Path(home)
+
+
+def _expand_path(raw: str) -> Path:
+    if not isinstance(raw, str):
+        raise ValueError("path must be a string")
+    if not raw or not raw.strip():
+        raise ValueError("path must not be empty")
+    if _has_ctrl(raw):
+        raise ValueError("path contains control characters")
+    seps = ("/",) if os.sep == "/" else ("/", os.sep)
+    if raw.endswith(seps):
+        raise ValueError("path must not have a trailing separator")
+    if raw in (".", "..") or raw.endswith(("/.", "/..")):
+        raise ValueError("path must not name '.' or '..'")
+    if raw == "~" or raw.startswith("~/") or (
+        os.sep != "/" and raw.startswith("~" + os.sep)
+    ):
+        if _safe_home() is None:
+            raise ValueError("cannot expand '~' without a valid HOME")
+        try:
+            expanded = os.path.expanduser(raw)
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise ValueError(f"cannot expand path: {exc}") from exc
+    elif raw.startswith("~"):
+        try:
+            expanded = os.path.expanduser(raw)
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise ValueError(f"cannot expand path: {exc}") from exc
+        if expanded.startswith("~"):
+            raise ValueError("cannot expand user home directory")
+    else:
+        expanded = raw
+    if not expanded or not expanded.strip() or _has_ctrl(expanded):
+        raise ValueError("expanded path is invalid")
+    if expanded.endswith(seps) or expanded in (".", ".."):
+        raise ValueError("expanded path must name a file")
+    return Path(expanded)
+
+
+def _read_regular_file_utf8(path: Path, *, max_bytes: int = _MAX_FACTS_BYTES) -> str:
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("path is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} byte limit")
+        chunks: list[bytes] = []
+        total = 0
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            remaining -= len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"file exceeds {max_bytes} byte limit")
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"file is not valid UTF-8: {exc}") from exc
+
+
+def _write_json_atomic(path: Path, payload: object) -> None:
+    parent = path.parent
+    try:
+        parent_st = os.stat(parent)
+    except OSError as exc:
+        raise OSError(f"output directory does not exist: {exc}") from exc
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError("output parent is not a directory")
+    try:
+        existing_st = os.lstat(path)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None:
+        if stat.S_ISLNK(existing_st.st_mode):
+            raise ValueError("output path must not be a symlink")
+        if not stat.S_ISREG(existing_st.st_mode):
+            raise ValueError("output path must be a regular file")
+
+    encoded = json.dumps(payload, indent=1, allow_nan=False).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".verify-facts.",
+        suffix=".tmp",
+        dir=os.fspath(parent),
+    )
+    tmp_path = Path(tmp_name)
+    closed = False
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to temporary output file")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        closed = True
+        try:
+            after_st = os.lstat(path)
+        except FileNotFoundError:
+            after_st = None
+        if after_st is not None:
+            if stat.S_ISLNK(after_st.st_mode):
+                raise ValueError("output path must not be a symlink")
+            if not stat.S_ISREG(after_st.st_mode):
+                raise ValueError("output path must be a regular file")
+        os.replace(tmp_path, path)
+    except BaseException:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {raw}")
+    return value
+
+
+def _strict_json_loads(text: str) -> Any:
+    if not isinstance(text, str):
+        raise ValueError("JSON input must be a string")
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _valid_model(model: object) -> bool:
+    if not isinstance(model, str) or not model:
+        return False
+    if model.startswith("-"):
+        return False
+    return not (_has_ctrl(model) or any(ch.isspace() for ch in model))
+
+
+def _finite_positive_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    return num
+
+
+def _validate_timeout(value: object) -> float | None:
+    num = _finite_positive_number(value)
+    if num is None or num > _MAX_TIMEOUT_S:
+        return None
+    return num
+
+
+_HOME = _safe_home()
+
 # Repos whose `just` recipes a fact might name. Order is irrelevant; a recipe
 # found in any of them counts as real.
-SEARCH_REPOS = (
-    Path.home() / "ops/site-public-djbclark",
-    Path.home() / "ops/stayturgid",
-    Path.home() / "ops/site-private-djbclark",
-    Path.home() / "src/aiuse",
-    Path.home() / "orca/projects/djbclark-ade",
-    Path.home() / "src/orca",
+SEARCH_REPOS: tuple[Path, ...] = (
+    (
+        _HOME / "ops/site-public-djbclark",
+        _HOME / "ops/stayturgid",
+        _HOME / "ops/site-private-djbclark",
+        _HOME / "src/aiuse",
+        _HOME / "orca/projects/djbclark-ade",
+        _HOME / "src/orca",
+    )
+    if _HOME is not None
+    else ()
 )
 
-JUST_REPOS = (
-    Path.home() / "ops/site-public-djbclark",
-    Path.home() / "ops/stayturgid",
-    Path.home() / "ops/site-private-djbclark",
-    Path.home() / "src/aiuse",
+JUST_REPOS: tuple[Path, ...] = (
+    (
+        _HOME / "ops/site-public-djbclark",
+        _HOME / "ops/stayturgid",
+        _HOME / "ops/site-private-djbclark",
+        _HOME / "src/aiuse",
+    )
+    if _HOME is not None
+    else ()
 )
 
 # Literal kinds worth extracting. Each pattern captures something a fact can be
@@ -119,6 +359,8 @@ def literals(text: str) -> dict[str, set[str]]:
     exactly the part an author had to get right, so they are the highest-value
     thing to check, and the generic patterns below would shred them.
     """
+    if not isinstance(text, str):
+        return {}
     out: dict[str, set[str]] = {k: set() for k, _ in PATTERNS}
     out["code"] = set()
     for span in re.findall(r"`([^`]{2,80})`", text):
@@ -154,8 +396,12 @@ def passage_for(store: EvidenceStore, index: SearchIndex, prefix: str,
     scored almost every fact ungrounded on the first run here — a bug in this
     checker that looked exactly like mass fabrication in the corpus.
     """
+    if not isinstance(prefix, str) or not prefix or _has_ctrl(prefix):
+        return None
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = store.db.execute(
-        "SELECT event_id FROM event WHERE event_id LIKE ? LIMIT 2", (prefix + "%",)
+        "SELECT event_id FROM event WHERE event_id LIKE ? ESCAPE '\\' LIMIT 2",
+        (escaped + "%",),
     ).fetchall()
     if len(rows) != 1:
         return None
@@ -185,19 +431,25 @@ def candidate_sources(fact: dict[str, Any]) -> list[str]:
     for audit — falling back to it verifies far less than a `source` does, so
     it is used only when there is nothing better.
     """
-    if fact.get("source"):
-        return [fact["source"]]
-    if fact.get("sources"):
-        return list(fact["sources"])
-    if fact.get("source_method") == "unattributed":
-        return list(fact.get("batch", []))
-    return list(fact.get("batch", []))
+    if not isinstance(fact, dict):
+        return []
+    source = fact.get("source")
+    if isinstance(source, str) and source:
+        return [source]
+    for key in ("sources", "batch"):
+        val = fact.get(key)
+        if isinstance(val, (list, tuple)):
+            items = [s for s in val if isinstance(s, str) and s]
+            if items:
+                return items
+    return []
 
 
 def ground(fact: dict[str, Any], store: EvidenceStore, index: SearchIndex,
            cache: dict[str, tuple[str, str] | None]) -> dict[str, Any]:
     """Pin a fact to whichever of its candidate passages actually supports it."""
-    lits = literals(fact.get("fact", ""))
+    fact_text = fact.get("fact", "") if isinstance(fact, dict) else ""
+    lits = literals(fact_text) if isinstance(fact_text, str) else {}
     flat = {v for values in lits.values() for v in values}
     if not flat:
         return {"grounding": "no-literals", "literals": {}, "best_source": None,
@@ -235,23 +487,53 @@ def _plain(lits: dict[str, set[str]]) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in lits.items()}
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _safe_which(name: str) -> bool:
+    try:
+        return shutil.which(name) is not None
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 # -- stage 2: machine probe ------------------------------------------------
 
 def just_recipes() -> set[str]:
     """Every recipe name across the repos a fact might refer to."""
     found: set[str] = set()
-    if not shutil.which("just"):
+    if not _safe_which("just"):
         return found
     for repo in JUST_REPOS:
-        if not (repo / "justfile").exists() and not (repo / "Justfile").exists():
+        try:
+            has_justfile = (repo / "justfile").exists() or (repo / "Justfile").exists()
+        except OSError:
+            continue
+        if not has_justfile:
             continue
         try:
-            out = subprocess.run(["just", "--list"], cwd=repo, capture_output=True,
-                                 text=True, timeout=60, check=False).stdout
+            proc = subprocess.run(
+                ["just", "--list"],
+                cwd=repo,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
         except (OSError, subprocess.SubprocessError):
             continue
+        if type(proc.returncode) is not int or proc.returncode != 0:
+            continue
+        out = proc.stdout or ""
         for line in out.splitlines()[1:]:
-            name = line.strip().split(" ")[0]
+            parts = line.strip().split(" ")
+            name = parts[0] if parts else ""
             if name and not name.startswith("#"):
                 found.add(name)
     return found
@@ -265,32 +547,66 @@ def probe(fact: dict[str, Any], verdict: dict[str, Any],
     surfaces (`~/.hermes/.env` among them); whether a file is there is a fact
     worth keeping, and its contents are not this script's business.
     """
-    lits = verdict.get("literals") or {}
+    raw_lits = verdict.get("literals") if isinstance(verdict, dict) else None
+    lits = raw_lits if isinstance(raw_lits, dict) else {}
     checks: list[dict[str, Any]] = []
 
-    for raw in lits.get("path", []):
-        if not raw.startswith(("~", "/")):
-            continue
-        checks.append({"kind": "path", "value": raw,
-                       "present": Path(os.path.expanduser(raw)).exists()})
+    raw_paths = lits.get("path")
+    if isinstance(raw_paths, (list, tuple, set)):
+        for raw in raw_paths:
+            if not isinstance(raw, str) or "\x00" in raw:
+                continue
+            if not raw.startswith(("~", "/")):
+                continue
+            if raw.startswith("~"):
+                if _safe_home() is None:
+                    checks.append({"kind": "path", "value": raw, "present": False})
+                    continue
+                try:
+                    expanded = os.path.expanduser(raw)
+                except (OSError, ValueError, RuntimeError):
+                    checks.append({"kind": "path", "value": raw, "present": False})
+                    continue
+                if expanded.startswith("~") or "\x00" in expanded:
+                    checks.append({"kind": "path", "value": raw, "present": False})
+                    continue
+            else:
+                expanded = raw
+            checks.append({"kind": "path", "value": raw,
+                           "present": _safe_exists(Path(expanded))})
 
     # A repo-relative path has no meaning without knowing the repo, so try each
     # one a fact could plausibly mean and accept a hit anywhere.
-    for raw in lits.get("relpath", []):
-        checks.append({"kind": "repo-path", "value": raw,
-                       "present": any((r / raw).exists() for r in SEARCH_REPOS)})
-    for raw in lits.get("path", []):
-        if raw.startswith("."):       # `../sibling/x` — resolve per candidate repo
+    raw_relpaths = lits.get("relpath")
+    if isinstance(raw_relpaths, (list, tuple, set)):
+        for raw in raw_relpaths:
+            if not isinstance(raw, str) or "\x00" in raw:
+                continue
             checks.append({"kind": "repo-path", "value": raw,
-                           "present": any((r / raw).exists() for r in SEARCH_REPOS)})
+                           "present": any(_safe_exists(r / raw) for r in SEARCH_REPOS)})
+    if isinstance(raw_paths, (list, tuple, set)):
+        for raw in raw_paths:
+            if not isinstance(raw, str) or "\x00" in raw:
+                continue
+            if raw.startswith("."):       # `../sibling/x` — resolve per candidate repo
+                checks.append({"kind": "repo-path", "value": raw,
+                               "present": any(_safe_exists(r / raw) for r in SEARCH_REPOS)})
 
-    for name in lits.get("just", []):
-        checks.append({"kind": "just-recipe", "value": name,
-                       "present": name in recipes})
+    raw_just = lits.get("just")
+    if isinstance(raw_just, (list, tuple, set)):
+        for name in raw_just:
+            if not isinstance(name, str) or "\x00" in name:
+                continue
+            checks.append({"kind": "just-recipe", "value": name,
+                           "present": name in recipes})
 
-    for name in lits.get("command", []):
-        checks.append({"kind": "command", "value": name,
-                       "present": shutil.which(name) is not None})
+    raw_cmds = lits.get("command")
+    if isinstance(raw_cmds, (list, tuple, set)):
+        for name in raw_cmds:
+            if not isinstance(name, str) or "\x00" in name:
+                continue
+            checks.append({"kind": "command", "value": name,
+                           "present": _safe_which(name)})
 
     # The verdict rests only on checks that mean one thing. A command miss is
     # ambiguous (subcommand vs binary); so is a repo-relative miss, because
@@ -327,55 +643,80 @@ PASSAGE:
 """
 
 
-def entail(claim: str, passage: str, *, model: str, timeout: int) -> dict[str, Any]:
+def entail(claim: str, passage: str, *, model: str,
+           timeout: float) -> dict[str, Any]:
+    if not isinstance(claim, str) or not isinstance(passage, str):
+        return {"entailed": None, "why": "invalid entailment input"}
+    if "\x00" in claim or "\x00" in passage:
+        return {"entailed": None, "why": "invalid claim or passage"}
+    if not _valid_model(model):
+        return {"entailed": None, "why": "invalid model name"}
+    valid_timeout = _validate_timeout(timeout)
+    if valid_timeout is None:
+        return {"entailed": None, "why": "invalid timeout"}
     prompt = ENTAIL_PROMPT % (claim, passage[:6000])
     try:
-        out = subprocess.run(["agy", "-p", prompt, "--model", model],
-                             capture_output=True, text=True, timeout=timeout,
-                             check=False)
-    except (OSError, subprocess.SubprocessError):
+        out = subprocess.run(
+            ["agy", "-p", prompt, "--model", model],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=valid_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
         return {"entailed": None, "why": "model call failed"}
-    text = out.stdout
+    if type(out.returncode) is not int or out.returncode != 0:
+        return {"entailed": None, "why": "model call failed"}
+    text = out.stdout or ""
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         return {"entailed": None, "why": "unparseable model reply"}
     try:
-        obj = json.loads(text[start:end + 1])
+        obj = _strict_json_loads(text[start:end + 1])
     except ValueError:
         return {"entailed": None, "why": "unparseable model reply"}
-    return {"entailed": obj.get("entailed"), "why": str(obj.get("why", ""))[:200]}
+    if not isinstance(obj, dict) or not isinstance(obj.get("entailed"), bool):
+        return {"entailed": None, "why": "unparseable model reply"}
+    why = _sanitize_text(obj.get("why", ""), limit=200)
+    return {"entailed": obj["entailed"], "why": why}
 
 
 # -- driver ----------------------------------------------------------------
 
 def run(facts: list[dict[str, Any]], *, do_entail: bool, model: str,
-        timeout: int) -> list[dict[str, Any]]:
+        timeout: float) -> list[dict[str, Any]]:
+    if not isinstance(facts, list) or not all(isinstance(f, dict) for f in facts):
+        raise ValueError("facts must be a list of objects")
     store = EvidenceStore()
-    index = SearchIndex(store)
-    cache: dict[str, tuple[str, str] | None] = {}
-    recipes = just_recipes()
-    results = []
-    for i, fact in enumerate(facts, 1):
-        v = ground(fact, store, index, cache)
-        v.update(probe(fact, v, recipes))
-        v["fact"] = fact.get("fact", "")
-        v["claimed_confidence"] = fact.get("confidence")
-        v["source_method"] = fact.get("source_method")
-        v["checked_utc"] = utc_today()
-        if do_entail and v["grounding"] == "grounded" and v["best_source"]:
-            passage = ""
-            for prefix in candidate_sources(fact):
-                got = cache.get(prefix)
-                if got and got[0] == v["best_source"]:
-                    passage = got[1]
-                    break
-            if passage:
-                v["entailment"] = entail(v["fact"], passage, model=model,
-                                         timeout=timeout)
-            print(f"  entailed {i}/{len(facts)}", file=sys.stderr, flush=True)
-        results.append(v)
-    store.close()
-    return results
+    try:
+        index = SearchIndex(store)
+        cache: dict[str, tuple[str, str] | None] = {}
+        recipes = just_recipes()
+        results = []
+        for i, fact in enumerate(facts, 1):
+            v = ground(fact, store, index, cache)
+            v.update(probe(fact, v, recipes))
+            v["fact"] = fact.get("fact", "")
+            v["claimed_confidence"] = fact.get("confidence")
+            v["source_method"] = fact.get("source_method")
+            v["checked_utc"] = utc_today()
+            if do_entail and v["grounding"] == "grounded" and v["best_source"]:
+                passage = ""
+                for prefix in candidate_sources(fact):
+                    got = cache.get(prefix)
+                    if got and got[0] == v["best_source"]:
+                        passage = got[1]
+                        break
+                if passage:
+                    v["entailment"] = entail(v["fact"], passage, model=model,
+                                             timeout=timeout)
+                print(f"  entailed {i}/{len(facts)}", file=sys.stderr, flush=True)
+            results.append(v)
+        return results
+    finally:
+        store.close()
 
 
 def report(results: list[dict[str, Any]]) -> None:
@@ -416,48 +757,99 @@ def report(results: list[dict[str, Any]]) -> None:
                 why.append(f"no source contains its literals "
                            f"(best match {r['match_rate']})")
             if r["machine"] == "contradicted":
-                gone = ", ".join(c["value"] for c in r["checks"] if not c["present"])
+                gone = ", ".join(
+                    _sanitize_text(c.get("value", ""))
+                    for c in r.get("checks", [])
+                    if isinstance(c, dict) and not c.get("present")
+                )
                 why.append(f"missing from this machine: {gone}")
-            print(f"    - {r['fact'][:110]}")
+            print(f"    - {_sanitize_text(r.get('fact', ''), limit=110)}")
             print(f"      {'; '.join(why)}")
-    ent = [r for r in results if r.get("entailment", {}).get("entailed") is False]
+    ent = [
+        r for r in results
+        if isinstance(r.get("entailment"), dict)
+        and r["entailment"].get("entailed") is False
+    ]
     if ent:
         print(f"\n  {len(ent)} grounded fact(s) the model says its passage "
               f"does not establish:\n")
         for r in ent[:20]:
-            print(f"    - {r['fact'][:110]}")
-            print(f"      {r['entailment']['why']}")
+            print(f"    - {_sanitize_text(r.get('fact', ''), limit=110)}")
+            print(f"      {_sanitize_text(r['entailment'].get('why', ''))}")
+
+
+def _error(message: object) -> int:
+    print(f"error: {_sanitize_text(message)}", file=sys.stderr)
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    sub = ap.add_subparsers(dest="command", required=True)
-    c = sub.add_parser("check")
-    c.add_argument("facts", help="JSON array from `mine_sessions.py distil`")
-    c.add_argument("-o", "--out", default=None, help="write full results here")
-    c.add_argument("--json", action="store_true", help="print JSON, not a report")
-    c.add_argument("--entail", action="store_true",
-                   help="also ask a model whether each passage establishes its "
-                        "claim (spends tokens)")
-    c.add_argument("--model", default=ENTAIL_MODEL)
-    c.add_argument("--timeout", type=int, default=300)
-    c.add_argument("--limit", type=int, default=None)
-    args = ap.parse_args(argv)
+    try:
+        ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
+        sub = ap.add_subparsers(dest="command", required=True)
+        c = sub.add_parser("check")
+        c.add_argument("facts", help="JSON array from `mine_sessions.py distil`")
+        c.add_argument("-o", "--out", default=None, help="write full results here")
+        c.add_argument("--json", action="store_true", help="print JSON, not a report")
+        c.add_argument("--entail", action="store_true",
+                       help="also ask a model whether each passage establishes its "
+                            "claim (spends tokens)")
+        c.add_argument("--model", default=ENTAIL_MODEL)
+        c.add_argument("--timeout", type=int, default=300)
+        c.add_argument("--limit", type=int, default=None)
+        args = ap.parse_args(argv)
 
-    facts = json.loads(Path(args.facts).read_text())
-    if args.limit:
-        facts = facts[: args.limit]
-    results = run(facts, do_entail=args.entail, model=args.model,
-                  timeout=args.timeout)
+        if args.limit is not None and args.limit <= 0:
+            return _error("--limit must be a positive integer")
+        if _validate_timeout(args.timeout) is None:
+            return _error(f"--timeout must be an integer between 1 and {int(_MAX_TIMEOUT_S)}")
+        if not _valid_model(args.model):
+            return _error("--model must be a non-empty name without leading '-' or whitespace")
 
-    if args.out:
-        Path(args.out).write_text(json.dumps(results, indent=1))
-        print(f"{len(results)} results -> {args.out}", file=sys.stderr)
-    if args.json:
-        print(json.dumps(results, indent=1))
-    else:
-        report(results)
-    return 0
+        try:
+            facts_path = _expand_path(args.facts)
+        except ValueError as exc:
+            return _error(f"invalid facts path: {exc}")
+
+        out_path: Path | None = None
+        if args.out is not None:
+            try:
+                out_path = _expand_path(args.out)
+            except ValueError as exc:
+                return _error(f"invalid output path: {exc}")
+
+        try:
+            raw_text = _read_regular_file_utf8(facts_path, max_bytes=_MAX_FACTS_BYTES)
+            facts = _strict_json_loads(raw_text)
+        except (OSError, ValueError) as exc:
+            return _error(f"cannot load facts: {exc}")
+
+        if not isinstance(facts, list) or not all(isinstance(f, dict) for f in facts):
+            return _error("facts JSON must be a list of objects")
+
+        if args.limit is not None:
+            facts = facts[: args.limit]
+        results = run(facts, do_entail=args.entail, model=args.model,
+                      timeout=args.timeout)
+
+        if out_path is not None:
+            try:
+                _write_json_atomic(out_path, results)
+            except (OSError, ValueError) as exc:
+                return _error(f"cannot write output: {exc}")
+            print(f"{len(results)} results -> {_sanitize_text(args.out)}",
+                  file=sys.stderr)
+        if args.json:
+            try:
+                rendered = json.dumps(results, indent=1, allow_nan=False)
+            except ValueError as exc:
+                return _error(f"cannot serialize results: {exc}")
+            print(rendered)
+        else:
+            report(results)
+        return 0
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
