@@ -181,6 +181,217 @@ class ProfileLeaseTests(_IsolatedProfilesFile):
             finally:
                 holder.communicate(timeout=2)
 
+    def test_rejects_non_finite_and_invalid_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            for bad_timeout in (float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)):
+                with self.subTest(timeout=bad_timeout), self.assertRaises(ValueError):
+                    lease.ProfileLease("chrome-gemini", "topic-a", "gemini", bad_timeout, state_dir=state)
+            for bad_type in (True, False, "5", None):
+                with self.subTest(timeout=bad_type), self.assertRaises(TypeError):
+                    lease.ProfileLease("chrome-gemini", "topic-a", "gemini", bad_type, state_dir=state)
+            for raw in ("nan", "inf"):
+                with self.subTest(cli_timeout=raw):
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT),
+                            "run",
+                            "--profile",
+                            "chrome-gemini",
+                            "--owner",
+                            "topic-a",
+                            "--purpose",
+                            "gemini",
+                            "--state-dir",
+                            state,
+                            "--lock-timeout",
+                            raw,
+                            "--",
+                            sys.executable,
+                            "-c",
+                            "raise SystemExit(0)",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("finite", result.stderr)
+
+    def test_read_metadata_guards_large_int_and_recursion_error(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            path = Path(state) / "meta.lock"
+            path.write_text(f'{{"pid": {"9" * 5000}}}', encoding="utf-8")
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                self.assertEqual(lease._read_metadata(fd), {})
+            finally:
+                os.close(fd)
+            path.write_text(json.dumps({"owner": "topic-a"}), encoding="utf-8")
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                with patch.object(lease.json, "loads", side_effect=RecursionError("too deep")):
+                    self.assertEqual(lease._read_metadata(fd), {})
+            finally:
+                os.close(fd)
+
+    def test_fd_closed_when_sleep_interrupted_during_contention(self) -> None:
+        real_open = lease.os.open
+        real_close = lease.os.close
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+
+        def spy_open(*args: object, **kwargs: object) -> int:
+            fd = real_open(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            tempfile.TemporaryDirectory() as state,
+            lease.ProfileLease("brave-bluehost", "topic-bluehost", "bluehost", 1, state_dir=state),
+        ):
+            with (
+                patch.object(lease.os, "open", side_effect=spy_open),
+                patch.object(lease.os, "close", side_effect=spy_close),
+                patch.object(lease.time, "sleep", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+                lease.ProfileLease("brave-bluehost", "topic-contender", "test", 1, state_dir=state),
+            ):
+                pass
+            self.assertEqual(len(opened_fds), 1)
+            self.assertEqual(closed_fds.count(opened_fds[0]), 1)
+            self.assertTrue(lease.profile_status("brave-bluehost", state_dir=state)["busy"])
+
+    def test_metadata_write_failure_unlocks_and_closes_fd(self) -> None:
+        real_open = lease.os.open
+        real_close = lease.os.close
+        real_flock = lease.fcntl.flock
+        for err in (RuntimeError("boom"), OSError("disk full")):
+            with self.subTest(error=type(err).__name__), tempfile.TemporaryDirectory() as state:
+                opened_fds: list[int] = []
+                closed_fds: list[int] = []
+                unlocked_fds: list[int] = []
+
+                def spy_open(*args: object, _opened: list[int] = opened_fds, **kwargs: object) -> int:
+                    fd = real_open(*args, **kwargs)
+                    _opened.append(fd)
+                    return fd
+
+                def spy_close(fd: int, _closed: list[int] = closed_fds) -> None:
+                    _closed.append(fd)
+                    real_close(fd)
+
+                def spy_flock(fd: int, op: int, _unlocked: list[int] = unlocked_fds) -> None:
+                    if op == lease.fcntl.LOCK_UN:
+                        _unlocked.append(fd)
+                    real_flock(fd, op)
+
+                with (
+                    patch.object(lease.os, "open", side_effect=spy_open),
+                    patch.object(lease.os, "close", side_effect=spy_close),
+                    patch.object(lease.fcntl, "flock", side_effect=spy_flock),
+                    patch.object(lease.os, "write", side_effect=err),
+                    self.assertRaises(type(err)),
+                    lease.ProfileLease("chrome-gemini", "topic-a", "gemini", 0, state_dir=state),
+                ):
+                    pass
+                self.assertEqual(len(opened_fds), 1)
+                self.assertEqual(unlocked_fds.count(opened_fds[0]), 1)
+                self.assertEqual(closed_fds.count(opened_fds[0]), 1)
+                self.assertFalse(lease.profile_status("chrome-gemini", state_dir=state)["busy"])
+                with lease.ProfileLease("chrome-gemini", "topic-b", "gemini", 0, state_dir=state):
+                    pass
+
+    def test_metadata_short_write_loops_and_zero_write_cleans_up(self) -> None:
+        real_write = lease.os.write
+        real_open = lease.os.open
+        real_close = lease.os.close
+        real_flock = lease.fcntl.flock
+        written_chunks: list[int] = []
+
+        def short_write(fd: int, data: memoryview) -> int:
+            count = real_write(fd, data[:7])
+            written_chunks.append(count)
+            return count
+
+        with tempfile.TemporaryDirectory() as state:
+            with (
+                patch.object(lease.os, "write", side_effect=short_write),
+                lease.ProfileLease("chrome-gemini", "topic-short", "gemini", 0, state_dir=state),
+            ):
+                metadata_path = Path(state) / "profiles" / "chrome-gemini.lock"
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertGreater(len(written_chunks), 1)
+            self.assertEqual(metadata["owner"], "topic-short")
+            self.assertEqual(metadata["profile"], "chrome-gemini")
+            self.assertEqual(metadata["requested_profile"], "chrome-gemini")
+            self.assertEqual(metadata["purpose"], "gemini")
+
+            opened_fds: list[int] = []
+            closed_fds: list[int] = []
+            unlocked_fds: list[int] = []
+
+            def spy_open(*args: object, **kwargs: object) -> int:
+                fd = real_open(*args, **kwargs)
+                opened_fds.append(fd)
+                return fd
+
+            def spy_close(fd: int) -> None:
+                closed_fds.append(fd)
+                real_close(fd)
+
+            def spy_flock(fd: int, op: int) -> None:
+                if op == lease.fcntl.LOCK_UN:
+                    unlocked_fds.append(fd)
+                real_flock(fd, op)
+
+            with (
+                patch.object(lease.os, "open", side_effect=spy_open),
+                patch.object(lease.os, "close", side_effect=spy_close),
+                patch.object(lease.fcntl, "flock", side_effect=spy_flock),
+                patch.object(lease.os, "write", return_value=0),
+                self.assertRaises(OSError),
+                lease.ProfileLease("chrome-gemini", "topic-zero", "gemini", 0, state_dir=state),
+            ):
+                pass
+            self.assertEqual(len(opened_fds), 1)
+            self.assertEqual(unlocked_fds.count(opened_fds[0]), 1)
+            self.assertEqual(closed_fds.count(opened_fds[0]), 1)
+            self.assertFalse(lease.profile_status("chrome-gemini", state_dir=state)["busy"])
+
+    def test_main_run_keyboard_interrupt_returns_130_and_releases_lock(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state,
+            patch.object(lease.subprocess, "run", side_effect=KeyboardInterrupt),
+        ):
+            rc = lease.main(
+                [
+                    "run",
+                    "--profile",
+                    "chrome-gemini",
+                    "--owner",
+                    "topic-ki",
+                    "--purpose",
+                    "gemini",
+                    "--state-dir",
+                    state,
+                    "--lock-timeout",
+                    "0",
+                    "--",
+                    "true",
+                ]
+            )
+            self.assertEqual(rc, 130)
+            self.assertFalse(lease.profile_status("chrome-gemini", state_dir=state)["busy"])
+            metadata_path = Path(state) / "profiles" / "chrome-gemini.lock"
+            self.assertEqual(metadata_path.read_text(encoding="utf-8"), "")
+            with lease.ProfileLease("chrome-gemini", "topic-after", "gemini", 0, state_dir=state):
+                pass
+
 
 class CanonicalProfileTests(_IsolatedProfilesFile):
     def test_alias_resolves_to_context_id(self) -> None:
@@ -202,6 +413,13 @@ class CanonicalProfileTests(_IsolatedProfilesFile):
             with self.subTest(content=content):
                 self.write_profiles(content)
                 self.assertEqual(lease.canonical_profile("hermes-gemini"), "hermes-gemini")
+
+    def test_large_int_and_recursion_error_fall_back_to_name(self) -> None:
+        self.write_profiles(f'{{"aliases": {{"hermes-gemini": {"9" * 5000}}}}}')
+        self.assertEqual(lease.canonical_profile("hermes-gemini"), "hermes-gemini")
+        self.write_profiles(ALIASES)
+        with patch.object(lease.json, "loads", side_effect=RecursionError("too deep")):
+            self.assertEqual(lease.canonical_profile("hermes-gemini"), "hermes-gemini")
 
     def test_alias_and_context_id_contend_on_one_lock(self) -> None:
         self.write_profiles(ALIASES)
