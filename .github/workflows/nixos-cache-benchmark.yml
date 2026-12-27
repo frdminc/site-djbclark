@@ -1,0 +1,798 @@
+# Standalone, opt-in cold-vs-warm benchmark for GitHub-native Nix store caching.
+# Benchmarks nixos-cfengine-build.yml's build target (`./nixos#cfengine-tendcf` by default,
+# or `./nixos#nixosConfigurations.vps-hub.config.system.build.toplevel`) without touching
+# existing CI workflows, nixos/flake.lock, or any external cache service or secret.
+#
+# Usage protocol and results template: frdminc/site-djbclark#384.
+#
+# Pinned action SHAs verified via GitHub API on 2026-12-19:
+# - actions/checkout@v7.0.1: 3d3c42e5aac5ba805825da76410c181273ba90b1
+# - cachix/install-nix-action@v31 (installs Nix 2.35.6; matches nixos-cfengine-build.yml):
+#     3dc140bfc76c49fbd4dd958429132e3746bcb086
+#     (v32.1.1 / f0447bf06aa65bf41cbcb8dc59be1676534b620c installs Nix 2.36.1 with built-in
+#     install_sha256 verification and is intentionally NOT mixed into this benchmark.)
+# - nix-community/cache-nix-action@v7.0.2: 7df957e333c1e5da7721f60227dbba6d06080569
+# - DeterminateSystems/magic-nix-cache-action@v15: 84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
+#
+# Note on build command parity:
+# - `--out-link "$RUNNER_TEMP/bench-result"` replaces `--no-link` so an optional
+#   `gc-max-store-size-linux` run cannot garbage-collect the just-built output before saving.
+# - `--print-build-logs` is also passed for `vps-hub-toplevel` to capture build vs fetch counts.
+
+---
+name: NixOS cache benchmark
+
+"on":
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "baseline (no cache), cold (save only on default branch), or warm (restore only)"
+        required: true
+        type: choice
+        default: baseline
+        options:
+          - baseline
+          - cold
+          - warm
+      candidate:
+        description: "GitHub-native Nix store cache candidate (ignored when mode=baseline)"
+        required: true
+        type: choice
+        default: cache-nix-action
+        options:
+          - cache-nix-action
+          - magic-nix-cache-action
+      target:
+        description: "Build target from nixos-cfengine-build.yml"
+        required: true
+        type: choice
+        default: cfengine-tendcf
+        options:
+          - cfengine-tendcf
+          - vps-hub-toplevel
+      run_tag:
+        description: "Series identifier pairing one cold run and one warm run ([A-Za-z0-9][A-Za-z0-9_-]{0,47})"
+        required: true
+        type: string
+        default: series1
+      gc_max_store_size:
+        description: "Optional cache-nix-action gc-max-store-size-linux cap (e.g. 2G, 4G); empty disables GC"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: nixos-cache-benchmark-${{ inputs.candidate }}-${{ inputs.target }}-${{ inputs.run_tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    name: Benchmark baseline (${{ inputs.target }}, ${{ inputs.run_tag }})
+    if: inputs.mode == 'baseline'
+    runs-on: ubuntu-26.04
+    cache-mode: none
+    timeout-minutes: 90
+    steps:
+      - name: Start timer and validate inputs
+        id: init
+        env:
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RUN_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]]; then
+            echo "::error::Invalid run_tag: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+            exit 1
+          fi
+          if [[ -n "$GC_MAX" && ! "$GC_MAX" =~ ^[0-9]+[KMG]?$ ]]; then
+            echo "::error::Invalid gc_max_store_size: must match ^[0-9]+[KMG]?$ or be empty"
+            exit 1
+          fi
+          if [[ "$BENCH_TARGET" != "cfengine-tendcf" && "$BENCH_TARGET" != "vps-hub-toplevel" ]]; then
+            echo "::error::Unsupported target: $BENCH_TARGET"
+            exit 1
+          fi
+          echo "job_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record fixed inputs and lockfile hash
+        id: meta
+        env:
+          BENCH_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          lock_sha=$(sha256sum nixos/flake.lock | awk '{print $1}')
+          pkg_sha=$(sha256sum nixos/pkgs/cfengine-tendcf.nix | awk '{print $1}')
+          if [ "$BENCH_TARGET" = "cfengine-tendcf" ]; then
+            installable="./nixos#cfengine-tendcf"
+          else
+            installable="./nixos#nixosConfigurations.vps-hub.config.system.build.toplevel"
+          fi
+          {
+            echo "lock_sha=$lock_sha"
+            echo "pkg_sha=$pkg_sha"
+            echo "git_sha=$(git rev-parse HEAD)"
+            echo "installable=$installable"
+            echo "install_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix (pinned 2.35.6)
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+
+      - name: Verify Nix version and pre-build store size
+        id: pre
+        env:
+          INSTALL_START: ${{ steps.meta.outputs.install_start }}
+        run: |
+          set -euo pipefail
+          install_end=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          nix_ver=$(nix --version)
+          echo "$nix_ver"
+          case "$nix_ver" in
+            *2.35.6*) ;;
+            *)
+              echo "::error::Expected Nix 2.35.6 for benchmark parity, got: $nix_ver"
+              exit 1
+              ;;
+          esac
+          store_kb=$(du -sk /nix/store | awk '{print $1}')
+          {
+            echo "install_nix_s=$(python3 -c "print(f'{float(${install_end}) - float(${INSTALL_START}):.3f}')")"
+            echo "nix_version=$nix_ver"
+            echo "store_kb_before=$store_kb"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build target (no cache)
+        id: build
+        env:
+          INSTALLABLE: ${{ steps.meta.outputs.installable }}
+        run: |
+          set -euo pipefail
+          t0=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          nix build --print-build-logs --out-link "$RUNNER_TEMP/bench-result" "$INSTALLABLE" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          t1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          build_s=$(python3 -c "print(f'{float(${t1}) - float(${t0}):.3f}')")
+          echo "build_s=$build_s" >> "$GITHUB_OUTPUT"
+
+      - name: Write benchmark summary
+        if: always()
+        env:
+          MODE: baseline
+          CANDIDATE: none
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+          JOB_START: ${{ steps.init.outputs.job_start }}
+          INSTALL_NIX_S: ${{ steps.pre.outputs.install_nix_s }}
+          NIX_VERSION: ${{ steps.pre.outputs.nix_version }}
+          LOCK_SHA: ${{ steps.meta.outputs.lock_sha }}
+          PKG_SHA: ${{ steps.meta.outputs.pkg_sha }}
+          GIT_SHA: ${{ steps.meta.outputs.git_sha }}
+          INSTALLABLE: ${{ steps.meta.outputs.installable }}
+          BUILD_S: ${{ steps.build.outputs.build_s }}
+          STORE_KB_BEFORE: ${{ steps.pre.outputs.store_kb_before }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          now=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          if [ -n "$JOB_START" ]; then
+            TOTAL_S=$(python3 -c "print(f'{float(${now}) - float(${JOB_START}):.3f}')")
+          else
+            TOTAL_S="N/A"
+          fi
+          STORE_KB_AFTER=$(du -sk /nix/store 2>/dev/null | awk '{print $1}' || echo "0")
+          STORE_PATHS_AFTER=$( (nix path-info --all 2>/dev/null || true) | wc -l | tr -d ' ' )
+          export TOTAL_S STORE_KB_AFTER STORE_PATHS_AFTER
+          python3 - <<'PYCODE'
+          import json, os, re
+          from pathlib import Path
+
+          log_path = Path(os.environ["RUNNER_TEMP"]) / "build.log"
+          log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+          drvs_built = (
+              sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
+              + len(re.findall(r"this derivation will be built:", log_text))
+          )
+          paths_fetched = (
+              sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+              + len(re.findall(r"this path will be fetched", log_text))
+          )
+          fetch_local = len(re.findall(r"copying path '.*' from 'http://127\.0\.0\.1:37515'", log_text))
+          fetch_upstream = len(re.findall(r"copying path '.*' from 'https://cache\.nixos\.org'", log_text))
+
+          row = {
+              "mode": os.environ["MODE"],
+              "candidate": os.environ["CANDIDATE"],
+              "target": os.environ["BENCH_TARGET"],
+              "run_tag": os.environ["RUN_TAG"],
+              "gc_max_store_size": os.environ["GC_MAX"] or "none",
+              "runner_image": os.environ.get("ImageOS", "unknown") + "-" + os.environ.get("ImageVersion", "unknown"),
+              "nix_version": os.environ["NIX_VERSION"],
+              "git_sha": os.environ["GIT_SHA"],
+              "flake_lock_sha256": os.environ["LOCK_SHA"],
+              "cfengine_nix_sha256": os.environ["PKG_SHA"],
+              "installable": os.environ["INSTALLABLE"],
+              "cache_key": "N/A",
+              "cache_hit_primary": "N/A",
+              "cache_hit": "N/A",
+              "restored_key": "",
+              "install_nix_s": os.environ["INSTALL_NIX_S"],
+              "restore_s": "0.000",
+              "build_s": os.environ["BUILD_S"] or "N/A",
+              "save_s": "0.000",
+              "total_s_in_job": os.environ["TOTAL_S"],
+              "store_kib_before": os.environ["STORE_KB_BEFORE"],
+              "store_kib_after": os.environ["STORE_KB_AFTER"],
+              "store_paths_after": os.environ["STORE_PATHS_AFTER"],
+              "derivations_planned_to_build": drvs_built,
+              "paths_planned_to_fetch": paths_fetched,
+              "copied_from_local_daemon": fetch_local,
+              "copied_from_cache_nixos_org": fetch_upstream,
+              "build_outcome": os.environ["BUILD_OUTCOME"],
+          }
+          print("BENCHMARK_JSON=" + json.dumps(row, sort_keys=True))
+          lines = [
+              "### NixOS cache benchmark result",
+              "",
+              "| Field | Value |",
+              "| --- | --- |",
+          ] + [f"| `{k}` | `{v}` |" for k, v in row.items()]
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary.write_text(summary.read_text() + "\n".join(lines) + "\n" if summary.exists() else "\n".join(lines) + "\n")
+          PYCODE
+
+  cold:
+    name: Benchmark cold save (${{ inputs.candidate }}, ${{ inputs.target }}, ${{ inputs.run_tag }})
+    if: inputs.mode == 'cold'
+    runs-on: ubuntu-26.04
+    # Keep write (not write-only): neither cache-nix-action@v7.0.2 nor
+    # magic-nix-cache-action@v15 reads ACTIONS_CACHE_MODE, and magic-nix-cache's
+    # get_narinfo propagates get_file_url errors via `?`.
+    cache-mode: write
+    timeout-minutes: 90
+    steps:
+      - name: Enforce trusted-save branch policy and validate inputs
+        id: init
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Trusted-save policy: mode=cold may only run on refs/heads/$DEFAULT_BRANCH, got $GITHUB_REF."
+            exit 1
+          fi
+          if [[ ! "$RUN_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]]; then
+            echo "::error::Invalid run_tag: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+            exit 1
+          fi
+          if [[ -n "$GC_MAX" && ! "$GC_MAX" =~ ^[0-9]+[KMG]?$ ]]; then
+            echo "::error::Invalid gc_max_store_size: must match ^[0-9]+[KMG]?$ or be empty"
+            exit 1
+          fi
+          if [[ "$BENCH_TARGET" != "cfengine-tendcf" && "$BENCH_TARGET" != "vps-hub-toplevel" ]]; then
+            echo "::error::Unsupported target: $BENCH_TARGET"
+            exit 1
+          fi
+          echo "job_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record fixed inputs, lockfile hash, and cache key
+        id: meta
+        env:
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+        run: |
+          set -euo pipefail
+          lock_sha=$(sha256sum nixos/flake.lock | awk '{print $1}')
+          pkg_sha=$(sha256sum nixos/pkgs/cfengine-tendcf.nix | awk '{print $1}')
+          gc_label=${GC_MAX:-none}
+          cache_key="nix-bench-v1-ubuntu-26.04-nix-2.35.6-${BENCH_TARGET}-${lock_sha}-gc-${gc_label}-${RUN_TAG}"
+          if [ "$BENCH_TARGET" = "cfengine-tendcf" ]; then
+            installable="./nixos#cfengine-tendcf"
+          else
+            installable="./nixos#nixosConfigurations.vps-hub.config.system.build.toplevel"
+          fi
+          {
+            echo "lock_sha=$lock_sha"
+            echo "pkg_sha=$pkg_sha"
+            echo "git_sha=$(git rev-parse HEAD)"
+            echo "cache_key=$cache_key"
+            echo "installable=$installable"
+            echo "install_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix (pinned 2.35.6)
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+
+      - name: Verify Nix version and pre-build store size
+        id: pre
+        env:
+          INSTALL_START: ${{ steps.meta.outputs.install_start }}
+        run: |
+          set -euo pipefail
+          install_end=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          nix_ver=$(nix --version)
+          echo "$nix_ver"
+          case "$nix_ver" in
+            *2.35.6*) ;;
+            *)
+              echo "::error::Expected Nix 2.35.6 for benchmark parity, got: $nix_ver"
+              exit 1
+              ;;
+          esac
+          store_kb=$(du -sk /nix/store | awk '{print $1}')
+          {
+            echo "install_nix_s=$(python3 -c "print(f'{float(${install_end}) - float(${INSTALL_START}):.3f}')")"
+            echo "nix_version=$nix_ver"
+            echo "store_kb_before=$store_kb"
+            echo "mnc_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Start Magic Nix Cache (GitHub Actions cache only, no FlakeHub, no telemetry)
+        if: inputs.candidate == 'magic-nix-cache-action'
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-gha-cache: true
+          use-flakehub: false
+          diagnostic-endpoint: ""
+          upstream-cache: https://cache.nixos.org
+          diff-store: true
+
+      - name: Verify Magic Nix Cache daemon readiness
+        id: mnc_ready
+        if: inputs.candidate == 'magic-nix-cache-action'
+        env:
+          MNC_START: ${{ steps.pre.outputs.mnc_start }}
+        run: |
+          set -euo pipefail
+          t1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          echo "mnc_startup_s=$(python3 -c "print(f'{float(${t1}) - float(${MNC_START}):.3f}')")" >> "$GITHUB_OUTPUT"
+          curl -fsS http://127.0.0.1:37515/nix-cache-info || echo "::warning::Magic Nix Cache daemon info endpoint did not respond"
+
+      - name: Build target (cold)
+        id: build
+        env:
+          INSTALLABLE: ${{ steps.meta.outputs.installable }}
+        run: |
+          set -euo pipefail
+          t0=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          nix build --print-build-logs --out-link "$RUNNER_TEMP/bench-result" "$INSTALLABLE" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          t1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          echo "build_s=$(python3 -c "print(f'{float(${t1}) - float(${t0}):.3f}')")" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether cache-nix-action primary key already exists (lookup only)
+        id: save_lookup
+        if: >-
+          inputs.candidate == 'cache-nix-action'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: ${{ steps.meta.outputs.cache_key }}
+          nix: "true"
+          save: "false"
+          lookup-only: "true"
+
+      - name: Capture pre-save store metrics and start save timer
+        id: presave
+        run: |
+          set -euo pipefail
+          store_kb_after=$(du -sk /nix/store 2>/dev/null | awk '{print $1}' || echo "0")
+          store_paths_after=$( (nix path-info --all 2>/dev/null || true) | wc -l | tr -d ' ' )
+          {
+            echo "store_kb_after=$store_kb_after"
+            echo "store_paths_after=$store_paths_after"
+            echo "save_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Save Nix store with cache-nix-action
+        id: save
+        if: >-
+          inputs.candidate == 'cache-nix-action'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: ${{ steps.meta.outputs.cache_key }}
+          nix: "true"
+          save: "true"
+          gc-max-store-size-linux: ${{ inputs.gc_max_store_size }}
+          purge: "false"
+
+      - name: Write benchmark summary
+        if: always()
+        env:
+          MODE: cold
+          CANDIDATE: ${{ inputs.candidate }}
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+          JOB_START: ${{ steps.init.outputs.job_start }}
+          INSTALL_NIX_S: ${{ steps.pre.outputs.install_nix_s }}
+          MNC_STARTUP_S: ${{ steps.mnc_ready.outputs.mnc_startup_s }}
+          SAVE_START: ${{ steps.presave.outputs.save_start }}
+          NIX_VERSION: ${{ steps.pre.outputs.nix_version }}
+          LOCK_SHA: ${{ steps.meta.outputs.lock_sha }}
+          PKG_SHA: ${{ steps.meta.outputs.pkg_sha }}
+          GIT_SHA: ${{ steps.meta.outputs.git_sha }}
+          CACHE_KEY: ${{ steps.meta.outputs.cache_key }}
+          INSTALLABLE: ${{ steps.meta.outputs.installable }}
+          BUILD_S: ${{ steps.build.outputs.build_s }}
+          STORE_KB_BEFORE: ${{ steps.pre.outputs.store_kb_before }}
+          STORE_KB_AFTER: ${{ steps.presave.outputs.store_kb_after }}
+          STORE_PATHS_AFTER: ${{ steps.presave.outputs.store_paths_after }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          SAVE_LOOKUP_OUTCOME: ${{ steps.save_lookup.outcome }}
+          SAVE_LOOKUP_HIT_PRIMARY: ${{ steps.save_lookup.outputs.hit-primary-key }}
+          SAVE_LOOKUP_HIT_ANY: ${{ steps.save_lookup.outputs.hit }}
+          SAVE_OUTCOME: ${{ steps.save.outcome }}
+        run: |
+          set -euo pipefail
+          now=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          if [ -n "$JOB_START" ]; then
+            TOTAL_S=$(python3 -c "print(f'{float(${now}) - float(${JOB_START}):.3f}')")
+          else
+            TOTAL_S="N/A"
+          fi
+          if [ "$CANDIDATE" = "cache-nix-action" ]; then
+            if [ -n "$SAVE_START" ]; then
+              SAVE_S=$(python3 -c "print(f'{float(${now}) - float(${SAVE_START}):.3f}')")
+            else
+              SAVE_S="N/A"
+            fi
+          else
+            SAVE_S="SEE_POST_STEP_TIMESTAMP"
+          fi
+          export TOTAL_S SAVE_S
+          python3 - <<'PYCODE'
+          import json, os, re
+          from pathlib import Path
+
+          log_path = Path(os.environ["RUNNER_TEMP"]) / "build.log"
+          log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+          drvs_built = (
+              sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
+              + len(re.findall(r"this derivation will be built:", log_text))
+          )
+          paths_fetched = (
+              sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+              + len(re.findall(r"this path will be fetched", log_text))
+          )
+          fetch_local = len(re.findall(r"copying path '.*' from 'http://127\.0\.0\.1:37515'", log_text))
+          fetch_upstream = len(re.findall(r"copying path '.*' from 'https://cache\.nixos\.org'", log_text))
+
+          candidate = os.environ["CANDIDATE"]
+          if candidate == "cache-nix-action":
+              lookup_outcome = os.environ["SAVE_LOOKUP_OUTCOME"]
+              lookup_primary = os.environ["SAVE_LOOKUP_HIT_PRIMARY"]
+              lookup_any = os.environ["SAVE_LOOKUP_HIT_ANY"]
+              if lookup_outcome == "success" and lookup_primary in ("true", "false"):
+                  hit_primary = lookup_primary
+                  hit_any = lookup_any if lookup_any in ("true", "false") else hit_primary
+              else:
+                  hit_primary = "unknown"
+                  hit_any = "unknown"
+          else:
+              hit_primary = "true" if fetch_local > 0 else "unknown"
+              hit_any = hit_primary
+
+          row = {
+              "mode": os.environ["MODE"],
+              "candidate": candidate,
+              "target": os.environ["BENCH_TARGET"],
+              "run_tag": os.environ["RUN_TAG"],
+              "gc_max_store_size": os.environ["GC_MAX"] or "none",
+              "runner_image": os.environ.get("ImageOS", "unknown") + "-" + os.environ.get("ImageVersion", "unknown"),
+              "nix_version": os.environ["NIX_VERSION"],
+              "git_sha": os.environ["GIT_SHA"],
+              "flake_lock_sha256": os.environ["LOCK_SHA"],
+              "cfengine_nix_sha256": os.environ["PKG_SHA"],
+              "installable": os.environ["INSTALLABLE"],
+              "cache_key": os.environ["CACHE_KEY"] if candidate == "cache-nix-action" else "magic-nix-cache-managed",
+              "cache_hit_primary": hit_primary,
+              "cache_hit": hit_any,
+              "restored_key": "",
+              "install_nix_s": os.environ["INSTALL_NIX_S"],
+              "restore_s": os.environ["MNC_STARTUP_S"] if candidate == "magic-nix-cache-action" else "0.000",
+              "build_s": os.environ["BUILD_S"] or "N/A",
+              "save_s": os.environ["SAVE_S"],
+              "total_s_in_job": os.environ["TOTAL_S"],
+              "store_kib_before": os.environ["STORE_KB_BEFORE"],
+              "store_kib_after": os.environ["STORE_KB_AFTER"],
+              "store_paths_after": os.environ["STORE_PATHS_AFTER"],
+              "derivations_planned_to_build": drvs_built,
+              "paths_planned_to_fetch": paths_fetched,
+              "copied_from_local_daemon": fetch_local,
+              "copied_from_cache_nixos_org": fetch_upstream,
+              "build_outcome": os.environ["BUILD_OUTCOME"],
+              "save_outcome": os.environ["SAVE_OUTCOME"],
+          }
+          print("BENCHMARK_JSON=" + json.dumps(row, sort_keys=True))
+          lines = [
+              "### NixOS cache benchmark result",
+              "",
+              "| Field | Value |",
+              "| --- | --- |",
+          ] + [f"| `{k}` | `{v}` |" for k, v in row.items()]
+          if candidate == "cache-nix-action":
+              if hit_primary == "true":
+                  lines.append("")
+                  lines.append("> Warning: `cache-nix-action` pre-save lookup matched an existing `primary-key` for this `run_tag`; `save` skips GC and upload on a primary-key hit. Re-run with a unique `run_tag` for a true cold measurement.")
+              elif hit_primary == "false":
+                  lines.append("")
+                  lines.append("> Note: `cache-nix-action/save@v7.0.2` emits no hit output, so `cache_hit_primary` reflects the pre-save `lookup-only` check. Confirm `Saved the new cache.` in the save step log (and no `Failed to restore:` warning in the lookup step, which `restore@v7.0.2` reports as `false`).")
+              else:
+                  lines.append("")
+                  lines.append("> Note: `cache-nix-action/save@v7.0.2` emits no hit output and the pre-save `lookup-only` check did not report a hit/miss result, so `cache_hit_primary` is `unknown`.")
+          if candidate == "magic-nix-cache-action":
+              lines.append("")
+              lines.append("> Note: `magic-nix-cache-action` uploads in its `Post` step after this summary runs, and `cache_hit*` is `unknown` unless local daemon copies were logged. Record exact `save_s`, daemon hit stats, and full job wall time from `gh run view <run-id> --json jobs`.")
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary.write_text(summary.read_text() + "\n".join(lines) + "\n" if summary.exists() else "\n".join(lines) + "\n")
+          if candidate == "cache-nix-action" and hit_primary == "true":
+              print(f"::warning::Cold cache-nix-action run matched an existing primary-key for run_tag={os.environ['RUN_TAG']}; save skips GC and upload on a primary-key hit. Re-run with a unique run_tag for a true cold measurement.")
+          if candidate == "magic-nix-cache-action" and fetch_local > 0:
+              print(f"::warning::Cold magic-nix-cache-action run copied {fetch_local} path(s) from http://127.0.0.1:37515; existing GHA cache entries contaminated this cold measurement.")
+          PYCODE
+
+  warm:
+    name: Benchmark warm restore (${{ inputs.candidate }}, ${{ inputs.target }}, ${{ inputs.run_tag }})
+    if: inputs.mode == 'warm'
+    runs-on: ubuntu-26.04
+    cache-mode: read
+    timeout-minutes: 90
+    steps:
+      - name: Start timer and validate inputs
+        id: init
+        env:
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RUN_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]]; then
+            echo "::error::Invalid run_tag: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+            exit 1
+          fi
+          if [[ -n "$GC_MAX" && ! "$GC_MAX" =~ ^[0-9]+[KMG]?$ ]]; then
+            echo "::error::Invalid gc_max_store_size: must match ^[0-9]+[KMG]?$ or be empty"
+            exit 1
+          fi
+          if [[ "$BENCH_TARGET" != "cfengine-tendcf" && "$BENCH_TARGET" != "vps-hub-toplevel" ]]; then
+            echo "::error::Unsupported target: $BENCH_TARGET"
+            exit 1
+          fi
+          echo "job_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record fixed inputs, lockfile hash, and cache key
+        id: meta
+        env:
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+        run: |
+          set -euo pipefail
+          lock_sha=$(sha256sum nixos/flake.lock | awk '{print $1}')
+          pkg_sha=$(sha256sum nixos/pkgs/cfengine-tendcf.nix | awk '{print $1}')
+          gc_label=${GC_MAX:-none}
+          cache_key="nix-bench-v1-ubuntu-26.04-nix-2.35.6-${BENCH_TARGET}-${lock_sha}-gc-${gc_label}-${RUN_TAG}"
+          if [ "$BENCH_TARGET" = "cfengine-tendcf" ]; then
+            installable="./nixos#cfengine-tendcf"
+          else
+            installable="./nixos#nixosConfigurations.vps-hub.config.system.build.toplevel"
+          fi
+          {
+            echo "lock_sha=$lock_sha"
+            echo "pkg_sha=$pkg_sha"
+            echo "git_sha=$(git rev-parse HEAD)"
+            echo "cache_key=$cache_key"
+            echo "installable=$installable"
+            echo "install_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix (pinned 2.35.6)
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+
+      - name: Verify Nix version and start restore timer
+        id: pre
+        env:
+          INSTALL_START: ${{ steps.meta.outputs.install_start }}
+        run: |
+          set -euo pipefail
+          install_end=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          nix_ver=$(nix --version)
+          echo "$nix_ver"
+          case "$nix_ver" in
+            *2.35.6*) ;;
+            *)
+              echo "::error::Expected Nix 2.35.6 for benchmark parity, got: $nix_ver"
+              exit 1
+              ;;
+          esac
+          store_kb=$(du -sk /nix/store | awk '{print $1}')
+          {
+            echo "install_nix_s=$(python3 -c "print(f'{float(${install_end}) - float(${INSTALL_START}):.3f}')")"
+            echo "nix_version=$nix_ver"
+            echo "store_kb_before=$store_kb"
+            echo "restore_start=$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Nix store with cache-nix-action (exact primary key, restore only)
+        id: restore
+        if: inputs.candidate == 'cache-nix-action'
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: ${{ steps.meta.outputs.cache_key }}
+          nix: "true"
+          save: "false"
+
+      - name: Start Magic Nix Cache (restore-only via job cache-mode=read, no FlakeHub, no telemetry)
+        if: inputs.candidate == 'magic-nix-cache-action'
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-gha-cache: true
+          use-flakehub: false
+          diagnostic-endpoint: ""
+          upstream-cache: https://cache.nixos.org
+          diff-store: true
+
+      - name: Record restore / startup duration and verify cache state
+        id: postrestore
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          RESTORE_START: ${{ steps.pre.outputs.restore_start }}
+        run: |
+          set -euo pipefail
+          t1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          echo "restore_s=$(python3 -c "print(f'{float(${t1}) - float(${RESTORE_START}):.3f}')")" >> "$GITHUB_OUTPUT"
+          if [ "$CANDIDATE" = "magic-nix-cache-action" ]; then
+            curl -fsS http://127.0.0.1:37515/nix-cache-info || echo "::warning::Magic Nix Cache daemon info endpoint did not respond"
+          fi
+          echo "store_kb_after_restore=$(du -sk /nix/store | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Build target (warm)
+        id: build
+        env:
+          INSTALLABLE: ${{ steps.meta.outputs.installable }}
+        run: |
+          set -euo pipefail
+          t0=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          nix build --print-build-logs --out-link "$RUNNER_TEMP/bench-result" "$INSTALLABLE" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          t1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          echo "build_s=$(python3 -c "print(f'{float(${t1}) - float(${t0}):.3f}')")" >> "$GITHUB_OUTPUT"
+
+      - name: Write benchmark summary and assert cache hit
+        if: always()
+        env:
+          MODE: warm
+          CANDIDATE: ${{ inputs.candidate }}
+          BENCH_TARGET: ${{ inputs.target }}
+          RUN_TAG: ${{ inputs.run_tag }}
+          GC_MAX: ${{ inputs.gc_max_store_size }}
+          JOB_START: ${{ steps.init.outputs.job_start }}
+          INSTALL_NIX_S: ${{ steps.pre.outputs.install_nix_s }}
+          RESTORE_S: ${{ steps.postrestore.outputs.restore_s }}
+          NIX_VERSION: ${{ steps.pre.outputs.nix_version }}
+          LOCK_SHA: ${{ steps.meta.outputs.lock_sha }}
+          PKG_SHA: ${{ steps.meta.outputs.pkg_sha }}
+          GIT_SHA: ${{ steps.meta.outputs.git_sha }}
+          CACHE_KEY: ${{ steps.meta.outputs.cache_key }}
+          INSTALLABLE: ${{ steps.meta.outputs.installable }}
+          HIT_PRIMARY: ${{ steps.restore.outputs.hit-primary-key }}
+          HIT_ANY: ${{ steps.restore.outputs.hit }}
+          RESTORED_KEY: ${{ steps.restore.outputs.restored-key }}
+          BUILD_S: ${{ steps.build.outputs.build_s }}
+          STORE_KB_BEFORE: ${{ steps.pre.outputs.store_kb_before }}
+          STORE_KB_AFTER_RESTORE: ${{ steps.postrestore.outputs.store_kb_after_restore }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          now=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          if [ -n "$JOB_START" ]; then
+            TOTAL_S=$(python3 -c "print(f'{float(${now}) - float(${JOB_START}):.3f}')")
+          else
+            TOTAL_S="N/A"
+          fi
+          STORE_KB_AFTER=$(du -sk /nix/store 2>/dev/null | awk '{print $1}' || echo "0")
+          STORE_PATHS_AFTER=$( (nix path-info --all 2>/dev/null || true) | wc -l | tr -d ' ' )
+          export TOTAL_S STORE_KB_AFTER STORE_PATHS_AFTER
+          python3 - <<'PYCODE'
+          import json, os, re, sys
+          from pathlib import Path
+
+          log_path = Path(os.environ["RUNNER_TEMP"]) / "build.log"
+          log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+          drvs_built = (
+              sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
+              + len(re.findall(r"this derivation will be built:", log_text))
+          )
+          paths_fetched = (
+              sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+              + len(re.findall(r"this path will be fetched", log_text))
+          )
+          fetch_local = len(re.findall(r"copying path '.*' from 'http://127\.0\.0\.1:37515'", log_text))
+          fetch_upstream = len(re.findall(r"copying path '.*' from 'https://cache\.nixos\.org'", log_text))
+
+          candidate = os.environ["CANDIDATE"]
+          hit_primary = os.environ["HIT_PRIMARY"] if candidate == "cache-nix-action" else ("true" if fetch_local > 0 else "false")
+          hit_any = os.environ["HIT_ANY"] if candidate == "cache-nix-action" else hit_primary
+          row = {
+              "mode": os.environ["MODE"],
+              "candidate": candidate,
+              "target": os.environ["BENCH_TARGET"],
+              "run_tag": os.environ["RUN_TAG"],
+              "gc_max_store_size": os.environ["GC_MAX"] or "none",
+              "runner_image": os.environ.get("ImageOS", "unknown") + "-" + os.environ.get("ImageVersion", "unknown"),
+              "nix_version": os.environ["NIX_VERSION"],
+              "git_sha": os.environ["GIT_SHA"],
+              "flake_lock_sha256": os.environ["LOCK_SHA"],
+              "cfengine_nix_sha256": os.environ["PKG_SHA"],
+              "installable": os.environ["INSTALLABLE"],
+              "cache_key": os.environ["CACHE_KEY"] if candidate == "cache-nix-action" else "magic-nix-cache-managed",
+              "cache_hit_primary": hit_primary,
+              "cache_hit": hit_any,
+              "restored_key": os.environ["RESTORED_KEY"],
+              "install_nix_s": os.environ["INSTALL_NIX_S"],
+              "restore_s": os.environ["RESTORE_S"],
+              "build_s": os.environ["BUILD_S"] or "N/A",
+              "save_s": "0.000",
+              "total_s_in_job": os.environ["TOTAL_S"],
+              "store_kib_before": os.environ["STORE_KB_BEFORE"],
+              "store_kib_after_restore": os.environ["STORE_KB_AFTER_RESTORE"],
+              "store_kib_after": os.environ["STORE_KB_AFTER"],
+              "store_paths_after": os.environ["STORE_PATHS_AFTER"],
+              "derivations_planned_to_build": drvs_built,
+              "paths_planned_to_fetch": paths_fetched,
+              "copied_from_local_daemon": fetch_local,
+              "copied_from_cache_nixos_org": fetch_upstream,
+              "build_outcome": os.environ["BUILD_OUTCOME"],
+          }
+          print("BENCHMARK_JSON=" + json.dumps(row, sort_keys=True))
+          lines = [
+              "### NixOS cache benchmark result",
+              "",
+              "| Field | Value |",
+              "| --- | --- |",
+          ] + [f"| `{k}` | `{v}` |" for k, v in row.items()]
+          if candidate == "magic-nix-cache-action":
+              lines.append("")
+              lines.append("> Note: `magic-nix-cache-action` restores lazily over `http://127.0.0.1:37515`, so `restore_s` is daemon startup time. Check the Post step log for daemon hit stats and expected read-only upload warning under `cache-mode: read`.")
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary.write_text(summary.read_text() + "\n".join(lines) + "\n" if summary.exists() else "\n".join(lines) + "\n")
+          if candidate == "cache-nix-action" and hit_primary != "true":
+              print("::error::Warm benchmark expected exact primary-key cache hit, got hit-primary-key=" + repr(hit_primary))
+              sys.exit(1)
+          if candidate == "magic-nix-cache-action" and fetch_local == 0:
+              print("::warning::Warm magic-nix-cache-action run logged zero copies from http://127.0.0.1:37515; verify daemon Post step hit stats before counting as warm.")
+          PYCODE
