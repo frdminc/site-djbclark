@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import math
 import os
 import subprocess
 import sys
@@ -52,7 +53,7 @@ def get_default_lock_path() -> Path:
     return Path(xdg_state) / "site-djbclark" / "brew.lock"
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--lock-file",
@@ -75,10 +76,25 @@ def parse_args() -> argparse.Namespace:
         nargs=argparse.REMAINDER,
         help="command to run under the lock (use -- before command)",
     )
-    return p.parse_args()
+    return p.parse_args(argv)
+
+
+def _validate_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"timeout must be a real number or None, got {type(timeout).__name__}")
+    try:
+        val = float(timeout)
+    except OverflowError as exc:
+        raise ValueError(f"timeout out of range: {timeout!r}") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"timeout must be finite and non-negative, got {timeout!r}")
+    return 0.0 if val == 0.0 else val
 
 
 def acquire(lock_fd: int, lock_path: Path, *, nonblock: bool, timeout: float | None) -> None:
+    timeout = _validate_timeout(timeout)
     if nonblock:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -124,8 +140,8 @@ def acquire(lock_fd: int, lock_path: Path, *, nonblock: bool, timeout: float | N
             time.sleep(0.1)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -135,10 +151,19 @@ def main() -> int:
     if args.nonblock and args.timeout is not None:
         print("brew_flock: --nonblock and --timeout are mutually exclusive", file=sys.stderr)
         return 2
+    try:
+        timeout = _validate_timeout(args.timeout)
+    except (TypeError, ValueError) as exc:
+        print(f"brew_flock: invalid --timeout: {exc}", file=sys.stderr)
+        return 2
 
     lock_path = Path(args.lock_file).expanduser() if args.lock_file else get_default_lock_path()
     lock_dir = lock_path.parent
-    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"brew_flock: error creating lock directory {lock_dir}: {exc}", file=sys.stderr)
+        return 1
     try:
         os.chmod(lock_dir, 0o700)
     except OSError:
@@ -154,8 +179,14 @@ def main() -> int:
         print(f"brew_flock: error opening lock file {lock_path}: {exc}", file=sys.stderr)
         return 1
 
+    acquired = False
     try:
-        acquire(lock_fd, lock_path, nonblock=args.nonblock, timeout=args.timeout)
+        try:
+            acquire(lock_fd, lock_path, nonblock=args.nonblock, timeout=timeout)
+        except OSError as exc:
+            print(f"brew_flock: error acquiring lock {lock_path}: {exc}", file=sys.stderr)
+            return 1
+        acquired = True
         # Record holder for debugging (best-effort).
         try:
             os.ftruncate(lock_fd, 0)
@@ -171,14 +202,27 @@ def main() -> int:
         except FileNotFoundError:
             print(f"brew_flock: command not found: {cmd[0]}", file=sys.stderr)
             return 127
+        except OSError as exc:
+            print(f"brew_flock: error executing {cmd[0]}: {exc}", file=sys.stderr)
+            return 126
+        if proc.returncode < 0:
+            return 128 + (-proc.returncode)
         return int(proc.returncode)
+    except KeyboardInterrupt:
+        print("brew_flock: interrupted", file=sys.stderr)
+        return 130
     finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if acquired:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         os.close(lock_fd)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("brew_flock: interrupted", file=sys.stderr)
+        raise SystemExit(130) from None
