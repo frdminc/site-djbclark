@@ -121,7 +121,9 @@ from `(ALL) ALL`).
 
 After a login or reboot the LaunchAgent starts the controller, worker and route watcher by
 itself, but the VMs do not survive (caveat 1). Within about 15 s of the first VM boot the
-watcher repairs the route.
+watcher repairs the route. For the full step-by-step runbook (pre-reboot bootstrap, abort
+points, dry-run checks, exit-code table, diagnostics, and redaction checklist for `#265`),
+see [`REBOOT-CHECKLIST.md`](REBOOT-CHECKLIST.md).
 
 1. `launchctl list com.djbclark.orchard-dev` shows a PID; `lsof -nP -iTCP:6120 -sTCP:LISTEN`
    shows `127.0.0.1:6120` and nothing wider.
