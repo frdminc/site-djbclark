@@ -25,7 +25,6 @@ site_agents_launchagents_dir: "{{ site_agents_home }}/Library/LaunchAgents"
 site_agents_hermes_m6_stage: false
 # Active reboot-safe Mac schedules replacing the retired Hermes gateway cron runner.
 site_agents_hermes_m6_active: false
-site_agents_hermes_m6_shortwave_run_id: "20261220T163100Z"
 site_agents_hermes_mac_bridge_enabled: "{{ (site_agents_hermes_host | lower) == 'vps-hub' and (ansible_facts.hostname | lower) == 'bigmac' }}"
 site_agents_hermes_mac_bridge_label: "com.{{ site_ns }}.hermes-mac-bridge"
 site_agents_hermes_mac_bridge_plist: "{{ site_agents_launchagents_dir }}/{{ site_agents_hermes_mac_bridge_label }}.plist"

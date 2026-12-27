@@ -25,8 +25,6 @@ HOME = Path({{ m6_home | to_json }})
 ROOT = Path({{ m6_active_root | to_json }})
 SITE = Path({{ m6_site | to_json }})
 PYTHON = {{ m6_python | to_json }}
-SHORTWAVE_RUN_ID = {{ site_agents_hermes_m6_shortwave_run_id | to_json }}
-SHORTWAVE_JOB = "9d3c911fc0c5"
 STATS_JOBS = {"686a1823ce6d", "9af9aeff6a7f"}
 KEEP_RUNS = 50
 TIMEOUT = 3600
@@ -88,49 +86,6 @@ def capture_child(argv: list[str], out: Path, err: Path) -> tuple[int, str]:
             raise
 
 
-def deliver_shortwave(run_dir: Path) -> str:
-    bridge = SITE / "bin" / "hermes_shortwave_bridge.py"
-    snapshot = HOME / ".hermes" / "inbox" / "shortwave-todos" / "latest.json"
-    pkg = subprocess.run(
-        [
-            PYTHON,
-            str(bridge),
-            "package",
-            "--snapshot",
-            str(snapshot),
-            "--run-id",
-            SHORTWAVE_RUN_ID,
-        ],
-        capture_output=True,
-        env=ENV,
-        timeout=60,
-        check=True,
-    ).stdout
-    res = subprocess.run(
-        [
-            "/usr/bin/ssh",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "shortwave-vps-bridge",
-            "hermes-shortwave-delivery",
-        ],
-        input=pkg,
-        capture_output=True,
-        env=ENV,
-        timeout=60,
-        check=True,
-    )
-    resp_path = run_dir / "shortwave-receiver-response.json"
-    resp_path.write_bytes(res.stdout)
-    os.chmod(resp_path, 0o600)
-    return "delivered"
-
-
 def prune_old_runs(job_root: Path) -> None:
     dirs = sorted(
         (p for p in job_root.iterdir() if p.is_dir() and not p.is_symlink()),
@@ -166,7 +121,6 @@ def execute_job(job_id: str) -> int:
         err = run_dir / "stderr"
         status = "completed"
         exit_code = None
-        shortwave_status = "not_applicable"
         transport_error = False
         try:
             exit_code, status = capture_child(argv, out, err)
@@ -177,22 +131,12 @@ def execute_job(job_id: str) -> int:
             err.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
             os.chmod(err, 0o600)
 
-        if job_id == SHORTWAVE_JOB:
-            try:
-                shortwave_status = deliver_shortwave(run_dir)
-            except (OSError, subprocess.SubprocessError) as exc:
-                shortwave_status = "failed"
-                transport_error = True
-                with err.open("a", encoding="utf-8") as ef:
-                    ef.write(f"shortwave bridge delivery failed: {type(exc).__name__}: {exc}\n")
-
         finished = now_utc()
         record = {
             "host": HOST,
             "job_id": job_id,
             "label": f"com.djbclark.hermes-m6.{job_id}",
             "route": route,
-            "run_id": SHORTWAVE_RUN_ID if job_id == SHORTWAVE_JOB else None,
             "started_at_utc": started.isoformat(),
             "timestamp_utc": finished.isoformat(),
             "exit_code": exit_code if exit_code is not None and exit_code >= 0 else None,
@@ -200,7 +144,6 @@ def execute_job(job_id: str) -> int:
             "execution_status": status,
             "stdout_sha256": sha256_file(out) if out.is_file() else None,
             "stderr_sha256": sha256_file(err) if err.is_file() else None,
-            "shortwave_status": shortwave_status,
             "transport_error": transport_error,
         }
         tmp = run_dir / "execution-record.json.tmp"

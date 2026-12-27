@@ -27,7 +27,6 @@ BIGMAC = {
     "686a1823ce6d": {"Hour": 5, "Minute": 0},
     "9af9aeff6a7f": 21600,
     "7815f71831f5": 600,
-    "9d3c911fc0c5": 1800,
     "b75bca72f1cf": 3600,
     "39d3abfde579": 21600,
 }
@@ -56,7 +55,11 @@ def make_env():
 
 def test_active_m6_host_filter_and_cadences():
     frozen = frozen_host_map()
-    assert len(JOBS) == len({j["id"] for j in JOBS}) == 12
+    assert len(JOBS) == len({j["id"] for j in JOBS}) == 11
+    assert "9d3c911fc0c5" not in {j["id"] for j in JOBS}
+    assert "9d3c911fc0c5" in TASK["vars"]["m6_retired_jobs"]
+    defaults_text = (ROLE / "defaults/main.yml").read_text(encoding="utf-8")
+    assert "site_agents_hermes_m6_shortwave_run_id" not in defaults_text
     for job in JOBS:
         assert job["hosts"] == [h for h in frozen[job["id"]]["execution_hosts"] if h != "vps-hub"]
         assert ("interval" in job) != ("calendar" in job)
@@ -102,7 +105,6 @@ def test_active_m6_runner_writes_stdout_and_execution_record(tmp_path, monkeypat
         m6_active_root=str(tmp_path / "state"),
         m6_site=str(tmp_path / "site"),
         m6_python=sys.executable,
-        site_agents_hermes_m6_shortwave_run_id="20261220T163100Z",
         m6_active_jobs=[
             {
                 "id": job_id,
@@ -114,6 +116,9 @@ def test_active_m6_runner_writes_stdout_and_execution_record(tmp_path, monkeypat
     assert "sysctl" not in runner_src
     assert "activation.json" not in runner_src
     assert "hermes-decl-36787e6b" not in runner_src
+    assert "deliver_shortwave" not in runner_src
+    assert "shortwave-vps-bridge" not in runner_src
+    assert "SHORTWAVE_RUN_ID" not in runner_src
     runner_path = tmp_path / "runner.py"
     runner_path.write_text(runner_src, encoding="utf-8")
     (tmp_path / "home").mkdir()

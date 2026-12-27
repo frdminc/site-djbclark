@@ -62,7 +62,7 @@ def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
     checks_by_id = {c["id"]: c for c in data["checks"]}
     assert "--stage pre-release" in checks_by_id["parity-pre-release"]["run"]
     assert "--stage post-cutover" in checks_by_id["parity-post-cutover"]["run"]
-    assert "--shortwave-delivery-receipts" in checks_by_id["parity-post-cutover"]["run"]
+    assert "--shortwave-delivery-receipts" not in checks_by_id["parity-post-cutover"]["run"]
     assert "--shortwave-deliveries" not in checks_by_id["parity-post-cutover"]["run"]
     assert check_ids.index("parity-post-cutover") < check_ids.index("resume-s1-ingest")
     # M-e: Basic Memory hold strictly bound to cleared 58cffb98 / 88829d69 & verification artifact SHA-256
@@ -871,7 +871,7 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     ))
     post_inputs = dict(
         stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp,
-        shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root,
+        shortwave_receipts=None, shortwave_receipt_root=None,
         s1_boundary_receipt=full_s1, cron_receipts=full_cron_rec,
         cutover_started_at_utc=cutover_ts, activation_evidence=ready,
         pre_release_target=pre_target, enforce_freshness=True,
@@ -884,14 +884,20 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
 
     r_post_ok = post_check()
     assert r_post_ok["ok"] is True, r_post_ok
-    assert any("source collection remains baseline red" in warning for warning in r_post_ok["warnings"])
-    assert post_check(shortwave_receipts=None)["ok"] is False
+    assert "9d3c911fc0c5@bigmac" not in cron_jobs_map
+    sw_enabled_tgt = json.loads(json.dumps(post_tgt))
+    sw_enabled_tgt["cron"]["jobs"]["9d3c911fc0c5"]["enabled"] = True
+    sw_enabled_tgt = base_mod.seal_receipt(sw_enabled_tgt)
+    assert any("9d3c911fc0c5" in gap for gap in post_check(target=sw_enabled_tgt)["gaps"])
+    r_sw_opt = post_check(shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root)
+    assert r_sw_opt["ok"] is True, r_sw_opt
+    assert any("source collection remains baseline red" in warning for warning in r_sw_opt["warnings"])
     latest = shortwave["receipts"][-1]
     target_payload = bridge_root / "generations" / latest["generation_id"] / "latest.json"
     target_payload.chmod(0o644)
-    assert any("mode 0600" in gap for gap in post_check()["gaps"])
+    assert any("mode 0600" in gap for gap in post_check(shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root)["gaps"])
     target_payload.chmod(0o600)
-    assert post_check()["ok"]
+    assert post_check(shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root)["ok"]
     assert any(
         "must match the verified readiness evidence" in gap
         for gap in post_check(cutover_started_at_utc=None)["gaps"]

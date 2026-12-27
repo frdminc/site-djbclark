@@ -56,11 +56,6 @@
         interval: 600
         argv: ["{{ m6_python }}", "{{ m6_site }}/bin/session_watch.py", "check"]
         route: local
-      - id: "9d3c911fc0c5"
-        hosts: [bigmac]
-        interval: 1800
-        argv: ["/bin/bash", "{{ m6_home }}/.hermes/scripts/shortwave-todos-sync.sh"]
-        route: reminders
       - id: b75bca72f1cf
         hosts: [bigmac]
         interval: 3600
@@ -71,6 +66,8 @@
         interval: 21600
         argv: ["/bin/bash", "{{ m6_home }}/.hermes/scripts/check-graft-wiring-invariants.sh"]
         route: ops
+    m6_retired_jobs:
+      - "9d3c911fc0c5"
     m6_active_jobs: "{{ m6_active_all_jobs | selectattr('hosts', 'contains', m6_host) | list }}"
   block:
     - name: Assert active M6 host and user domain
@@ -123,3 +120,56 @@
       loop: "{{ _hermes_m6_active_plists.results }}"
       loop_control:
         label: "{{ item.item.id }}"
+
+    - name: Probe retired M6 LaunchAgents on bigmac
+      ansible.builtin.command:
+        argv:
+          - launchctl
+          - print
+          - "gui/{{ site_agents_uid }}/com.djbclark.hermes-m6.{{ item }}"
+      register: _hermes_m6_retired_probe
+      when: m6_host == 'bigmac'
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      loop: "{{ m6_retired_jobs }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Boot out loaded retired M6 LaunchAgents on bigmac
+      ansible.builtin.command:
+        argv:
+          - launchctl
+          - bootout
+          - "gui/{{ site_agents_uid }}/com.djbclark.hermes-m6.{{ item.item }}"
+      when:
+        - not ansible_check_mode
+        - m6_host == 'bigmac'
+        - item.rc == 0
+      changed_when: true
+      loop: "{{ _hermes_m6_retired_probe.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Disable retired M6 LaunchAgent labels on bigmac
+      ansible.builtin.command:
+        argv:
+          - launchctl
+          - disable
+          - "gui/{{ site_agents_uid }}/com.djbclark.hermes-m6.{{ item }}"
+      when:
+        - not ansible_check_mode
+        - m6_host == 'bigmac'
+      changed_when: false
+      loop: "{{ m6_retired_jobs }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Remove retired M6 LaunchAgent plists on bigmac
+      ansible.builtin.file:
+        path: "{{ site_agents_launchagents_dir }}/com.djbclark.hermes-m6.{{ item }}.plist"
+        state: absent
+      when: m6_host == 'bigmac'
+      loop: "{{ m6_retired_jobs }}"
+      loop_control:
+        label: "{{ item }}"

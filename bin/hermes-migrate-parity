@@ -14,8 +14,8 @@ Eliminates every false-green bypass and enforces strict stage-gated machine evid
   - Full declarative NixOS unit coverage (Hermes, LiteLLM, PG, Basic Memory, arXiv, Paper Search,
     Firecrawl, SIPB proxy, Bot Screen/VNC) with LoadState==loaded + User check + /proc/<pid>/environ TZ.
   - Mandatory post-cutover evidence: Paseo provider disabled,
-    doctor green/red map, MCP tool counts, Shortwave >= 2 deliveries, Bot Screen, recaptured
-    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt.
+    doctor green/red map, MCP tool counts, Bot Screen, recaptured
+    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt (Shortwave retired).
   - Closed ALLOWED_RETIRED_COMMANDS manifest (no arbitrary --retire-command bypass).
   - Full 4-axis cron classification across 100% of jobs + duplicate memory-journal cron 1ccb235e9d50
     fail-closed check + baseline_health (exit-10 alert vs drift vs gating transport/interpreter errors).
@@ -331,14 +331,15 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "vps_enabled": False,
     },
     "9d3c911fc0c5": {
-        "name": "Shortwave Todos Sync",
+        "name": "Shortwave Todos Sync (retired)",
         "execution_hosts": ["bigmac"],
         "external_state_paths": ["~/Library/Application Support/Shortwave", "~/.hermes/inbox/shortwave-todos"],
         "commands": ["shortwave-todos-sync"],
-        "delivery_route": "mac_atomic_push_bridge",
+        "delivery_route": "historical_disabled",
         "cadence": "every 30m",
-        "baseline_health": "baseline_red_drift",
+        "baseline_health": "disabled",
         "vps_enabled": False,
+        "receipt_required": False,
     },
     "ac5b83ee2df8": {
         "name": "Gateway Fork Invariants",
@@ -653,11 +654,11 @@ MAC_ONLY_DISABLED_CRONS = {
         "mac_interactive_disabled_on_vps",
     )
 }
-MAC_BRIDGED_CRONS = {"9d3c911fc0c5"}
+MAC_BRIDGED_CRONS: set[str] = set()
 SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8", "1ccb235e9d50"}
 LINUX_REWRITTEN_CRONS = {"b75bca72f1cf", "39d3abfde579"}
 HELD_DEP_CRONS = {"062d7913eeb1"}
-HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395"}
+HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395", "9d3c911fc0c5"}
 
 # Full declarative NixOS unit set (Hermes + ALL host-local dependencies + Bot Screen)
 REQUIRED_LOADED_NIXOS_UNITS = (
@@ -1372,7 +1373,7 @@ def check_parity(
             if t_cfg.get("dashboard_public_url") != EXPECTED_VPS_DASHBOARD_URL:
                 gaps.append(f"target config dashboard.public_url must be {EXPECTED_VPS_DASHBOARD_URL!r}, got {t_cfg.get('dashboard_public_url')!r}")
 
-    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup + mandatory post-cutover Shortwave
+    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup (Shortwave retired)
     b_cron = baseline["cron"]
     t_cron = target["cron"]
     b_jobs = b_cron.get("jobs", {})
@@ -1543,12 +1544,13 @@ def check_parity(
                         if outcome not in ("ok", "baseline_alert_preserved", "baseline_red_drift_preserved"):
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) failed with outcome={outcome} (exit_code={rec['exit_code']})")
 
-    # Mandatory post-cutover Shortwave recurring delivery receipt (repro #6)
+    # Shortwave is retired; validate delivery receipts only when explicitly provided.
     if stage == "post-cutover":
-        _validate_shortwave_receipts(
-            shortwave_receipts, shortwave_receipt_root, b_run_id,
-            activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
-        )
+        if shortwave_receipts is not None:
+            _validate_shortwave_receipts(
+                shortwave_receipts, shortwave_receipt_root, b_run_id,
+                activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
+            )
     elif shortwave_deliveries is not None and shortwave_deliveries < 2:
         gaps.append(f"Shortwave recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries})")
 
