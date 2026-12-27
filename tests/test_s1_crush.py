@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -368,6 +375,837 @@ class TestCrushIngest(CrushTestCase):
         result = self.scan(limit=1)
         self.assertEqual(result["files"], 1)
         self.assertEqual(result["created"], 5)
+
+
+class TestCrushPeriodicCheckpoint(CrushTestCase):
+    def _insert_messages(
+        self, start: int, end: int, *, database: Path | None = None
+    ) -> None:
+        target = self.database if database is None else database
+        connection = sqlite3.connect(target)
+        for idx in range(start, end + 1):
+            connection.execute(
+                "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    f"message-{idx}",
+                    "session-1",
+                    "user",
+                    json.dumps([{"type": "text", "text": f"synthetic message {idx}"}]),
+                    "fixture-model",
+                    10 + idx,
+                    11 + idx,
+                    12 + idx,
+                    "fixture-provider",
+                    0,
+                    None,
+                    None,
+                    0.0,
+                    0.0,
+                ),
+            )
+        connection.commit()
+        connection.close()
+
+    def _source(self, project: Path | None = None) -> adapter.Source:
+        target = self.project if project is None else project
+        return adapter.Source(target, target / ".crush" / "crush.db")
+
+    def _table_checkpoint(self, table: str, *, project: Path | None = None):
+        source = self._source(project)
+        return self.store.checkpoint(
+            adapter.PRODUCER, adapter._checkpoint_uri(source, table)
+        )
+
+    def _checkpoint_calls(
+        self, spy, table: str, *, project: Path | None = None
+    ) -> list[str]:
+        uri = adapter._checkpoint_uri(self._source(project), table)
+        return [
+            call.kwargs["committed_locator"]
+            for call in spy.call_args_list
+            if call.args[1] == uri
+        ]
+
+    def _encoded_message_key(self, message_id: str) -> str:
+        payload = json.dumps(
+            [["id", {"type": "text", "value": message_id}]],
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        import base64
+
+        return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+    def test_periodic_checkpoint_exact_multiple_no_trailing_duplicate(self) -> None:
+        self._insert_messages(2, 6)
+        with mock.patch.object(
+            self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+        ) as spy:
+            result = self.scan(checkpoint_every=2)
+        self.assertEqual(
+            set(result.keys()),
+            {
+                "files",
+                "tables",
+                "read",
+                "created",
+                "skipped",
+                "gaps",
+                "unparsed",
+                "tables_skipped",
+                "skipped_table_names",
+                "event_kinds",
+                "failed",
+            },
+        )
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["tables"], 7)
+        self.assertEqual(result["read"], 10)
+        self.assertEqual(result["created"], 10)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(result["gaps"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(
+            self._checkpoint_calls(spy, "messages"),
+            ["partial=2/6", "partial=4/6", "count=6"],
+        )
+        ckpt = self._table_checkpoint("messages")
+        self.assertIsNotNone(ckpt)
+        self.assertEqual(ckpt["committed_locator"], "count=6")
+        fp = json.loads(ckpt["source_fingerprint"])
+        self.assertEqual(fp["count"], 6)
+        self.assertNotIn("partial", fp)
+
+        second = self.scan(checkpoint_every=2)
+        self.assertNotIn("interrupted", second)
+        self.assertEqual(second["created"], 0)
+        self.assertEqual(second["skipped"], 10)
+
+    def test_periodic_checkpoint_remainder_and_zero_end_of_table_only(self) -> None:
+        self._insert_messages(2, 5)
+        with mock.patch.object(
+            self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+        ) as spy:
+            result = self.scan(checkpoint_every=2)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(
+            self._checkpoint_calls(spy, "messages"),
+            ["partial=2/5", "partial=4/5", "count=5"],
+        )
+
+        fresh_store = s1.EvidenceStore(
+            self.root / "s1-zero.sqlite3", self.root / "cas-zero"
+        )
+        try:
+            with mock.patch.object(
+                fresh_store, "set_checkpoint", wraps=fresh_store.set_checkpoint
+            ) as spy:
+                result_zero = adapter.scan(
+                    fresh_store,
+                    registry_paths=[self.registry],
+                    global_db=None,
+                    checkpoint_every=0,
+                )
+            self.assertNotIn("interrupted", result_zero)
+            self.assertEqual(result_zero["created"], 9)
+            self.assertEqual(self._checkpoint_calls(spy, "messages"), ["count=5"])
+        finally:
+            fresh_store.close()
+
+    def test_dry_run_with_checkpoint_every_writes_no_checkpoints(self) -> None:
+        self._insert_messages(2, 5)
+        with mock.patch.object(
+            self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+        ) as spy:
+            result = self.scan(dry_run=True, checkpoint_every=1)
+        self.assertEqual(result["read"], 9)
+        self.assertEqual(result["created"], 0)
+        self.assertEqual(result["gaps"], 0)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(spy.call_count, 0)
+        self.assertEqual(self.store.stats()["events"], 0)
+        self.assertIsNone(self._table_checkpoint("messages"))
+
+    def test_checkpoint_every_rejects_negative_and_bool(self) -> None:
+        source = self._source()
+        for bad in (-1, True, False):
+            with self.subTest(func="scan", checkpoint_every=bad), self.assertRaises(
+                ValueError
+            ):
+                self.scan(checkpoint_every=bad)
+            with self.subTest(
+                func="_scan_database", checkpoint_every=bad
+            ), self.assertRaises(ValueError):
+                adapter._scan_database(
+                    self.store,
+                    source,
+                    batch="test",
+                    dry_run=False,
+                    checkpoint_every=bad,
+                )
+
+    def test_cli_checkpoint_every_flag_and_rejects_invalid(self) -> None:
+        self._insert_messages(2, 4)
+        cli_db = self.root / "cli.sqlite3"
+        cli_cas = self.root / "cli-cas"
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            rc = adapter.main(
+                [
+                    "--db",
+                    str(cli_db),
+                    "--cas",
+                    str(cli_cas),
+                    "scan",
+                    "--registry",
+                    str(self.registry),
+                    "--no-global",
+                    "--checkpoint-every",
+                    "2",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["dry_run"], 0)
+        self.assertEqual(payload["files"], 1)
+        self.assertEqual(payload["tables"], 7)
+        self.assertEqual(payload["read"], 8)
+        self.assertEqual(payload["created"], 8)
+        self.assertEqual(payload["gaps"], 0)
+        self.assertEqual(payload["failed"], 0)
+        self.assertNotIn("interrupted", payload)
+
+        never_db = self.root / "never.sqlite3"
+        never_cas = self.root / "never-cas"
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        for bad in ("-1", "abc", "True"):
+            stderr = StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                adapter.main(
+                    [
+                        "--db",
+                        str(never_db),
+                        "--cas",
+                        str(never_cas),
+                        "scan",
+                        "--registry",
+                        str(self.registry),
+                        "--no-global",
+                        "--checkpoint-every",
+                        bad,
+                    ]
+                )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--checkpoint-every", stderr.getvalue())
+        self.assertFalse(never_db.exists())
+        self.assertFalse(never_cas.exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def test_should_stop_before_discover_open_and_zero_progress_table(self) -> None:
+        absent = self.root / "vanished-project"
+        self.write_registry([str(self.project), str(absent)])
+
+        with mock.patch.object(
+            adapter, "discover_sources", wraps=adapter.discover_sources
+        ) as disc_spy:
+            result = self.scan(should_stop=lambda: True)
+        self.assertEqual(disc_spy.call_count, 0)
+        self.assertEqual(result["files"], 0)
+        self.assertEqual(result["tables"], 0)
+        self.assertEqual(result["gaps"], 0)
+        self.assertTrue(result["interrupted"])
+        self.assertEqual(self.store.stats()["gaps"], 0)
+
+        # Stopping right after open_source returns leaves files=0 and tables=0 and skips gap sweep.
+        stop_after_open = False
+        real_open = adapter.open_source
+
+        def open_then_stop(source: adapter.Source) -> sqlite3.Connection:
+            nonlocal stop_after_open
+            con = real_open(source)
+            stop_after_open = True
+            return con
+
+        with mock.patch.object(adapter, "open_source", side_effect=open_then_stop):
+            after_open = self.scan(should_stop=lambda: stop_after_open)
+        self.assertEqual(after_open["files"], 0)
+        self.assertEqual(after_open["tables"], 0)
+        self.assertEqual(after_open["gaps"], 0)
+        self.assertTrue(after_open["interrupted"])
+        self.assertEqual(self.store.stats()["gaps"], 0)
+
+        # Stopping right after files completes skips goose_db_version and later tables cleanly.
+        stop_after_files = False
+        real_set_cp = self.store.set_checkpoint
+        files_uri = adapter._checkpoint_uri(self._source(), "files")
+
+        def cp_then_stop(*args, **kwargs):
+            nonlocal stop_after_files
+            real_set_cp(*args, **kwargs)
+            if args[1] == files_uri:
+                stop_after_files = True
+
+        with mock.patch.object(self.store, "set_checkpoint", side_effect=cp_then_stop):
+            between = self.scan(should_stop=lambda: stop_after_files)
+        self.assertEqual(between["tables"], 1)
+        self.assertEqual(between["read"], 1)
+        self.assertEqual(between["created"], 1)
+        self.assertEqual(between["gaps"], 0)
+        self.assertTrue(between["interrupted"])
+        self.assertIsNone(self._table_checkpoint("goose_db_version"))
+        self.assertIsNone(self._table_checkpoint("messages"))
+
+        # Stopping right after messages pass-1 query executes must not count messages or read rows.
+        self._insert_messages(2, 5)
+        stop_on_msg_query = False
+
+        class ProxyConnection:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, params=()):
+                nonlocal stop_on_msg_query
+                cur = self._inner.execute(sql, params)
+                if 'FROM "messages" ORDER BY' in sql:
+                    stop_on_msg_query = True
+                return cur
+
+            def close(self) -> None:
+                self._inner.close()
+
+        with mock.patch.object(
+            adapter,
+            "open_source",
+            side_effect=lambda src: ProxyConnection(real_open(src)),
+        ):
+            stopped_msg = self.scan(should_stop=lambda: stop_on_msg_query)
+        self.assertEqual(stopped_msg["tables"], 4)  # files, goose_db_version, 2 mcp tables
+        self.assertEqual(stopped_msg["gaps"], 0)
+        self.assertTrue(stopped_msg["interrupted"])
+        self.assertIsNone(self._table_checkpoint("messages"))
+
+    def test_should_stop_during_pass_one_writes_no_checkpoint_or_events(self) -> None:
+        self._insert_messages(2, 5)
+        calls = 0
+
+        def stop_in_pass_one() -> bool:
+            nonlocal calls
+            # Let the first 4 tables (files, goose_db_version, 2 mcp) finish and 2 message rows hash.
+            calls += 1
+            return self.store.stats()["events"] >= 2 and self._table_checkpoint(
+                "mcp_enabled_servers"
+            ) is not None and calls > 0 and self._msg_hashing_seen >= 2
+
+        self._msg_hashing_seen = 0
+        real_canon = adapter.canonical_row_bytes
+
+        def track_canon(table: str, columns: list[str], row: sqlite3.Row) -> bytes:
+            if table == "messages":
+                self._msg_hashing_seen += 1
+            return real_canon(table, columns, row)
+
+        with mock.patch.object(adapter, "canonical_row_bytes", side_effect=track_canon):
+            result = self.scan(should_stop=stop_in_pass_one)
+        self.assertTrue(result["interrupted"])
+        self.assertEqual(result["created"], 2)  # files + goose_db_version only
+        self.assertEqual(result["gaps"], 0)
+        self.assertIsNone(self._table_checkpoint("messages"))
+        self.assertEqual(
+            self.store.db.execute(
+                "SELECT COUNT(*) FROM event WHERE event_type='message.user'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_should_stop_mid_table_flushes_skips_sources_and_gap_sweep_and_resumes(
+        self,
+    ) -> None:
+        self._insert_messages(2, 6)
+        second = self.projects / "z-second"
+        second.mkdir()
+        self.make_db(second)
+        absent = self.root / "missing-project"
+
+        # Seed a previously checkpointed deleted DB to verify the gap sweep is skipped.
+        ghost_uri = adapter.source_uri(self.root / "ghost" / ".crush" / "crush.db")
+        self.store.set_checkpoint(
+            adapter.PRODUCER,
+            f"{ghost_uri}#table=messages",
+            source_fingerprint='{"count":1,"sha256":"' + ("0" * 64) + '"}',
+            committed_locator="count=1",
+            adapter_version=adapter.ADAPTER_VERSION,
+        )
+        self.write_registry([str(self.project), str(second), str(absent)])
+
+        def stop_after_three_messages() -> bool:
+            return (
+                self.store.db.execute(
+                    "SELECT COUNT(*) FROM event WHERE event_type='message.user'"
+                ).fetchone()[0]
+                >= 3
+            )
+
+        interrupted = self.scan(
+            checkpoint_every=10, should_stop=stop_after_three_messages
+        )
+        self.assertTrue(interrupted["interrupted"])
+        self.assertEqual(interrupted["files"], 1)
+        self.assertEqual(interrupted["tables"], 5)
+        self.assertEqual(interrupted["created"], 5)  # files, goose, 3 messages
+        self.assertEqual(interrupted["gaps"], 0)
+        self.assertEqual(self.store.stats()["gaps"], 0)
+        msg_ckpt = self._table_checkpoint("messages")
+        self.assertIsNotNone(msg_ckpt)
+        self.assertEqual(msg_ckpt["committed_locator"], "partial=3/6")
+        fp = json.loads(msg_ckpt["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 3)
+        self.assertEqual(fp["total"], 6)
+        self.assertIsNone(self._table_checkpoint("read_files"))
+        self.assertIsNone(self._table_checkpoint("sessions"))
+        self.assertIsNone(self._table_checkpoint("messages", project=second))
+
+        # Resume without missing/ghost sources to verify clean duplicate-free completion.
+        self.write_registry([str(self.project), str(second)])
+        self.store.db.execute(
+            "DELETE FROM ingest_checkpoint WHERE source_uri LIKE ?",
+            (f"{ghost_uri}%",),
+        )
+        self.store.db.commit()
+        resumed = self.scan(checkpoint_every=10)
+        self.assertNotIn("interrupted", resumed)
+        self.assertEqual(resumed["files"], 2)
+        self.assertEqual(resumed["created"], 10)  # 3 msgs + read_files + sessions + 5 from second
+        self.assertEqual(resumed["gaps"], 0)
+        self.assertEqual(self.store.stats()["events"], 15)
+        distinct_locators = self.store.db.execute(
+            "SELECT COUNT(DISTINCT source_uri || ':' || source_locator) FROM event"
+        ).fetchone()[0]
+        self.assertEqual(distinct_locators, 15)
+        self.assertEqual(self._table_checkpoint("messages")["committed_locator"], "count=6")
+        self.assertEqual(
+            self._table_checkpoint("messages", project=second)["committed_locator"],
+            "count=1",
+        )
+
+    def test_should_stop_after_exact_multiple_no_duplicate_trailing_flush(self) -> None:
+        self._insert_messages(2, 6)
+
+        def stop_after_two_messages() -> bool:
+            return (
+                self.store.db.execute(
+                    "SELECT COUNT(*) FROM event WHERE event_type='message.user'"
+                ).fetchone()[0]
+                >= 2
+            )
+
+        with mock.patch.object(
+            self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+        ) as spy:
+            interrupted = self.scan(
+                checkpoint_every=2, should_stop=stop_after_two_messages
+            )
+        self.assertTrue(interrupted["interrupted"])
+        self.assertEqual(self._checkpoint_calls(spy, "messages"), ["partial=2/6"])
+
+    def test_should_stop_between_sources_skips_second_and_gap_sweep(self) -> None:
+        second = self.projects / "z-second"
+        second.mkdir()
+        self.make_db(second)
+        absent = self.root / "missing-project"
+        self.write_registry([str(self.project), str(second), str(absent)])
+
+        stop_after_first = False
+        real_scan_db = adapter._scan_database
+
+        def scan_one_then_stop(*args, **kwargs):
+            nonlocal stop_after_first
+            out = real_scan_db(*args, **kwargs)
+            stop_after_first = True
+            return out
+
+        with mock.patch.object(adapter, "_scan_database", side_effect=scan_one_then_stop):
+            result = self.scan(should_stop=lambda: stop_after_first)
+        self.assertTrue(result["interrupted"])
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["created"], 5)
+        self.assertEqual(result["gaps"], 0)
+        self.assertIsNone(self._table_checkpoint("messages", project=second))
+
+    def test_source_mutated_record_one_writes_no_bogus_checkpoint(self) -> None:
+        self.scan()
+        connection = sqlite3.connect(self.database)
+        connection.execute(
+            "UPDATE messages SET parts=? WHERE id='message-1'",
+            (json.dumps([{"type": "text", "text": "rewritten synthetic message"}]),),
+        )
+        connection.commit()
+        connection.close()
+        prior_msg = self._table_checkpoint("messages")
+        self.assertIsNotNone(prior_msg)
+
+        real_put_event = self.store.put_event
+
+        def mutate_message(*args, **kwargs):
+            if "/table:messages/" in kwargs.get("source_locator", ""):
+                raise s1.SourceMutated("collision")
+            return real_put_event(*args, **kwargs)
+
+        with (
+            mock.patch.object(self.store, "put_event", side_effect=mutate_message),
+            mock.patch.object(
+                self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+            ) as spy,
+        ):
+            result = self.scan(checkpoint_every=2)
+        self.assertEqual(result["gaps"], 1)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(self._checkpoint_calls(spy, "messages"), [])
+        after_msg = self._table_checkpoint("messages")
+        self.assertEqual(after_msg["committed_locator"], prior_msg["committed_locator"])
+        self.assertEqual(
+            after_msg["source_fingerprint"], prior_msg["source_fingerprint"]
+        )
+
+    def test_source_mutated_after_periodic_checkpoint_preserves_earlier(self) -> None:
+        self._insert_messages(2, 5)
+        msg3_key = self._encoded_message_key("message-3")
+        real_put_event = self.store.put_event
+
+        def mutate_on_m3(*args, **kwargs):
+            if f"/table:messages/key:{msg3_key}/" in kwargs.get("source_locator", ""):
+                raise s1.SourceMutated("collision")
+            return real_put_event(*args, **kwargs)
+
+        with (
+            mock.patch.object(self.store, "put_event", side_effect=mutate_on_m3),
+            mock.patch.object(
+                self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+            ) as spy,
+        ):
+            result = self.scan(checkpoint_every=2)
+        self.assertEqual(result["gaps"], 1)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(self._checkpoint_calls(spy, "messages"), ["partial=2/5"])
+        ckpt = self._table_checkpoint("messages")
+        self.assertIsNotNone(ckpt)
+        self.assertEqual(ckpt["committed_locator"], "partial=2/5")
+        fp = json.loads(ckpt["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 2)
+
+    def test_sqlite_error_and_assign_failure_preserve_earlier_checkpoint(self) -> None:
+        self._insert_messages(2, 5)
+        msg4_key = self._encoded_message_key("message-4")
+        real_put_event = self.store.put_event
+
+        def fail_on_m4(*args, **kwargs):
+            if f"/table:messages/key:{msg4_key}/" in kwargs.get("source_locator", ""):
+                raise sqlite3.OperationalError("simulated read error")
+            return real_put_event(*args, **kwargs)
+
+        with (
+            mock.patch.object(self.store, "put_event", side_effect=fail_on_m4),
+            mock.patch.object(
+                self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+            ) as spy,
+        ):
+            result = self.scan(checkpoint_every=2)
+        self.assertEqual(result["gaps"], 1)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(self._checkpoint_calls(spy, "messages"), ["partial=2/5"])
+        self.assertEqual(
+            self._table_checkpoint("messages")["committed_locator"], "partial=2/5"
+        )
+
+        fresh_store = s1.EvidenceStore(
+            self.root / "s1-assign.sqlite3", self.root / "cas-assign"
+        )
+        try:
+            real_assign = fresh_store.assign_conversation
+            seen_msg_event: str | None = None
+            real_fresh_put = fresh_store.put_event
+
+            def track_put(*args, **kwargs):
+                nonlocal seen_msg_event
+                event_id, created = real_fresh_put(*args, **kwargs)
+                if "/table:messages/" in kwargs.get("source_locator", ""):
+                    seen_msg_event = event_id
+                return event_id, created
+
+            def fail_assign(event_id, *args, **kwargs):
+                if event_id == seen_msg_event:
+                    raise sqlite3.OperationalError("assign failed")
+                return real_assign(event_id, *args, **kwargs)
+
+            with (
+                mock.patch.object(fresh_store, "put_event", side_effect=track_put),
+                mock.patch.object(
+                    fresh_store, "assign_conversation", side_effect=fail_assign
+                ),
+            ):
+                assign_result = adapter.scan(
+                    fresh_store,
+                    registry_paths=[self.registry],
+                    global_db=None,
+                    checkpoint_every=1,
+                )
+            self.assertEqual(assign_result["gaps"], 1)
+            self.assertIsNone(
+                fresh_store.checkpoint(
+                    adapter.PRODUCER,
+                    adapter._checkpoint_uri(self._source(), "messages"),
+                )
+            )
+        finally:
+            fresh_store.close()
+
+    def test_main_sigterm_before_open_returns_143_and_restores_handler(self) -> None:
+        args = [
+            "--db",
+            str(self.root / "sig.sqlite3"),
+            "--cas",
+            str(self.root / "sig-cas"),
+            "scan",
+            "--registry",
+            str(self.registry),
+            "--no-global",
+        ]
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        real_open = adapter.open_source
+
+        def open_after_sigterm(source: adapter.Source) -> sqlite3.Connection:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return real_open(source)
+
+        stdout = StringIO()
+        with (
+            mock.patch.object(adapter, "open_source", side_effect=open_after_sigterm),
+            redirect_stdout(stdout),
+        ):
+            rc = adapter.main(args)
+        self.assertEqual(rc, adapter.SIGTERM_EXIT_CODE)
+        self.assertEqual(rc, 143)
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(payload["interrupted"])
+        self.assertEqual(payload["files"], 0)
+        self.assertEqual(payload["tables"], 0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
+
+        def fail_after_sigterm(_source: adapter.Source) -> sqlite3.Connection:
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise sqlite3.OperationalError("busy")
+
+        stdout = StringIO()
+        with (
+            mock.patch.object(adapter, "open_source", side_effect=fail_after_sigterm),
+            redirect_stdout(stdout),
+        ):
+            rc = adapter.main(args)
+        self.assertEqual(rc, adapter.SIGTERM_EXIT_CODE)
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(payload["interrupted"])
+        self.assertEqual(payload["gaps"], 1)
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def _run_gated_sigterm_scan(self, *, signal_group: bool) -> None:
+        self._insert_messages(2, 6)
+        second = self.projects / "z-second"
+        second.mkdir()
+        self.make_db(second)
+        absent = self.root / "vanished-project"
+        self.write_registry([str(self.project), str(second), str(absent)])
+
+        ready_fifo = self.root / "ready.fifo"
+        gate_fifo = self.root / "gate.fifo"
+        after_gate = self.root / "after-gate"
+        os.mkfifo(ready_fifo)
+        os.mkfifo(gate_fifo)
+
+        gate_key = self._encoded_message_key("message-5")
+        harness = self.root / "sigterm_harness.py"
+        harness.write_text(
+            "import os\n"
+            "import subprocess\n"
+            "import sys\n"
+            "\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import s1_crush\n"
+            "\n"
+            "ready_fifo = os.environ['READY_FIFO']\n"
+            "gate_fifo = os.environ['GATE_FIFO']\n"
+            "after_gate = os.environ['AFTER_GATE_FILE']\n"
+            "gate_locator = f\"/table:messages/key:{os.environ['GATE_KEY']}/\"\n"
+            "base_store = s1_crush.EvidenceStore\n"
+            "\n"
+            "class GatedStore(base_store):\n"
+            "    def __init__(self, *args, **kwargs):\n"
+            "        self._gate_event_id = None\n"
+            "        super().__init__(*args, **kwargs)\n"
+            "\n"
+            "    def put_event(self, *args, **kwargs):\n"
+            "        event_id, created = super().put_event(*args, **kwargs)\n"
+            "        if gate_locator in kwargs.get('source_locator', ''):\n"
+            "            self._gate_event_id = event_id\n"
+            "        return event_id, created\n"
+            "\n"
+            "    def assign_conversation(self, event_id, *args, **kwargs):\n"
+            "        super().assign_conversation(event_id, *args, **kwargs)\n"
+            "        if event_id == self._gate_event_id:\n"
+            "            subprocess.run(\n"
+            "                [\n"
+            "                    '/bin/sh',\n"
+            "                    '-c',\n"
+            "                    'printf \"R\" > \"$1\"; IFS= read -r _ < \"$2\"; "
+            "printf \"after\\n\" > \"$3\"',\n"
+            "                    '_',\n"
+            "                    ready_fifo,\n"
+            "                    gate_fifo,\n"
+            "                    after_gate,\n"
+            "                ],\n"
+            "                check=False,\n"
+            "            )\n"
+            "\n"
+            "s1_crush.EvidenceStore = GatedStore\n"
+            "raise SystemExit(s1_crush.main(sys.argv[2:]))\n",
+            encoding="utf-8",
+        )
+
+        bin_dir = Path(__file__).resolve().parent.parent / "bin"
+        script = bin_dir / "s1_crush.py"
+        scan_args = [
+            "--db",
+            str(self.root / "s1.sqlite3"),
+            "--cas",
+            str(self.root / "cas"),
+            "scan",
+            "--registry",
+            str(self.registry),
+            "--no-global",
+            "--checkpoint-every",
+            "2",
+        ]
+        cmd = [sys.executable, "-I", str(harness), str(bin_dir), *scan_args]
+        env = dict(
+            os.environ,
+            READY_FIFO=str(ready_fifo),
+            GATE_FIFO=str(gate_fifo),
+            AFTER_GATE_FILE=str(after_gate),
+            GATE_KEY=gate_key,
+        )
+
+        ready_fd: int | None = None
+        gate_fd: int | None = None
+        proc: subprocess.Popen[str] | None = None
+        try:
+            ready_fd = os.open(ready_fifo, os.O_RDWR | os.O_NONBLOCK)
+            gate_fd = os.open(gate_fifo, os.O_RDWR | os.O_NONBLOCK)
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 20
+            ready = False
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select([ready_fd], [], [], 0.5)
+                if readable:
+                    self.assertEqual(os.read(ready_fd, 1), b"R")
+                    ready = True
+                    break
+                if proc.poll() is not None:
+                    _, stderr = proc.communicate()
+                    self.fail(
+                        f"s1_crush harness exited early rc={proc.returncode}: {stderr}"
+                    )
+            self.assertTrue(ready, "gate never reached message-5")
+
+            if signal_group:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.send_signal(signal.SIGTERM)
+                os.write(gate_fd, b"G\n")
+            stdout, stderr = proc.communicate(timeout=20)
+        finally:
+            try:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    proc.communicate(timeout=5)
+            finally:
+                if ready_fd is not None:
+                    os.close(ready_fd)
+                if gate_fd is not None:
+                    os.close(gate_fd)
+
+        self.assertEqual(proc.returncode, adapter.SIGTERM_EXIT_CODE, stderr)
+        self.assertEqual(stderr, "")
+        self.assertEqual(after_gate.exists(), not signal_group)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["dry_run"], 0)
+        self.assertEqual(payload["files"], 1)
+        self.assertEqual(payload["tables"], 5)
+        self.assertEqual(payload["created"], 7)  # files, goose, 5 messages
+        self.assertEqual(payload["gaps"], 0)
+        self.assertTrue(payload["interrupted"])
+        self.assertEqual(self._table_checkpoint("files")["committed_locator"], "count=1")
+        msg_ckpt = self._table_checkpoint("messages")
+        self.assertIsNotNone(msg_ckpt)
+        self.assertEqual(msg_ckpt["committed_locator"], "partial=5/6")
+        fp = json.loads(msg_ckpt["source_fingerprint"])
+        self.assertTrue(fp["partial"])
+        self.assertEqual(fp["count"], 5)
+        self.assertEqual(fp["total"], 6)
+        self.assertIsNone(self._table_checkpoint("read_files"))
+        self.assertIsNone(self._table_checkpoint("sessions"))
+        self.assertIsNone(self._table_checkpoint("messages", project=second))
+        self.assertEqual(self.store.stats()["events"], 7)
+        self.assertEqual(self.store.stats()["gaps"], 0)
+
+        resume = subprocess.run(
+            [sys.executable, "-I", str(script), *scan_args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertEqual(resume.returncode, 0, resume.stderr)
+        resumed_payload = json.loads(resume.stdout)
+        self.assertNotIn("interrupted", resumed_payload)
+        self.assertEqual(resumed_payload["files"], 2)
+        self.assertEqual(resumed_payload["created"], 8)  # 3 left in p1 + 5 in p2
+        self.assertEqual(resumed_payload["gaps"], 1)  # vanished registry path now swept
+        self.assertEqual(self.store.stats()["events"], 15)
+        distinct_locators = self.store.db.execute(
+            "SELECT COUNT(DISTINCT source_uri || ':' || source_locator) FROM event"
+        ).fetchone()[0]
+        self.assertEqual(distinct_locators, 15)
+        self.assertEqual(
+            self._table_checkpoint("messages")["committed_locator"], "count=6"
+        )
+        self.assertEqual(
+            self._table_checkpoint("read_files")["committed_locator"], "count=1"
+        )
+        self.assertEqual(
+            self._table_checkpoint("sessions")["committed_locator"], "count=1"
+        )
+        self.assertEqual(
+            self._table_checkpoint("messages", project=second)["committed_locator"],
+            "count=1",
+        )
+
+    def test_subprocess_sigterm_flushes_partial_progress_and_resumes(self) -> None:
+        self._run_gated_sigterm_scan(signal_group=False)
+
+    def test_subprocess_sigterm_process_group_flushes_and_resumes(self) -> None:
+        self._run_gated_sigterm_scan(signal_group=True)
 
 
 if __name__ == "__main__":
