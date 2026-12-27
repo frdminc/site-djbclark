@@ -22,9 +22,10 @@ the operator through hostDir mounts).
    client trusts only that certificate), so `orchard ssh vm ...` works. This also
    drops the credential-less `local-dev` context that `orchard dev` left behind
    and the `bootstrap-context` the controller writes itself (same content).
-3. Worker: `orchard worker run --name bigmac --bootstrap-token-stdin https://...`,
+3. Worker: `orchard worker run --no-pki --name bigmac --bootstrap-token-stdin https://...`,
    the token string from `orchard get bootstrap-token bootstrap-admin` (it carries
-   the certificate, so the worker pins it too), fed on stdin.
+   the certificate, so the worker pins it too), fed on stdin; `--no-pki` refuses
+   system-PKI fallback if a token ever omits the certificate.
 4. Route watcher: fix-vmnet-route.sh every 15 s (300 s after rc 3, sudoers rule
    missing); logs to ~/.orchard/route-watch.log only on change.
 5. Either child exiting ends the launcher (non-zero) so launchd restarts the set;
@@ -309,14 +310,21 @@ def run():
         log(f"could not get a worker bootstrap token (rc={got.returncode})")
         return terminate(1)
 
+    if stop.is_set():
+        log("shutdown requested; not starting worker")
+        return terminate(1 if failed.is_set() else 0)
     if controller.poll() is not None or not owns_listener(controller):
         log("controller is gone or no longer the listener; not starting worker")
         return terminate(1)
+    if stop.is_set():
+        log("shutdown requested; not starting worker")
+        return terminate(1 if failed.is_set() else 0)
     worker = spawn(
         [
             ORCHARD,
             "worker",
             "run",
+            "--no-pki",
             "--name",
             WORKER_NAME,
             "--bootstrap-token-stdin",
