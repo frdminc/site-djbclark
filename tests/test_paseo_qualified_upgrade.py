@@ -823,3 +823,369 @@ def test_kernel_executable_reader_contract_without_native_calls(monkeypatch, fai
     else:
         with pytest.raises(Hold):
             plu.process_executable(123)
+
+
+def _make_marker_bundle(base, name="candidate.app", payload=None):
+    bundle = base / name
+    resources = bundle / "Contents/Resources"
+    resources.mkdir(parents=True)
+    if payload is None:
+        payload = json.dumps({"schemaVersion": 1, "component": "paseo-desktop"}).encode("utf-8")
+    (resources / "managed-release.json").write_bytes(payload)
+    return bundle
+
+
+def _valid_policy_doc():
+    return {
+        "schemaVersion": 1,
+        "component": "paseo-desktop",
+        "generation": 1,
+        "stateCompatibility": "binary-only",
+        "operations": {
+            "activate": {
+                "allowed": True,
+                "transactionId": "tx-1",
+                "receiptSha256": "a" * 64,
+                "archiveSha256": "b" * 64,
+                "version": "1.0.0",
+                "bundleSha256": "c" * 64,
+                "previousBundleSha256": "d" * 64,
+                "runtimePlugins": expected_managed_plugins(),
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize("kind", ["none", "int", "empty", "whitespace", "nul", "bytes", "missing", "symlink-root"])
+def test_bundle_sha256_rejects_invalid_and_symlink_roots(tmp_path, kind):
+    real = tmp_path / "real"
+    real.mkdir()
+    if kind == "none":
+        target = None
+    elif kind == "int":
+        target = 123
+    elif kind == "empty":
+        target = ""
+    elif kind == "whitespace":
+        target = "   "
+    elif kind == "nul":
+        target = str(real) + "\x00"
+    elif kind == "bytes":
+        target = os.fsencode(real)
+    elif kind == "missing":
+        target = tmp_path / "missing"
+    else:
+        target = tmp_path / "link"
+        target.symlink_to(real)
+    with pytest.raises(Hold, match="bundle root must be a directory"):
+        bundle_sha256(target)
+
+
+def test_bundle_sha256_rejects_deep_nesting(tmp_path):
+    import paseo_upgrade_policy as pp
+    current = tmp_path / "root"
+    current.mkdir()
+    for i in range(pp._MAX_BUNDLE_DEPTH + 1):
+        current = current / f"d{i}"
+        current.mkdir()
+    with pytest.raises(Hold, match="nesting exceeds limit"):
+        bundle_sha256(tmp_path / "root")
+
+
+def test_bundle_sha256_closes_fd_and_uses_cloexec(tmp_path, monkeypatch):
+    import paseo_upgrade_policy as pp
+    target = tmp_path / "file.txt"
+    target.write_bytes(b"ok")
+    flags_seen = []
+    real_open = os.open
+    def spy_open(path, flags, *args, **kwargs):
+        flags_seen.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+    closed = []
+    real_close = os.close
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+    def fail_fdopen(fd, mode):
+        raise OSError("fdopen failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", spy_close)
+    monkeypatch.setattr(pp.os, "fdopen", fail_fdopen)
+    with pytest.raises(Hold, match="cannot establish stable bundle closure"):
+        bundle_sha256(tmp_path)
+    assert flags_seen and all(f & getattr(os, "O_CLOEXEC", 0) == getattr(os, "O_CLOEXEC", 0) for f in flags_seen)
+    assert len(closed) == 1
+
+
+def test_read_policy_rejects_getpwuid_keyerror(protected_policy, monkeypatch):
+    pp, _, _ = protected_policy
+    def missing_user(uid):
+        raise KeyError(uid)
+    monkeypatch.setattr(pp.pwd, "getpwuid", missing_user)
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+
+
+@pytest.mark.parametrize("pw_dir", ["", "relative", "/account\x00", b"/account", "//account", "/account/../other", None])
+def test_read_policy_rejects_noncanonical_pw_dir(protected_policy, monkeypatch, pw_dir):
+    import types
+    pp, _, _ = protected_policy
+    monkeypatch.setattr(pp.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_dir=pw_dir))
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+
+
+def test_read_policy_rejects_json_recursion_error(protected_policy, monkeypatch):
+    pp, _, _ = protected_policy
+    def boom(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(pp.json, "loads", boom)
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"schemaVersion": NaN}',
+    b'{"schemaVersion": Infinity}',
+    b'{"schemaVersion": -Infinity}',
+])
+def test_read_policy_rejects_nonfinite_json(protected_policy, payload):
+    pp, file, _ = protected_policy
+    file.write_bytes(payload)
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+
+
+def test_read_policy_uses_cloexec_and_closes_leaf_fd_on_fdopen_error(protected_policy, monkeypatch):
+    pp, _, _ = protected_policy
+    flags_seen = []
+    real_open = pp.os.open
+    def spy_open(path, flags, *args, **kwargs):
+        flags_seen.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+    closed = []
+    real_close = pp.os.close
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+    def fail_fdopen(fd, mode):
+        raise OSError("fdopen failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", spy_close)
+    monkeypatch.setattr(pp.os, "fdopen", fail_fdopen)
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+    expected_flag = getattr(os, "O_CLOEXEC", 0)
+    assert flags_seen and all(f & expected_flag == expected_flag for f in flags_seen)
+    assert len(closed) == len(flags_seen)
+
+
+@pytest.mark.parametrize("operation", [["activate"], {"a": 1}, None, "", "   ", "activate\n", "activate\x7f", "activate\x85"])
+def test_grant_rejects_invalid_or_unhashable_operation(operation):
+    import paseo_upgrade_policy as pp
+    with pytest.raises(Hold, match="operation not authorized"):
+        pp.grant(_valid_policy_doc(), operation)
+
+
+@pytest.mark.parametrize("field,bad_value", [
+    ("transactionId", "tx\n1"),
+    ("transactionId", "tx\x001"),
+    ("transactionId", "tx\x7f"),
+    ("transactionId", "tx\x9f"),
+    ("version", "1.0\r"),
+    ("version", "1.0\x00"),
+    ("version", "1.0\x80"),
+])
+def test_grant_rejects_control_chars_in_operation_fields(field, bad_value):
+    import paseo_upgrade_policy as pp
+    doc = _valid_policy_doc()
+    doc["operations"]["activate"][field] = bad_value
+    with pytest.raises(Hold, match="invalid policy operation"):
+        pp.grant(doc, "activate")
+
+
+@pytest.mark.parametrize("op", [None, [], "bad", 123])
+def test_runtime_plugins_rejects_non_dict_op(op):
+    import paseo_upgrade_policy as pp
+    with pytest.raises(Hold, match="protected runtime plugin cohort missing"):
+        pp.runtime_plugins(op)
+
+
+@pytest.mark.parametrize("field,bad_value", [
+    ("pluginId", "ade\n"),
+    ("pluginId", "ade\x7f"),
+    ("pluginId", "ade\x85"),
+    ("sourcePath", "/immutable/ade/ade-yolo\n"),
+    ("sourcePath", "/immutable/ade/ade-yolo\x7f"),
+    ("sourcePath", "/immutable/ade/ade-yolo\x9f"),
+    ("snapshotRoot", "/immutable/ade\n"),
+])
+def test_runtime_plugins_rejects_control_chars(field, bad_value):
+    import paseo_upgrade_policy as pp
+    op = _valid_policy_doc()["operations"]["activate"]
+    op["runtimePlugins"][0][field] = bad_value
+    with pytest.raises(Hold):
+        pp.runtime_plugins(op)
+
+
+@pytest.mark.parametrize("kind", [
+    "none", "int", "empty", "whitespace", "nul", "bytes",
+    "bundle-symlink", "contents-symlink", "resources-symlink", "leaf-symlink",
+    "fifo", "oversized", "non-utf8", "deep-json", "nan", "infinity", "neg-infinity",
+])
+def test_marker_rejects_unsafe_or_malformed_inputs(tmp_path, kind):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path)
+    leaf = bundle / "Contents/Resources/managed-release.json"
+    if kind == "none":
+        target = None
+    elif kind == "int":
+        target = 123
+    elif kind == "empty":
+        target = ""
+    elif kind == "whitespace":
+        target = "   "
+    elif kind == "nul":
+        target = str(bundle) + "\x00"
+    elif kind == "bytes":
+        target = os.fsencode(bundle)
+    elif kind == "bundle-symlink":
+        target = tmp_path / "bundle-link"
+        target.symlink_to(bundle)
+    elif kind == "contents-symlink":
+        real_contents = tmp_path / "real-contents"
+        (bundle / "Contents").rename(real_contents)
+        (bundle / "Contents").symlink_to(real_contents)
+        target = bundle
+    elif kind == "resources-symlink":
+        real_res = tmp_path / "real-resources"
+        (bundle / "Contents/Resources").rename(real_res)
+        (bundle / "Contents/Resources").symlink_to(real_res)
+        target = bundle
+    elif kind == "leaf-symlink":
+        decoy = tmp_path / "decoy.json"
+        decoy.write_bytes(leaf.read_bytes())
+        leaf.unlink()
+        leaf.symlink_to(decoy)
+        target = bundle
+    elif kind == "fifo":
+        leaf.unlink()
+        os.mkfifo(leaf, 0o600)
+        target = bundle
+    elif kind == "oversized":
+        leaf.write_bytes(b" " * (pp._MAX_MARKER_BYTES + 1))
+        target = bundle
+    elif kind == "non-utf8":
+        leaf.write_bytes(b"\xff\xfe")
+        target = bundle
+    elif kind == "deep-json":
+        leaf.write_bytes(b"[" * 20000 + b"]" * 20000)
+        target = bundle
+    elif kind == "nan":
+        leaf.write_bytes(b'{"schemaVersion": NaN, "component": "paseo-desktop"}')
+        target = bundle
+    elif kind == "infinity":
+        leaf.write_bytes(b'{"schemaVersion": 1, "component": "paseo-desktop", "extra": Infinity}')
+        target = bundle
+    else:
+        leaf.write_bytes(b'{"schemaVersion": 1, "component": "paseo-desktop", "extra": -Infinity}')
+        target = bundle
+    if kind == "deep-json":
+        with pytest.raises(Hold, match="managed candidate marker missing|invalid managed candidate marker"):
+            pp.marker(target)
+    else:
+        with pytest.raises(Hold, match="managed candidate marker missing"):
+            pp.marker(target)
+
+
+def test_marker_rejects_json_recursion_error(tmp_path, monkeypatch):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path)
+    def boom(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(pp.json, "loads", boom)
+    with pytest.raises(Hold, match="managed candidate marker missing"):
+        pp.marker(bundle)
+
+
+def test_marker_uses_cloexec_and_closes_leaf_fd_on_fdopen_error(tmp_path, monkeypatch):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path)
+    pp.marker(bundle)
+    flags_seen = []
+    real_open = pp.os.open
+    def spy_open(path, flags, *args, **kwargs):
+        flags_seen.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+    closed = []
+    real_close = pp.os.close
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+    def fail_fdopen(fd, mode):
+        raise OSError("fdopen failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", spy_close)
+    monkeypatch.setattr(pp.os, "fdopen", fail_fdopen)
+    with pytest.raises(Hold, match="managed candidate marker missing"):
+        pp.marker(bundle)
+    expected_flag = getattr(os, "O_CLOEXEC", 0)
+    assert flags_seen and all(f & expected_flag == expected_flag for f in flags_seen)
+    assert len(closed) == len(flags_seen)
+
+
+def test_read_policy_close_oserror_closes_remaining_fds_and_preserves_hold(protected_policy, monkeypatch):
+    pp, file, _ = protected_policy
+    file.write_text("{", encoding="utf-8")
+    dir_fds = []
+    real_open = pp.os.open
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            dir_fds.append(fd)
+        return fd
+    closed = []
+    real_close = pp.os.close
+    def flaky_close(fd):
+        closed.append(fd)
+        real_close(fd)
+        if fd == dir_fds[-1]:
+            raise OSError("close failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", flaky_close)
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+    assert len(dir_fds) >= 2
+    assert closed == list(reversed(dir_fds))
+
+
+def test_marker_close_oserror_closes_remaining_fds_and_preserves_hold(tmp_path, monkeypatch):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path, payload=b"{")
+    dir_fds = []
+    real_open = pp.os.open
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            dir_fds.append(fd)
+        return fd
+    closed = []
+    real_close = pp.os.close
+    def flaky_close(fd):
+        closed.append(fd)
+        real_close(fd)
+        if fd == dir_fds[-1]:
+            raise OSError("close failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", flaky_close)
+    with pytest.raises(Hold, match="managed candidate marker missing"):
+        pp.marker(bundle)
+    assert len(dir_fds) == 3
+    assert closed == list(reversed(dir_fds))
+
+
+def test_marker_rejects_duplicate_keys(tmp_path):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path, payload=b'{"schemaVersion": 2, "schemaVersion": 1, "component": "paseo-desktop"}')
+    with pytest.raises(Hold, match="duplicate JSON key"):
+        pp.marker(bundle)
