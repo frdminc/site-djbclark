@@ -796,3 +796,627 @@ def test_force_push_falls_back_to_recent_first_parent_commits(repo):
     assert direct in commits and head in commits
     assert direct in [c for c, _ in offenders]
     assert consent.pushed_commits(str(repo), "f" * 40, head)[-1] == head
+
+
+# ---- hardening guards ----------------------------------------------------------------------
+
+
+def _join(*parts):
+    return "".join(parts)
+
+
+def test_read_and_artifact_fail_closed_on_symlink_fifo_oversize_and_controls(tmp_path):
+    target = tmp_path / "secret.txt"
+    target.write_text("leaked\n", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    assert consent.read(str(link)) == "(not produced)"
+
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    assert consent.read(str(fifo)) == "(not produced)"
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    assert consent.read(str(sub)) == "(not produced)"
+
+    for bad_char in ("\x85", "\u2028", "\u2029", "\u202e", "\ud800", "\n"):
+        assert consent.read(str(tmp_path / f"bad{bad_char}name")) == "(not produced)"
+
+    dfd = consent._open_dir_nofollow(str(tmp_path))
+    try:
+        big = tmp_path / "big.txt"
+        big.write_text("x" * 64, encoding="utf-8")
+        assert consent._read_in_dir(dfd, "big.txt", max_bytes=32) == "(not produced)"
+    finally:
+        os.close(dfd)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "authority.md").write_text("ok\n", encoding="utf-8")
+    (work / "summary-base.json").write_text("{}\n", encoding="utf-8")
+    (work / "summary-head.json").write_text("{}\n", encoding="utf-8")
+    (work / "checks.txt").symlink_to(target)
+    (work / "effect.txt").write_text("ok\n", encoding="utf-8")
+    text, ok = consent.build_artifact(str(work), "vps-hub", "a" * 40, "b" * 40)
+    assert not ok and "do not approve" in text
+
+    work_link = tmp_path / "work-link"
+    work_link.symlink_to(work)
+    text2, ok2 = consent.build_artifact(str(work_link), "vps-hub", "a" * 40, "b" * 40)
+    assert not ok2 and "do not approve" in text2
+
+
+def test_atomic_write_and_safe_append_guards(tmp_path):
+    out = tmp_path / "artifact.md"
+    consent._atomic_write_text(str(out), "hello\n")
+    assert out.read_text(encoding="utf-8") == "hello\n"
+    assert (os.stat(out).st_mode & 0o777) == 0o600
+
+    target = tmp_path / "target.txt"
+    target.write_text("orig\n", encoding="utf-8")
+    link = tmp_path / "sym.md"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        consent._atomic_write_text(str(link), "evil\n")
+    assert target.read_text(encoding="utf-8") == "orig\n"
+
+    dir_link = tmp_path / "dir-sym"
+    dir_link.symlink_to(tmp_path)
+    with pytest.raises(OSError):
+        consent._atomic_write_text(str(dir_link / "x.md"), "evil\n")
+    with pytest.raises(OSError):
+        consent._safe_append_text(str(dir_link / "x.md"), "evil\n")
+
+    fifo = tmp_path / "out.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        consent._atomic_write_text(str(fifo), "evil\n")
+    with pytest.raises(OSError):
+        consent._safe_append_text(str(fifo), "evil\n")
+
+    with pytest.raises(OSError):
+        consent._safe_append_text(str(link), "evil\n")
+    assert target.read_text(encoding="utf-8") == "orig\n"
+
+    for bad_char in ("\x85", "\u2028", "\u2029", "\u202e", "\ud800", "\n"):
+        with pytest.raises(ValueError):
+            consent._atomic_write_text(str(tmp_path / f"a{bad_char}b"), "x")
+        with pytest.raises(ValueError):
+            consent._safe_append_text(str(tmp_path / f"a{bad_char}b"), "x")
+
+
+def test_decide_refuses_symlink_github_output(repo, tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.write_text("keep\n", encoding="utf-8")
+    link = tmp_path / "gh_out"
+    link.symlink_to(target)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(link))
+    base = run(repo, "rev-parse", "HEAD")
+    head = commit(repo, {"README.md": "changed\n"})
+    with pytest.raises(OSError):
+        consent.main(
+            ["decide", "--mode", "pr", "--repo", str(repo), "--base", base, "--head", head]
+        )
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize(
+    "bad_rev",
+    [
+        "",
+        None,
+        True,
+        123,
+        "--upload-pack=x",
+        "a..b",
+        "HEAD@{0}",
+        "HEAD:path",
+        "master\n",
+        "master\x85",
+        "master\u2028",
+        "master\u2029",
+        "master\u202e",
+        "master\ud800",
+        "/abs",
+        "foo.lock",
+        "a//b",
+    ],
+)
+def test_validate_rev_rejects_malformed_and_control_inputs(bad_rev):
+    with pytest.raises(ValueError):
+        consent._validate_rev(bad_rev)
+
+
+@pytest.mark.parametrize(
+    "url,old,new",
+    [
+        ("https://github.com/o/r.git", True, rev40("b2")),
+        ("https://github.com/o/r.git", None, rev40("b2")),
+        ("https://github.com/o/r.git", "0" * 40, rev40("b2")),
+        ("https://github.com/o/r.git", rev40("b1"), "0" * 40),
+        ("https://user@github.com/o/r.git", rev40("b1"), rev40("b2")),
+        ("https://github.com/o/r.git?ref=main", rev40("b1"), rev40("b2")),
+        ("https://github.com/o/r.git#frag", rev40("b1"), rev40("b2")),
+        ("https://github.com/o/../evil", rev40("b1"), rev40("b2")),
+        ("https://github.com/-bad/r.git", rev40("b1"), rev40("b2")),
+        ("https://example.com:99999/r.git", rev40("b1"), rev40("b2")),
+        ("https://example.com:abc/r.git", rev40("b1"), rev40("b2")),
+        ("https://github.com/o/r.git\u202e", rev40("b1"), rev40("b2")),
+        ("https://github.com/o/r.git\u2028", rev40("b1"), rev40("b2")),
+        ("https://github.com/o/r.git\x85", rev40("b1"), rev40("b2")),
+        ("https://github.com/o\\r.git", rev40("b1"), rev40("b2")),
+        (_join("ssh://u:", "synthP", "@example.com/r.git"), rev40("b1"), rev40("b2")),
+        (123, rev40("b1"), rev40("b2")),
+    ],
+)
+def test_valid_input_rejects_edge_cases(url, old, new):
+    assert not consent.valid_input(url, old, new)
+
+
+def test_valid_input_accepts_https_and_ssh_git_urls():
+    assert consent.valid_input("https://github.com/o/r.git", rev40("a1"), rev40("b2"))
+    assert consent.valid_input("ssh://git@github.com/o/r.git", rev40("a1"), rev40("b2"))
+
+
+def test_git_env_validates_home_strips_dangerous_vars_and_scopes_token(monkeypatch):
+    monkeypatch.setenv("GIT_SSH_COMMAND", "echo evil")
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", "echo evil")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "9")
+    monkeypatch.setenv("LD_PRELOAD", "/tmp/evil.so")
+    monkeypatch.setenv("GH_TOKEN", "should-not-leak-to-git")
+    tok = _join("syn", "tok", "12345")
+    env = consent.git_env("https://github.com/o/r.git", tok)
+    assert "GIT_SSH_COMMAND" not in env
+    assert "GIT_EXTERNAL_DIFF" not in env
+    assert "LD_PRELOAD" not in env
+    assert "GH_TOKEN" not in env
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_ALLOW_PROTOCOL"] == "https:ssh"
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+
+    for other_url in (
+        "https://github.com.evil.example/o/r.git",
+        "https://user@github.com/o/r.git",
+        "http://github.com/o/r.git",
+    ):
+        other_env = consent.git_env(other_url, tok)
+        assert "GIT_CONFIG_KEY_0" not in other_env
+
+    for bad_home in (
+        "relative/home",
+        "/tmp/bad\x85",
+        "/tmp/bad\u2028",
+        "/tmp/bad\u2029",
+        "/tmp/bad\u202e",
+        "/tmp/bad\n",
+    ):
+        monkeypatch.setenv("HOME", bad_home)
+        with pytest.raises(ValueError):
+            consent.git_env("https://github.com/o/r.git", None)
+    with pytest.raises(ValueError):
+        consent._validate_env_vars({"HOME": "/tmp/bad\ud800"})
+
+    monkeypatch.setenv("HOME", "/tmp")
+    with pytest.raises(ValueError):
+        consent.git_env("https://github.com/o/r.git", "bad\ntok")
+
+
+def test_authority_handles_malformed_lock_and_nixpkgs_rev_and_fences(repo):
+    base = run(repo, "rev-parse", "HEAD")
+
+    # Malformed JSON
+    head_bad_json = commit(repo, {"nixos/flake.lock": "{not json"})
+    text, _, complete = consent.build_authority(str(repo), base, head_bad_json)
+    assert not complete and "AUTHORITY INCOMPLETE" in text
+
+    # Non-dict root
+    head_list = commit(repo, {"nixos/flake.lock": "[]"})
+    text, _, complete = consent.build_authority(str(repo), base, head_list)
+    assert not complete and "AUTHORITY INCOMPLETE" in text
+
+    # Non-string field
+    bad_field = json.loads(lock(nixpkgs="a1", other="b2"))
+    bad_field["nodes"]["other"]["locked"]["rev"] = True
+    head_bad_field = commit(repo, {"nixos/flake.lock": json.dumps(bad_field)})
+    text, _, complete = consent.build_authority(str(repo), base, head_bad_field)
+    assert not complete and "AUTHORITY INCOMPLETE" in text
+
+    # Malformed nixpkgs rev
+    bad_np = json.loads(lock(nixpkgs="a1", other="b1"))
+    bad_np["nodes"]["nixpkgs"]["locked"]["rev"] = "--bad"
+    head_bad_np = commit(repo, {"nixos/flake.lock": json.dumps(bad_np)})
+    text, _, complete = consent.build_authority(str(repo), base, head_bad_np)
+    assert not complete and "unexpected rev or url" in text
+
+    # Dynamic fence prevents breakout when content contains 4+ backticks
+    payload = "before\n````\ninjected\n````\nafter"
+    block = consent.fenced(payload, "diff")
+    assert block.startswith("`````diff\n") and block.rstrip().endswith("\n`````")
+
+
+def test_artifact_checks_validation_and_execd_enabled_question(tmp_path):
+    (tmp_path / "authority.md").write_text("auth\n", encoding="utf-8")
+    (tmp_path / "summary-base.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "summary-head.json").write_text(
+        '{"enable":true,"execd":{"enable":true}}\n', encoding="utf-8"
+    )
+    (tmp_path / "effect.txt").write_text("ok\n", encoding="utf-8")
+
+    for bad_checks in (
+        "check 1: PASS\ncheck 1: PASS\ncheck 2 mentioned\n",
+        "check 1: PASS\ncheck 2: PASS\ncheck 1: UNKNOWN\n",
+        "check 1: PASS\ncheck 2: WARN\n",
+    ):
+        (tmp_path / "checks.txt").write_text(bad_checks, encoding="utf-8")
+        text, ok = consent.build_artifact(str(tmp_path), "vps-hub", "a" * 40, "b" * 40)
+        assert not ok and "do not approve" in text
+
+    (tmp_path / "checks.txt").write_text(
+        "check 1: PASS\ncheck 2: PASS\n", encoding="utf-8"
+    )
+    text, ok = consent.build_artifact(str(tmp_path), "vps-hub", "a" * 40, "b" * 40)
+    assert ok and "ENABLED" in text
+
+    (tmp_path / "summary-head.json").write_text("[1, 2]\n", encoding="utf-8")
+    _, ok_list = consent.build_artifact(str(tmp_path), "vps-hub", "a" * 40, "b" * 40)
+    assert not ok_list
+
+
+def test_merged_prs_and_known_before_strict_validation(repo):
+    for slug in ("../r", "-o/r", "o/r/x", "o/\u2028r", 123):
+        with pytest.raises(ValueError):
+            consent.merged_prs(slug, "abc", attempts=1)
+    for bad_sha in ("--arg", "../x", "a", "xyz"):
+        with pytest.raises(ValueError):
+            consent.merged_prs("o/r", bad_sha, attempts=1)
+    for bad_branch in ("-m", "a..b", "a\u2028b", True):
+        with pytest.raises(ValueError):
+            consent.merged_prs("o/r", "abc", default_branch=bad_branch, attempts=1)
+    with pytest.raises(ValueError):
+        consent.merged_prs("o/r", "abc", attempts=True)
+
+    # Non-list JSON and malformed PR entries raise; non-str merged_at is ignored (fail closed).
+    for body in ("{}", "[1]", '[{"merged_at": "2026-01-01T00:00:00Z", "base": {"ref": "master"}}]'):
+        with pytest.raises(RuntimeError):
+            consent.merged_prs(
+                "o/r",
+                "abc",
+                attempts=1,
+                run=lambda argv, _body=body, **kw: subprocess.CompletedProcess(
+                    argv, 0, stdout=_body, stderr=""
+                ),
+            )
+    assert (
+        consent.merged_prs(
+            "o/r",
+            "abc",
+            attempts=1,
+            run=lambda argv, **kw: subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout='[{"merged_at": true, "base": {"ref": "master"}, "html_url": "u"}]',
+                stderr="",
+            ),
+        )
+        == []
+    )
+
+    with pytest.raises(ValueError):
+        consent.known_before(str(repo), "--upload-pack=x")
+    with pytest.raises(ValueError):
+        consent.known_before(str(repo), 123)
+    assert not consent.known_before(str(repo), "")
+    assert not consent.known_before(str(repo), "0" * 40)
+
+
+def test_run_bounded_enforces_timeout_output_cap_and_replace_decode():
+    env = consent._base_env(consent._GIT_ENV_ALLOWLIST)
+    with pytest.raises(subprocess.TimeoutExpired):
+        consent._run_bounded(["python3", "-c", "import time; time.sleep(5)"], env=env, timeout=0.2)
+    with pytest.raises(RuntimeError, match="exceeded"):
+        consent._run_bounded(
+            ["python3", "-c", "print('A' * 4096)"], env=env, timeout=5, max_stdout=128
+        )
+    r = consent._run_bounded(
+        ["python3", "-c", "import sys; sys.stdout.buffer.write(b'ok\\xffend')"],
+        env=env,
+        timeout=5,
+    )
+    assert r.returncode == 0 and "ok\ufffdend" == r.stdout
+
+
+def test_touches_handles_literal_pathspec_filename(repo):
+    base = run(repo, "rev-parse", "HEAD")
+    head = commit(repo, {"nixos/:(literal)odd.nix": "{ x = services.cfengine-tendcf; }\n"})
+    reasons = consent.touches(str(repo), base, head, "push")
+    assert reasons and "odd.nix" in reasons[0]
+
+
+def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
+    import time
+    import urllib.parse
+
+    s = consent.sanitize_diagnostic
+    pw = _join("Synth", "Pass", "9zQ", "7xK", "2mP")
+    tok = _join("tok", "Val", "88", "44", "22", "99", "zz")
+    b64 = _join("ZHVt", "bXlV", "c2Vy", "OmR1", "bW15", "UGFz", "czk5")
+    key_body = _join("!@#", "non-base64-", "synthetic-key-material-", "987654321")
+    hex32 = "a1b2c3d4" * 4
+    hex40 = "deadbeef" * 5
+    sig_hex = _join("9f8e7d6c", "5b4a3928", "1706f5e4", "d3c2b1a0")
+    aws_id = _join("AK", "IA", "0123456789ABCDEF")
+    aws_sts = _join("AS", "IA", "FEDCBA9876543210")
+    ghp = _join("gh", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4")
+    ghpat = _join("github_", "pat_", "11ABCDEFG_", "0123456789abcdefghijklmnop")
+
+    secret_cases = [
+        (_join("https://alice:", pw, "@example.com/r.git"), pw),
+        (_join("http://alice:", pw, "@example.com/a"), pw),
+        (_join("ssh://alice:", pw, "@example.com/r.git"), pw),
+        (_join("postgres://dbu:", pw, "@db.internal:5432/app"), pw),
+        (_join("redis://:", pw, "@cache.internal:6379/0"), pw),
+        (_join("https://", tok, "@github.com/o/r.git"), tok),
+        (_join("https://alice:", "/", "@example.com/p"), "alice:/@"),
+        (_join("https://alice:", "//", "@example.com/p"), "alice://@"),
+        (_join("https://alice:", pw, "/tail@example.com/p"), pw),
+        (_join("https://alice:", pw, "@mid@example.com/p"), pw),
+        (_join("https://alice:", pw, "%40mid@example.com/p"), pw),
+        (_join("https://alice:", pw, "%2f@example.com/p"), pw),
+        (_join("https://alice:", pw, "?x@example.com/p"), pw),
+        (_join("https://alice:", pw, "#x@example.com/p"), pw),
+        (_join("https://[REDACTED]:", pw, "@example.com/p"), pw),
+        (_join("https://alice:[REDACTED]", pw, "@example.com/p"), pw),
+        (_join("https://alice:", pw, "[REDACTED]@example.com/p"), pw),
+        (_join("https://[REDACTED]", pw, "@example.com/p"), pw),
+        (
+            _join(
+                "https://site.example/?next=",
+                urllib.parse.quote(_join("https://alice:", pw, "@evil.example/"), safe=""),
+            ),
+            urllib.parse.quote(pw, safe=""),
+        ),
+        (
+            _join(
+                "https://site.example/?next=",
+                urllib.parse.quote(
+                    urllib.parse.quote(_join("https://alice:", pw, "@evil.example/"), safe=""),
+                    safe="",
+                ),
+            ),
+            urllib.parse.quote(pw, safe=""),
+        ),
+        (
+            _join(
+                "https://site.example/?next=",
+                urllib.parse.quote(_join("https://alice:", pw, "/@evil.example/"), safe=""),
+            ),
+            urllib.parse.quote(pw, safe=""),
+        ),
+        (_join("?next=", urllib.parse.quote(_join("alice:", pw, "@evil.example"), safe="")), urllib.parse.quote(pw, safe="")),
+        (_join("?next=", urllib.parse.quote(_join("//alice:", pw, "@evil.example"), safe="")), urllib.parse.quote(pw, safe="")),
+        (
+            _join(
+                "?next=",
+                urllib.parse.quote(
+                    urllib.parse.quote(_join("//alice:", pw, "@evil.example"), safe=""), safe=""
+                ),
+            ),
+            urllib.parse.quote(pw, safe=""),
+        ),
+        (_join("next=//alice:", pw, "@evil.example/x"), pw),
+        (_join("=//alice:", pw, "@evil.example/x"), pw),
+        (_join("href=//alice:", pw, "/@evil.example/x"), pw),
+        (
+            _join(
+                "https://site.example/?next=",
+                urllib.parse.quote(
+                    urllib.parse.quote(_join("https://evil.example/?token=", tok), safe=""),
+                    safe="",
+                ),
+            ),
+            tok,
+        ),
+        (_join("https://api.example/v1?x=1&token=", tok, "&y=2"), tok),
+        (_join("https://s3.example/obj?X-Amz-Signature=", sig_hex), sig_hex),
+        (_join("Authorization: ", "Bea", "rer ", tok), tok),
+        (_join("Bea", "rer [REDACTED]", tok), tok),
+        (_join("Authorization: ", "Ba", "sic ", b64), b64),
+        (_join("Ba", "sic [REDACTED]", b64), b64),
+        (_join("Authorization: ", "Dig", 'est username="bob", ', 'response="', hex32, '"'), hex32),
+        (_join("Authorization: ", "Dig", "est [REDACTED]extra"), "extra"),
+        (_join("Authorization: AWS4-HMAC-SHA256 ", "Creden", "tial=", aws_id, "/20261221/us-east-1/s3/", "aws4_", "request, ", "Signa", "ture=", sig_hex), sig_hex),
+        (_join("Authorization: AWS4-HMAC-SHA256 [REDACTED]extra, ", "Signa", "ture=", sig_hex), sig_hex),
+        (_join("-----BEGIN ", "RSA ", "PRI", "VATE ", "KEY-----\n", key_body, "\n-----END ", "RSA ", "PRI", "VATE ", "KEY-----"), key_body),
+        (_join("-----BEGIN ", "OPENSSH ", "PRI", "VATE ", "KEY-----\n", key_body), key_body),
+        (_join("-----", "BE", "GIN ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----\n", key_body, "\n-----", "E", "ND ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----"), key_body),
+        (_join("-----", "BE", "GIN ", "X-TEST-", "SEC", "RET ", "KEY-----\n", key_body, "\n-----", "E", "ND ", "CERTI", "FICATE-----\n", key_body, "2\n-----", "E", "ND ", "X-TEST-", "SEC", "RET ", "KEY-----"), key_body),
+        (_join("-----", "BE", "GIN ", "FOO------", "BE", "GIN ", "PRI", "VATE ", "KEY-----\n", key_body), key_body),
+        (_join(_join("-----", "BE", "GIN ") * 100, "PRI", "VATE ", "KEY-----\n", key_body, "\n-----", "E", "ND ", "PRI", "VATE ", "KEY-----"), key_body),
+        (_join("pass", "word=", pw), pw),
+        (_join("pass", "word=[REDACTED]", pw), pw),
+        (_join("curl ", "-u ", "alice", ":", pw, " https://example.com"), pw),
+        (_join("x-access-token:", tok), tok),
+        (_join("err ", ghp), ghp),
+        (_join("err ", ghpat), ghpat),
+        (_join("err ", aws_id), aws_id),
+        (_join("err ", aws_sts), aws_sts),
+        (_join("err ", "gl", "pat-", "0123456789abcdefghij"), "0123456789abcdefghij"),
+        (_join("err ", "sk-", "proj-", "0123456789abcdefghijklmnop"), "0123456789abcdefghijklmnop"),
+        (_join("err ", "AI", "za", "0123456789abcdef0123456789abcdef012"), "0123456789abcdef012"),
+        (_join("err ", "eyJ", "hbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "sigPart123456"), "sigPart123456"),
+        (_join("gh", "\x1b[31m", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"), "a1B2c3D4e5F6"),
+        (_join("Bea", "\u202e", "rer ", tok), tok),
+        (_join("https://a.example/x;", "https://", "alice:", pw, "@b.example/y"), pw),
+        (_join("https://", "alice:", pw, "@a.example;", "https://", "bob:", pw, "@b.example"), pw),
+        (_join("alice", ":", pw, "@/"), pw),
+        (_join("alice", ":", pw, "/@"), pw),
+        (_join("alice", ":", pw, "/@host.example"), pw),
+        (_join("?next=", "alice", ":", pw, "@/"), pw),
+        (_join("?next=", urllib.parse.quote(_join("alice", ":", pw, "@/"), safe="")), urllib.parse.quote(pw, safe="")),
+        (_join("https://a.example/", "alice", ":", pw, "@/"), pw),
+        (_join("https://proxy.example/fetch/", "https://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("https://proxy.example:8080/fetch/", "https://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("https://", "u:", "v://", "@evil.example/p"), "u:v"),
+        (_join("https://e.example/?access", "%255F", "token=", tok), tok),
+        (_join("https://e.example/app;", "jsess", "ionid=", tok), tok),
+        (_join("https://e.example/app;", "jsess", "ionid=", tok, "?a=1"), tok),
+        (_join("/app;", "jsess", "ionid=", tok), tok),
+        (_join("%23", "id_", "token%3D", tok), tok),
+        (_join("%2523", "id_", "token%253D", tok), tok),
+        (_join("https://e.example/%2523", "id_", "token%253D", tok), tok),
+        (_join("https://e.example/?foo&%23", "id_", "token%3D", tok), tok),
+        (_join("https://e.example/?foo=1;", "jsess", "ionid=", tok), tok),
+        (_join('"', "Authori", 'zation": "', "Bea", "rer ", tok, '"'), tok),
+        (_join("Authori", 'zation: "', "Custom", "Scheme ", tok, '"'), tok),
+        (_join('{\\"', "Authori", 'zation\\":\\"', "Bea", "rer ", tok, '\\"}'), tok),
+        (_join('{\\"', "Authori", 'zation\\":\\"', tok, '\\"}'), tok),
+        (_join('{\\"', "proxy-", "authori", 'zation\\":\\"', "Ha", 'wk id=\\\\\\"a\\\\\\", mac=\\\\\\"', tok, '\\\\\\"\\"}'), tok),
+        (_join("Authori", "zation: ", "Ha", 'wk id="abc", mac="', tok, '"'), tok),
+        (_join("Authori", "zation: ", "Custom", "Scheme ", tok), tok),
+        (_join("Proxy-", "Authori", "zation: ", "Ha", 'wk id="abc", mac="', tok, '"'), tok),
+        (_join("Proxy-", "Authori", "zation: ", "Custom", "Scheme ", tok), tok),
+        (_join("Ha", 'wk id="abc", mac="', tok, '"'), tok),
+        (_join("Authori", "zation: ", "Bea", "rer [REDACTED] ", tok), tok),
+        (_join("Authori", "zation: [REDACTED] ", tok), tok),
+        (_join("[REDACTED]://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("https://[REDACTED]://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("Proxy-", "Authori", "zation: ", "Ba", "sic [REDACTED] ", tok), tok),
+        (_join('{"', "Authori", 'zation":"', "Bea", "rer [REDACTED] ", tok, '"}'), tok),
+        (_join("Authori", 'zation: "[REDACTED]" ', tok), tok),
+        (_join("Authori", "zation: ", "Bea", 'rer "[REDACTED]" ', tok), tok),
+        (_join("Authori", "zation: ", "Bea", 'rer [REDACTED] "', tok, '"'), tok),
+        (_join("Authori", 'zation: [REDACTED]" ', tok), tok),
+        (_join("Authori", "zation: [[REDACTED]] ", tok), tok),
+        (_join("Authori", "zation: ", "Bea", "rer [[REDACTED]] ", tok), tok),
+        (_join("Bea", "rer [REDACTED] ", tok), tok),
+        (_join("Ba", "sic [REDACTED] ", b64), b64),
+        (_join("Dig", 'est [REDACTED] username="a", response="', tok, '"'), tok),
+        (_join("to", "ken=//", tok), tok),
+        (_join("url=//", "alice:", pw, "@evil.example/x"), pw),
+        (_join("?next=//", "alice:", pw, "@evil.example/x"), pw),
+        (_join("=//", pw, "@evil.example/x"), pw),
+    ]
+    for inp, forbidden in secret_cases:
+        out = s(inp)
+        assert forbidden not in out, (inp, out)
+        assert s(out) == out
+        if inp.startswith(
+            (
+                _join("Authori", "zation: [[REDACTED]]"),
+                _join("Authori", "zation: ", "Bea", "rer [[REDACTED]]"),
+            )
+        ):
+            assert "]]" not in out, (inp, out)
+
+    ansi_cases = [
+        ("\x1b[31mred\x1b[0m", "red"),
+        ("\x1b[2J\x1b[Hhi", "hi"),
+        ("\x1b[?25lhi", "hi"),
+        ("\x9b31mhi\x9b0m", "hi"),
+        ("ok\x1b[31;1", "ok"),
+        ("\x1b]0;evil\x07ok", "ok"),
+        ("\x1b]0;evil\x1b\\ok", "ok"),
+        ("\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", "click"),
+        ("\x9d0;evil\x9cok", "ok"),
+        ("ok\x1b]0;unterminated", "ok"),
+        ("\x1bP1$q\x1b\\ok", "ok"),
+        ("\x90payload\x9cok", "ok"),
+        ("ok\x1bP1$qunterm", "ok"),
+        ("\x1bXsos\x1b\\ok", "ok"),
+        ("\x1b^pm\x1b\\ok", "ok"),
+        ("\x1b_apc\x1b\\ok", "ok"),
+        ("ok\x1b_unterm", "ok"),
+        ("\x1b(Bok", "ok"),
+        ("\x1bMok\x1b7\x1bc", "ok"),
+        ("ok\x1b", "ok"),
+        ("a\x00\x07\x08\x18\x1a\x1f\x7fb", "ab"),
+        ("a\r\nb\tc\vd\fe", "a b c d e"),
+        ("a\x85b", "a b"),
+        ("a\u2028b\u2029c", "a b c"),
+        ("a\u202a\u202b\u202c\u202d\u202eb", "ab"),
+        ("a\u2066\u2067\u2068\u2069\u200e\u200f\u061cb", "ab"),
+        ("a\u200b\u200c\u200d\u2060\ufeff\u00ad\ud800\U000e0041b", "ab"),
+    ]
+    for inp, expected in ansi_cases:
+        out = s(inp)
+        assert out == expected, (inp, out)
+        assert s(out) == out
+
+    preserve_cases = [
+        "https://github.com/frdminc/site-djbclark.git",
+        "https://github.com/NixOS/nixpkgs/compare/a1a1a1a1a1a1...b2b2b2b2b2b2",
+        "ssh://git@github.com/frdminc/site-djbclark.git",
+        "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        f"/nix/store/{hex32}-cfengine-tendcf-3.24",
+        f"git diff failed (128): fatal: bad object {hex40}",
+        "basic usage: bearer of good news, digest report ready, code=1",
+        "basic settings for users",
+        "https://example.com/pkg/@scope/name?ref=master&tab=readme",
+        "ci@example.invalid",
+        "https://example.com:8443/api/v1/status",
+        "https://[::1]:8443/@scope/pkg",
+        _join('{"', "Authori", 'zation": "', "Bea", 'rer [REDACTED]", "ok": true}'),
+        _join("Authori", "zation: ", "Bea", "rer [REDACTED] Host: example.com"),
+        _join("-----", "BE", "GIN ", "CERTI", "FICATE----- MIIB -----", "E", "ND ", "CERTI", "FICATE-----"),
+    ]
+    for inp in preserve_cases:
+        assert s(inp) == inp
+
+    hyph_pem = _join(
+        "-----", "BE", "GIN ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----\n",
+        key_body,
+        "\n-----", "E", "ND ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----\nafter",
+    )
+    assert s(hyph_pem) == "[REDACTED] after"
+
+    adv_cases = [
+        "https://" + "a" * 60000,
+        "a:" * 30000,
+        "https://" + "a:" * 25000 + "@h",
+        "https://u:" + "/" * 55000 + "@h",
+        "?next=" + "%25" * 20000,
+        "https://e.com/?" + "a=1&" * 15000,
+        "\x1b]0;" + "x" * 55000,
+        "\x1b]0;" + "\x1b" * 55000,
+        "\x1bP" + "x" * 55000,
+        "\x1b[" + "1;" * 28000,
+        "\x1b[31m" * 12000,
+        "\u202e" * 55000,
+        _join("-----BEGIN ", "RSA ", "PRI", "VATE ", "KEY-----") + "A" * 55000,
+        _join("-----BEGIN ", "PRI", "VATE ", "KEY-----") * 2000,
+        "https:// " * 7000,
+        "https://a.com," * 4500,
+        "https://a.com;" * 3600,
+        "https://a.com/" * 3600,
+        "https://u:p@a.com," * 3500,
+        "=//" * 18000,
+        "[REDACTED]" * 5500,
+        _join("pass", "word=") + "a" * 55000,
+        _join("Authori", "zation: ") + "a\n" * 25000,
+        _join("Authori", "zation: ") + "a:b\n" * 12500,
+        _join("Authori", 'zation: "') + '\\"' * 25000,
+    ]
+    for inp in adv_cases:
+        t0 = time.perf_counter()
+        out = s(inp)
+        dt = time.perf_counter() - t0
+        assert dt < 0.1, f"len={len(inp)} took {dt:.4f}s"
+        assert s(out) == out
+
+    pem_adv_cases = [
+        _join("-----", "BE", "GIN ") * 4500,
+        _join("-----", "BE", "GIN ") + _join("PRI", "VATE ", "KEY ") * 4500,
+        _join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY-----")
+        + _join("-----", "E", "ND ") * 4500,
+        _join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY-----\n", key_body, "\n")
+        + _join("-----", "E", "ND ") * 4500
+        + _join("PRI", "VATE ", "KEY-----"),
+    ]
+    for inp in pem_adv_cases:
+        t0 = time.perf_counter()
+        out = s(inp)
+        dt = time.perf_counter() - t0
+        assert dt < 0.05, f"pem len={len(inp)} took {dt:.4f}s"
+        assert key_body not in out
+        assert s(out) == out
