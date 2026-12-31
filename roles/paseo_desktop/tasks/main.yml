@@ -9,6 +9,23 @@
     msg: "brew install --cask paseo first (brew/fragments/paseo.yml)"
   when: not _paseo_desktop_cli.stat.exists
 
+- name: Check for the shared ADE host installer
+  ansible.builtin.stat:
+    path: "{{ paseo_desktop_ade_checkout }}/bin/ade_parity_install.py"
+  register: _paseo_desktop_ade_installer
+
+- name: Provision the Paseo user environment
+  ansible.builtin.command:
+    argv: >-
+      {{ [paseo_desktop_ade_checkout ~ '/bin/ade-user-install', 'host-parity',
+          '--apply', '--json'] + _paseo_ade_account_args }}
+  vars:
+    _paseo_ade_account_args: >-
+      {{ paseo_desktop_ade_claude_accounts | map('regex_replace', '^', '--claude-account=') | list }}
+  register: _paseo_desktop_ade_parity
+  changed_when: _paseo_desktop_ade_parity.rc == 0 and (_paseo_desktop_ade_parity.stdout | from_json).changed
+  when: _paseo_desktop_ade_installer.stat.exists
+
 - name: Read the daemon config
   ansible.builtin.command:
     argv: ["{{ paseo_desktop_cli }}", daemon, config, get, --json]
