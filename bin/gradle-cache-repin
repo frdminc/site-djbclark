@@ -87,16 +87,16 @@ def resolve():
     _, body = http(f"https://ghcr.io/token?scope=repository:{UPSTREAM}:pull")
     token = json.loads(body)["token"]
     hdrs, _ = http(
-        f"https://ghcr.io/v2/{UPSTREAM}/manifests/{version}",
+        f"https://ghcr.io/v2/{UPSTREAM}/manifests/{tag}",
         {"Authorization": f"Bearer {token}", "Accept": ", ".join(INDEX_TYPES)},
         method="HEAD",
     )
     ctype = hdrs.get("Content-Type", "")
     if ctype not in INDEX_TYPES:
-        die(f"{IMAGE}:{version} is {ctype!r}, not a multi-platform index")
+        die(f"{IMAGE}:{tag} is {ctype!r}, not a multi-platform index")
     digest = hdrs.get("Docker-Content-Digest", "")
     if not DIGEST_RE.fullmatch(digest):
-        die(f"{IMAGE}:{version}: bad Docker-Content-Digest {digest!r}")
+        die(f"{IMAGE}:{tag}: bad Docker-Content-Digest {digest!r}")
     print(f"tag={tag}\nversion={version}\ndigest={digest}")
 
 

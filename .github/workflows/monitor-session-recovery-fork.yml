@@ -34,7 +34,6 @@ env:
   UPSTREAM_REPO: sm1ee/paseo-session-recovery
   UPSTREAM_BRANCH: main
   UPSTREAM_PR: "14"
-  FORK_REPO: djbclark/paseo-session-recovery
   FORK_BRANCH: fix/accept-newer-prereleases
   REGISTRY_URL: https://plugins.paseo.sh
   REGISTRY_ID: sm1ee/session-recovery
@@ -95,11 +94,41 @@ jobs:
               event="closed"
               printf -v text '%s\n%s' \
                 "⚠️ session-recovery: upstream closed the prerelease fix PR without merging ${pr_url}" \
-                "The installed plugin stays pinned to ${FORK_REPO} ${FORK_BRANCH}; decide whether to keep the fork."
+                "The installed plugin stays pinned to its current fork (${FORK_BRANCH}); decide whether to keep the fork."
               ;;
             OPEN)
-              compare=$(gh api \
-                "repos/${UPSTREAM_REPO}/compare/${UPSTREAM_BRANCH}...${FORK_REPO%%/*}:${FORK_REPO#*/}:${FORK_BRANCH}")
+              # GraphQL headRepository can be null. The REST Get a pull request
+              # endpoint exposes this public PR head without a repository-scoped token.
+              # Recheck PR identity and OPEN state in case the PR changed between reads;
+              # fail closed if the exact expected fork/repository/branch cannot be verified.
+              if ! head_pr=$(curl --disable --fail --silent --show-error --proto '=https' --max-time 30 \
+                  --header 'Accept: application/vnd.github+json' \
+                  "https://api.github.com/repos/${UPSTREAM_REPO}/pulls/${UPSTREAM_PR}"); then
+                echo "::error::could not read upstream PR head from REST"
+                exit 1
+              fi
+              if ! fork_owner=$(jq -ser --argjson number "$UPSTREAM_PR" \
+                  --arg repo "$UPSTREAM_REPO" --arg base "$UPSTREAM_BRANCH" \
+                  --arg name "${UPSTREAM_REPO#*/}" --arg branch "$FORK_BRANCH" '
+                    select(length == 1) | .[0]
+                    | select(.number == $number and .state == "open" and .merged == false
+                             and .base.repo.full_name == $repo and .base.ref == $base)
+                    | .head as $head
+                    | $head.repo.owner.login as $owner
+                    | select($owner | type == "string" and
+                             test("\\A[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?\\z"))
+                    | select($head.repo.fork == true and $head.repo.name == $name
+                             and $head.repo.full_name == ($owner + "/" + $name)
+                             and $head.ref == $branch and $head.label == ($owner + ":" + $branch))
+                    | $owner' <<<"$head_pr"); then
+                echo "::error::unexpected upstream PR identity, head repository or branch"
+                exit 1
+              fi
+              fork_name="${UPSTREAM_REPO#*/}"
+              fork_branch="$FORK_BRANCH"
+              fork_repo="${fork_owner}/${fork_name}"
+              compare_ref="${UPSTREAM_BRANCH}...${fork_owner}:${fork_name}:${fork_branch}"
+              compare=$(gh api "repos/${UPSTREAM_REPO}/compare/${compare_ref}")
               behind=$(jq -r '.behind_by' <<<"$compare")
               case "$behind" in
                 ''|*[!0-9]*) echo "::error::behind_by was not a number: '$behind'"; exit 1 ;;
@@ -112,8 +141,8 @@ jobs:
                 key="${upstream_sha:0:12}"
                 printf -v text '%s\n%s\n%s\n%s\n%s' \
                   "🔄 session-recovery: upstream ${UPSTREAM_BRANCH} is ${behind} commit(s) ahead of the fork fix (PR mergeable: ${mergeable})" \
-                  "https://github.com/${UPSTREAM_REPO}/compare/${UPSTREAM_BRANCH}...${FORK_REPO%%/*}:${FORK_REPO#*/}:${FORK_BRANCH}" \
-                  "Next: gh repo sync ${FORK_REPO}; rebase ${FORK_BRANCH} onto upstream/${UPSTREAM_BRANCH} in ~/src/paseo-session-recovery and push;" \
+                  "https://github.com/${UPSTREAM_REPO}/compare/${compare_ref}" \
+                  "Next: gh repo sync ${fork_repo}; rebase ${fork_branch} onto upstream/${UPSTREAM_BRANCH} in ~/src/paseo-session-recovery and push;" \
                   "check out the new head in ~/.paseo/plugins/session-recovery/*/checkout, npm ci --ignore-scripts --omit=dev," \
                   "paseo plugin reload session-recovery. PR: ${pr_url}"
               fi

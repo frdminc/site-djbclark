@@ -332,3 +332,32 @@ def test_verify_rejects_bad_tag_and_digest():
         gcr.verify("0.3.2", SAMPLE_DIGEST)
     with pytest.raises(SystemExit):
         gcr.verify("v0.3.2", "sha256:nothex")
+
+
+def test_resolve_uses_actual_oci_tag_and_preserves_normalized_version(capsys):
+    calls = []
+
+    def fake_http(url, headers=None, method="GET"):
+        calls.append((url, method))
+        if url == f"https://api.github.com/repos/{gcr.UPSTREAM}/releases/latest":
+            return {}, json.dumps({"tag_name": "v0.5.17"}).encode()
+        if url == f"https://ghcr.io/token?scope=repository:{gcr.UPSTREAM}:pull":
+            return {}, json.dumps({"token": "fixture"}).encode()
+        assert url == f"https://ghcr.io/v2/{gcr.UPSTREAM}/manifests/v0.5.17"
+        assert method == "HEAD"
+        return {
+            "Content-Type": gcr.INDEX_TYPES[0],
+            "Docker-Content-Digest": SAMPLE_DIGEST,
+        }, b""
+
+    with mock.patch.object(gcr, "http", side_effect=fake_http):
+        gcr.main(["resolve"])
+    assert len(calls) == 3
+    assert capsys.readouterr().out == f"tag=v0.5.17\nversion=0.5.17\ndigest={SAMPLE_DIGEST}\n"
+
+
+def test_resolve_rejects_nonrelease_tag_before_registry_lookup():
+    with mock.patch.object(gcr, "http", return_value=({}, b'{"tag_name":"0.5.17"}')) as http:
+        with pytest.raises(SystemExit):
+            gcr.main(["resolve"])
+    assert http.call_count == 1
