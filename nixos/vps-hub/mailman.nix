@@ -625,14 +625,18 @@ in
     # allauth only matches emails the provider reports as verified.
     SOCIALACCOUNT_EMAIL_AUTHENTICATION = True
     SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT = True
+    # allauth also matches addresses the local account never confirmed. The
+    # adapter removes such a claim from an account verified under another
+    # address, so the address owner gets their own account instead of it.
+    SOCIALACCOUNT_ADAPTER = "maynardchess_social_adapter.SocialAccountAdapter"
 
     # If that existing web account never confirmed its email, allauth connects
     # the social account but then stops at the confirmation page, because the
     # local email is still unverified. The provider has verified the same
-    # address, so maynardchess_social marks it verified, drops any unconfirmed
-    # local password and, if the account had no verified address at all, removes
-    # the social accounts attached before (a Microsoft sign-up saves its
-    # SocialAccount before the address is confirmed).
+    # address, so if the account has no verified address at all,
+    # maynardchess_social marks it verified, drops any unconfirmed local password
+    # and removes the social accounts attached before (a Microsoft sign-up saves
+    # its SocialAccount before the address is confirmed).
     _mc_sys.path.insert(0, "${./mailman/social-login}")
     import maynardchess_social as _mc_social
     _mc_social.connect()

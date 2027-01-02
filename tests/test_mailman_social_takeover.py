@@ -85,10 +85,12 @@ def test_never_verified_user_loses_earlier_social_accounts():
     r.confirmed.assert_called_once()
 
 
-def test_user_with_a_verified_address_keeps_them():
-    r = run([("b@example.org", True), ("a@example.org", False)])
+def test_user_with_a_verified_address_is_left_alone():
+    r = run([("b@example.org", True), ("a@example.org", False)], usable_password=True)
     assert len(r.socials) == 1
-    assert r.rows[1].verified
+    assert not r.rows[1].verified
+    r.user.set_unusable_password.assert_not_called()
+    r.confirmed.assert_not_called()
     r.logger.warning.assert_not_called()
 
 
@@ -108,6 +110,9 @@ def test_web_settings_load_and_connect_the_module():
     assert '_mc_sys.path.insert(0, "${./mailman/social-login}")' in nix
     assert "import maynardchess_social as _mc_social" in nix
     assert "_mc_social.connect()" in nix
+    assert ('    SOCIALACCOUNT_ADAPTER = '
+            '"maynardchess_social_adapter.SocialAccountAdapter"\n') in nix
+    assert (MODULE.parent / "maynardchess_social_adapter.py").is_file()
     assert 'LOGGING["loggers"]["maynardchess_social"]' in nix
     assert '"handlers": ["console", "file"]' not in nix
     assert 'if h in LOGGING.get("handlers", {})' in nix
