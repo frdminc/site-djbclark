@@ -410,6 +410,12 @@ def test_token_boundaries_and_webhooks_plain_and_escaped() -> None:
         assert sanitize_diagnostic(out) == out
 
 
+def test_scheme_relative_url_authority_redacted_at_entry_point() -> None:
+    raw = _join("//", "demo-user:demo-value", "@example.invalid/path")
+    assert sanitize_diagnostic(raw) == f"//{REDACTED}@example.invalid/path"
+    assert sanitize_diagnostic("//example.invalid/path") == "//example.invalid/path"
+
+
 def test_url_userinfo_punctuation_escaped_slashes_and_exclusions() -> None:
     cases = [
         (
