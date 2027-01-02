@@ -1435,7 +1435,7 @@ def sanitize_diagnostic(
         text = _redact_jwts(text)
     if raw_truncated:
         text = _redact_truncated_token_tail(text)
-    if "://" in text or r":\/" in text or r":\\/" in text:
+    if "//" in text or r":\/" in text or r":\\/" in text:
         text = _redact_url_userinfo(text, raw_truncated=raw_truncated)
     if ":" in text or "=" in text:
         text = _redact_headers(text, single_line=single_line)
