@@ -36,19 +36,20 @@ def verify_local_email(sender, request, sociallogin, **kwargs):
     from django.db import transaction
 
     with transaction.atomic():
+        # A user with any verified address is left alone: this provider's
+        # proof says nothing about who else can use that account (see
+        # maynardchess_social_adapter, which stops such a match).
+        if EmailAddress.objects.filter(user=user, verified=True).exists():
+            return
         pending = list(EmailAddress.objects.filter(
             user=user, email__iexact=email, verified=False))
         if not pending:
             return
         # A user with no verified address has never been able to sign in, so
-        # every social account already on it was attached without proof. With
-        # any verified address, connections may have been made while signed
-        # in, and they stay.
-        stale_ids = []
-        if not EmailAddress.objects.filter(user=user, verified=True).exists():
-            stale = SocialAccount.objects.filter(user=user)
-            stale_ids = sorted(stale.values_list("pk", flat=True))
-            stale.delete()  # cascades to SocialToken
+        # every social account already on it was attached without proof.
+        stale = SocialAccount.objects.filter(user=user)
+        stale_ids = sorted(stale.values_list("pk", flat=True))
+        stale.delete()  # cascades to SocialToken
         # Drop an unconfirmed password. Writing a new unusable password also
         # changes the session auth hash, ending any session for this user.
         if stale_ids or user.has_usable_password():

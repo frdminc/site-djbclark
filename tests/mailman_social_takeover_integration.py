@@ -11,6 +11,7 @@ no production settings. When django_mailman3 is installed its signal receivers
 are included, with every Mailman core call replaced by a mock.
 """
 
+import ast
 import importlib.util
 import re
 import sys
@@ -22,8 +23,16 @@ from unittest import mock
 import django
 from django.conf import settings
 
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "nixos/vps-hub/mailman/social-login"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "nixos/vps-hub/mailman/social-login"))
+
+
+def deployed(name):
+    """The value mailman.nix assigns, so the tests run the deployed wiring."""
+    found = re.search(
+        rf"^    {name} = (.+)$", (ROOT / "nixos/vps-hub/mailman.nix").read_text(), re.M)
+    return ast.literal_eval(found.group(1))
+
 
 HAS_DM3 = importlib.util.find_spec("django_mailman3") is not None
 PROVIDERS = ["google", "microsoft", "yahoo"]
@@ -74,15 +83,18 @@ settings.configure(
     MAILMAN_REST_API_URL="http://127.0.0.1:9",
     MAILMAN_REST_API_USER="unused",
     MAILMAN_REST_API_PASS="unused",
-    # The values mailman-web and mailman.nix deploy.
+    # The values mailman-web deploys.
     ACCOUNT_AUTHENTICATION_METHOD="username_email",
     ACCOUNT_EMAIL_REQUIRED=True,
     ACCOUNT_EMAIL_VERIFICATION="mandatory",
     ACCOUNT_UNIQUE_EMAIL=True,
     ACCOUNT_RATE_LIMITS=False,
-    SOCIALACCOUNT_LOGIN_ON_GET=True,
-    SOCIALACCOUNT_EMAIL_AUTHENTICATION=True,
-    SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT=True,
+    **{name: deployed(name) for name in (
+        "SOCIALACCOUNT_LOGIN_ON_GET",
+        "SOCIALACCOUNT_EMAIL_AUTHENTICATION",
+        "SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT",
+        "SOCIALACCOUNT_ADAPTER",
+    )},
     SOCIALACCOUNT_PROVIDERS={
         name: {"APPS": [{"client_id": "dummy", "secret": "dummy", "key": ""}]}
         for name in PROVIDERS
@@ -157,10 +169,11 @@ class TakeoverTest(TestCase):
     def setUp(self):
         mail.outbox = []
         self.core = mock.Mock()
+        self.mm_user = mock.Mock()
         if HAS_DM3:
             for name, replacement in [
                 ("add_address_to_mailman_user", self.core),
-                ("get_mailman_user", mock.Mock(return_value=None)),
+                ("get_mailman_user", mock.Mock(return_value=self.mm_user)),
                 ("sync_email_addresses", mock.Mock()),
             ]:
                 patcher = mock.patch("django_mailman3.signals." + name, replacement)
@@ -268,13 +281,106 @@ class TakeoverTest(TestCase):
         social(client, "microsoft", "ms-1", "other@example.org", process="connect")
         both = [("google", "g-1"), ("microsoft", "ms-1")]
         self.assertEqual(accounts(user), both)
-        # A second, unconfirmed address on a verified user, verified by Yahoo.
-        EmailAddress.objects.create(user=user, email="second@example.org")
+        # Both identities still sign in, whatever their email.
+        for provider, uid in (("google", "g-1"), ("microsoft", "ms-1")):
+            again = Client()
+            social(again, provider, uid)
+            self.assertEqual(signed_in(again), user.pk)
+        # Yahoo with the same verified address links too.
         yahoo = Client()
-        social(yahoo, "yahoo", "y-1", "second@example.org")
-        self.assertTrue(
-            EmailAddress.objects.get(email="second@example.org").verified)
+        social(yahoo, "yahoo", "y-1")
+        self.assertEqual(signed_in(yahoo), user.pk)
         self.assertEqual(accounts(user), both + [("yahoo", "y-1")])
+
+    def verified_user_claiming(self):
+        """A signed-in, verified user who adds an address and never confirms it."""
+        client = Client()
+        social(client, "google", "g-a", "a@example.org")
+        user = self.only_user()
+        client.post("/accounts/email/", {"action_add": "", "email": EMAIL})
+        self.assertFalse(EmailAddress.objects.get(user=user, email=EMAIL).verified)
+        return client, user
+
+    def check_owner_gets_own_account(self, provider, client, user):
+        link = confirmation_path()
+        before = accounts(user)
+        password = get_user_model().objects.get(pk=user.pk).password
+        owner = Client()
+        with self.assertLogs("maynardchess_social", "WARNING") as logs:
+            social(owner, provider, "owner-1")
+
+        self.assertIsNotNone(signed_in(owner))
+        self.assertNotEqual(signed_in(owner), user.pk)
+        own = get_user_model().objects.get(pk=signed_in(owner))
+        self.assertEqual(accounts(own), [(provider, "owner-1")])
+        self.assertTrue(EmailAddress.objects.get(user=own, email=EMAIL).verified)
+        self.assertEqual(accounts(user), before)
+        self.assertFalse(
+            EmailAddress.objects.filter(user=user, email=EMAIL).exists())
+        user.refresh_from_db()
+        self.assertEqual(user.password, password)
+        self.assertNotEqual(user.email, EMAIL)
+        self.assertEqual(signed_in(client), user.pk)
+        self.assertNotIn("@", "\n".join(logs.output))
+        if HAS_DM3:
+            self.mm_user.addresses.remove.assert_any_call(EMAIL)
+
+        # The old confirmation link no longer does anything.
+        Client().post(link)
+        self.assertEqual(EmailAddress.objects.get(email=EMAIL).user_id, own.pk)
+
+    def test_google_owner_is_not_signed_in_to_the_claiming_account(self):
+        self.check_owner_gets_own_account("google", *self.verified_user_claiming())
+
+    def test_yahoo_owner_is_not_signed_in_to_the_claiming_account(self):
+        self.check_owner_gets_own_account("yahoo", *self.verified_user_claiming())
+
+    def test_claim_held_in_the_user_email_field_is_released(self):
+        client, user = self.verified_user_claiming()
+        get_user_model().objects.filter(pk=user.pk).update(email=EMAIL)
+        self.check_owner_gets_own_account("google", client, user)
+
+    def test_claim_is_released_before_a_pending_signup_is_taken_over(self):
+        _, user = self.verified_user_claiming()
+        pending = get_user_model().objects.create_user("pending", "", "Xk29-throwaway")
+        EmailAddress.objects.create(user=pending, email=EMAIL)
+        owner = Client()
+        social(owner, "google", "owner-1")
+        self.assertEqual(signed_in(owner), pending.pk)
+        self.assertFalse(
+            EmailAddress.objects.filter(user=user, email=EMAIL).exists())
+
+    def test_core_failure_keeps_the_claim_and_signs_nobody_in(self):
+        if not HAS_DM3:
+            self.skipTest("needs django_mailman3")
+        _, user = self.verified_user_claiming()
+        self.mm_user.addresses.remove.side_effect = RuntimeError
+        owner = Client()
+        with self.assertRaises(RuntimeError):
+            social(owner, "google", "owner-1")
+        self.assertIsNone(signed_in(owner))
+        self.assertTrue(
+            EmailAddress.objects.filter(user=user, email=EMAIL).exists())
+
+    def test_confirmed_address_still_links(self):
+        client, user = self.verified_user_claiming()
+        client.post(confirmation_path())
+        self.assertTrue(EmailAddress.objects.get(email=EMAIL).verified)
+        for provider in ("google", "yahoo"):
+            owner = Client()
+            social(owner, provider, "owner-1")
+            self.assertEqual(signed_in(owner), user.pk)
+
+    def test_explicit_connect_does_not_touch_the_claiming_account(self):
+        _, user = self.verified_user_claiming()
+        other = Client()
+        social(other, "google", "g-b", "b@example.org")
+        own = get_user_model().objects.get(pk=signed_in(other))
+        social(other, "yahoo", "y-b", process="connect")
+        self.assertEqual(signed_in(other), own.pk)
+        self.assertEqual(accounts(own), [("google", "g-b"), ("yahoo", "y-b")])
+        self.assertEqual(accounts(user), [("google", "g-a")])
+        self.assertFalse(EmailAddress.objects.get(user=user, email=EMAIL).verified)
 
     def test_takeover_drops_unconfirmed_password(self):
         user = get_user_model().objects.create_user("squatter", EMAIL, "Xk29-throwaway")
