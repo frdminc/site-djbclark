@@ -636,9 +636,20 @@ in
     _mc_sys.path.insert(0, "${./mailman/social-login}")
     import maynardchess_social as _mc_social
     _mc_social.connect()
-    # Record those removals (ids only) in the journal and mailmanweb.log.
+    # Record those removals (ids only) using whichever of these handlers the
+    # effective Mailman settings define (NixOS removes the "file" handler).
+    _mc_log_handlers = [
+        h for h in ("console", "file") if h in LOGGING.get("handlers", {})
+    ]
+    if not _mc_log_handlers:
+        LOGGING = dict(LOGGING)
+        LOGGING["handlers"] = dict(LOGGING.get("handlers", {}))
+        LOGGING["handlers"]["maynardchess_social_console"] = {
+            "class": "logging.StreamHandler",
+        }
+        _mc_log_handlers = ["maynardchess_social_console"]
     LOGGING["loggers"]["maynardchess_social"] = {
-        "handlers": ["console", "file"],
+        "handlers": _mc_log_handlers,
         "level": "INFO",
         "propagate": False,
     }

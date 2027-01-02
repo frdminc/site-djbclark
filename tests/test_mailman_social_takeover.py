@@ -109,3 +109,26 @@ def test_web_settings_load_and_connect_the_module():
     assert "import maynardchess_social as _mc_social" in nix
     assert "_mc_social.connect()" in nix
     assert 'LOGGING["loggers"]["maynardchess_social"]' in nix
+    assert '"handlers": ["console", "file"]' not in nix
+    assert 'if h in LOGGING.get("handlers", {})' in nix
+
+
+def test_logging_uses_only_available_handlers(caplog=None):
+    import logging.config
+    import textwrap
+
+    nix = NIX.read_text()
+    start = nix.index("    _mc_log_handlers = [")
+    end = nix.index("  '';", start)
+    code = compile(textwrap.dedent(nix[start:end]), str(NIX), "exec")
+    console = {"class": "logging.StreamHandler"}
+    for handlers, expected in [
+        ({"console": console}, ["console"]),
+        ({"console": console, "file": console}, ["console", "file"]),
+        ({}, ["maynardchess_social_console"]),
+    ]:
+        ns = {"LOGGING": {"version": 1, "disable_existing_loggers": False,
+                          "handlers": dict(handlers), "loggers": {}}}
+        exec(code, ns)
+        assert ns["LOGGING"]["loggers"]["maynardchess_social"]["handlers"] == expected
+        logging.config.dictConfig(ns["LOGGING"])
